@@ -25,7 +25,9 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 
 `system_status` 返回真实连接与版本信息；`system_start` 仅检查当前连接；`system_stop` 明确返回不支持通用引擎停止。引擎安装、启停和数据目录由外部管理。
 
- `compose_config` 只校验现有绝对本地路径的 Compose 文件，不展开变量、不加载外部环境文件，也不启动或连接引擎。可选 `summary:true` 只返回服务名和隔离设置，不返回原始 YAML、镜像配置或宿主机路径。拒绝符号链接、include、extends、env_file、label_file 等外部引用。
+`compose_config` 默认 `mode: "static"`，只校验现有绝对本地路径的 Compose 文件（`file`），不展开变量、不加载外部环境文件，也不启动或连接引擎。可选 `summary:true` 只返回服务名和隔离设置，不返回原始 YAML、镜像配置或宿主机路径。拒绝符号链接、include、extends、env_file、label_file 等外部引用。
+
+显式 `mode: "effective"` 使用 `docker compose config --format json`。传 `file` 或有序的 `files`，可另传有序 `envFiles`、`profiles` 和 `projectName`。文件参数使用 Docker CLI 所在主机的绝对路径。返回 `valid: true` 与 `config`，其中字段保留 Compose 渲染后的原值，包括环境变量值。校验失败使用统一的结构化工具错误。
 
 `compose_up` 使用 `docker compose --file ... up --detach`，dry-run 是 Compose 全局参数；`compose_down` 使用标准 down，removeOrphans 删除孤立容器，不表示保留网络。默认不删除持久卷。
 

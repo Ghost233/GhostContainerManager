@@ -18,6 +18,22 @@ import 'tool_registrar.dart';
 const String _prefixPattern = r'^[a-z0-9][a-z0-9.-]{0,126}$';
 const int containerLogsDefaultTail = 100;
 
+/// Shared Compose project options for effective configuration and runtime tools.
+const composeProjectInputProperties = <String, JsonSchema>{
+  'file': JsonString(description: '单个 Compose 文件的绝对本机路径，与 files 互斥'),
+  'files': JsonArray(
+    description: '有序 Compose 文件绝对路径，与 file 互斥，后面的文件覆盖前面的文件',
+    items: JsonString(),
+    minItems: 1,
+  ),
+  'envFiles': JsonArray(description: '有序环境文件绝对路径', items: JsonString()),
+  'profiles': JsonArray(
+    description: '要启用的 Compose profiles',
+    items: JsonString(),
+  ),
+  'projectName': JsonString(description: 'Compose 项目名，省略时由 Compose 推断'),
+};
+
 /// 单个业务工具的注册表条目（gcm_help 输出、gcm_call 分发与校验、
 /// register*Tools 注册的共同来源）。
 class ToolCatalogEntry {
@@ -1131,20 +1147,29 @@ final List<ToolCatalogEntry> kToolCatalog = [
     domain: 'compose',
     title: 'Validate Compose Configuration',
     description:
-        '仅校验现有本地 Compose 文件，不启动 Docker 引擎或资源。'
-        '不展开变量、不解析环境文件、不返回完整配置；禁止 include、extends 和外部配置文件。',
+        '只读校验本地 Compose 配置。默认 static 模式仅接收 file，可用 summary 返回隔离摘要。'
+        'effective 模式接收 file 或有序 files，可指定 envFiles、profiles 和 projectName。'
+        '使用原生 Compose 合并与插值，返回原始生效字段（可能包含来自环境的真实值）。',
     inputSchema: const JsonObject(
       properties: <String, JsonSchema>{
-        'file': JsonString(description: 'Compose 文件的绝对本机路径'),
-        'summary': JsonBoolean(description: '返回有界的服务隔离摘要', defaultValue: false),
+        ...composeProjectInputProperties,
+        'mode': JsonString(
+          description: '静态校验或原生生效配置渲染',
+          enumValues: ['static', 'effective'],
+          defaultValue: 'static',
+        ),
+        'summary': JsonBoolean(
+          description: '仅静态模式：返回有界的服务隔离摘要',
+          defaultValue: false,
+        ),
       },
-      required: ['file'],
       additionalProperties: false,
     ),
     outputSchema: const JsonObject(
       properties: <String, JsonSchema>{
         'valid': JsonBoolean(),
         'services': JsonArray(items: JsonObject()),
+        'config': JsonObject(description: 'effective 模式返回的原生 Compose JSON 配置'),
       },
       required: ['valid'],
     ),

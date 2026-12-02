@@ -3,6 +3,7 @@ library;
 import '../tool_catalog.dart';
 import '../tool_registrar.dart';
 
+import '../../services/compose_project_input.dart';
 import '../../services/compose_service.dart';
 import '../../services/errors.dart';
 import 'pagination.dart';
@@ -47,6 +48,29 @@ void registerComposeTools(
     service,
     'compose_config',
     callback: (args, extra) => guardToolCall(() async {
+      if (args['mode'] == 'effective') {
+        if (args['summary'] == true) {
+          throw const GcmException(
+            GcmErrorCode.invalidArgument,
+            'Compose summary is only available in static mode.',
+          );
+        }
+        final config = await composeService.effectiveConfig(
+          composeProjectInputFromArgs(args),
+        );
+        return (
+          data: <String, Object?>{'valid': true, 'config': config},
+          summary: 'Compose 生效配置校验通过。',
+        );
+      }
+      if (composeProjectInputProperties.keys.any(
+        (key) => key != 'file' && args.containsKey(key),
+      )) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          'Compose project options require effective mode.',
+        );
+      }
       final file = args['file'];
       if (file is! String || file.isEmpty) {
         throw const GcmException(
@@ -107,5 +131,23 @@ void registerComposeTools(
             '${result.truncated ? '，输出已截断' : ''}。',
       );
     }),
+  );
+}
+
+/// Converts registry-validated options into Compose global arguments.
+ComposeProjectInput composeProjectInputFromArgs(Map<String, dynamic> args) {
+  final file = args['file'] as String?;
+  final files = (args['files'] as List?)?.cast<String>();
+  if (file != null && files != null) {
+    throw const GcmException(
+      GcmErrorCode.invalidArgument,
+      'Provide either file or files for the Compose project.',
+    );
+  }
+  return ComposeProjectInput(
+    files: file == null ? files ?? const [] : [file],
+    envFiles: (args['envFiles'] as List?)?.cast<String>() ?? const [],
+    profiles: (args['profiles'] as List?)?.cast<String>() ?? const [],
+    projectName: args['projectName'] as String?,
   );
 }

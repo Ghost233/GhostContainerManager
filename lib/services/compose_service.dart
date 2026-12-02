@@ -3,8 +3,11 @@ library;
 // Private fields assigned from named parameters (T1b precedent).
 // ignore_for_file: prefer_initializing_formals
 
+import 'dart:convert';
+
 import '../bridge/container_bridge.dart';
 import 'compose_config_validator.dart';
+import 'compose_project_input.dart';
 import 'container_models.dart';
 import 'container_service.dart';
 import 'errors.dart';
@@ -167,6 +170,56 @@ class ComposeService {
     String file, {
     bool summary = false,
   }) => ComposeConfigValidator(_bridge).validate(file, summary: summary);
+
+  /// Renders the effective model using the same global options as Compose.
+  Future<Map<String, Object?>> effectiveConfig(
+    ComposeProjectInput input,
+  ) async {
+    final result = await _bridge.composeRun([
+      ...input.arguments,
+      'config',
+      '--format',
+      'json',
+    ], timeout: const Duration(seconds: 30));
+    if (result.timedOut) {
+      throw const GcmException(
+        GcmErrorCode.timeout,
+        'Compose effective configuration timed out.',
+        source: 'cli',
+      );
+    }
+    if (!result.ok) {
+      final diagnostic = result.stderr.trim().isEmpty
+          ? result.stdout.trim()
+          : result.stderr.trim();
+      throw GcmException(
+        result.exitCode == 127
+            ? GcmErrorCode.runtimeUnavailable
+            : GcmErrorCode.invalidArgument,
+        'Compose config failed (exit ${result.exitCode}).',
+        hint: diagnostic.isEmpty ? null : _truncate(diagnostic).value,
+        source: 'cli',
+      );
+    }
+    if (result.outputMayBeIncomplete) {
+      throw const GcmException(
+        GcmErrorCode.internal,
+        'Compose effective configuration output is incomplete.',
+        source: 'cli',
+      );
+    }
+    try {
+      final config = jsonDecode(result.stdout);
+      if (config is Map<String, Object?>) return config;
+    } on FormatException {
+      // Report an invalid CLI response without treating it as configuration.
+    }
+    throw const GcmException(
+      GcmErrorCode.internal,
+      'Compose config did not return a JSON object.',
+      source: 'cli',
+    );
+  }
 
   /// `docker compose up`. [file] must be an absolute path (the CLI runs
   /// with an unspecified working directory, so relative paths are unsafe).
