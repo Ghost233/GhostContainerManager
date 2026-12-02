@@ -8,6 +8,7 @@ import 'dart:io';
 
 import '../bridge/container_bridge.dart';
 import 'compose_config_validator.dart';
+import 'compose_event.dart';
 import 'compose_project_input.dart';
 import 'container_models.dart';
 import 'container_service.dart';
@@ -202,6 +203,88 @@ class ComposeService {
     String file, {
     bool summary = false,
   }) => ComposeConfigValidator(_bridge).validate(file, summary: summary);
+
+  /// Reads retained events by their recorded identity, even after removal.
+  Future<List<ComposeEvent>> readEvents({
+    String? path,
+    String? projectName,
+    String? service,
+    String? containerId,
+    String? since,
+  }) async {
+    if (containerId != null &&
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(containerId)) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Provide the full Docker container ID for historical queries.',
+      );
+    }
+    if ([projectName, service, since].whereType<String>().any(
+      (value) => value.trim().isEmpty || value.contains('\x00'),
+    )) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Event filter values must be non-empty and contain no NULs.',
+      );
+    }
+    final directory = path == null ? null : await _canonicalDirectory(path);
+    final owners = directory == null ? null : await _registry.containerOwners();
+    final composeOnly =
+        containerId == null || projectName != null || service != null;
+    final result = await _bridge.cliRun([
+      'events',
+      '--since',
+      since ?? '1',
+      '--until',
+      DateTime.now().toUtc().toIso8601String(),
+      '--format',
+      '{{json .}}',
+      '--filter',
+      'type=container',
+      for (final action in ComposeEvent.actions) ...[
+        '--filter',
+        'event=$action',
+      ],
+      if (composeOnly) ...[
+        '--filter',
+        projectName == null
+            ? 'label=$projectLabel'
+            : 'label=$projectLabel=$projectName',
+      ],
+      if (service != null) ...['--filter', 'label=$serviceLabel=$service'],
+      if (containerId != null) ...['--filter', 'container=$containerId'],
+    ], timeout: const Duration(seconds: 15));
+    if (!result.ok || result.outputMayBeIncomplete) {
+      throw GcmException(
+        result.timedOut ? GcmErrorCode.timeout : GcmErrorCode.internal,
+        result.ok
+            ? 'Docker event history output may be incomplete.'
+            : 'Docker event query failed (exit ${result.exitCode}).',
+        hint: result.stderr.trim().isEmpty ? null : result.stderr.trim(),
+        source: 'cli',
+      );
+    }
+    try {
+      return [
+        for (final line in const LineSplitter().convert(result.stdout))
+          if (line.trim().isNotEmpty)
+            if (ComposeEvent.fromDocker(jsonDecode(line)) case final event?)
+              if ((!composeOnly || event.projectName != null) &&
+                  (projectName == null || event.projectName == projectName) &&
+                  (service == null || event.service == service) &&
+                  (containerId == null || event.containerId == containerId) &&
+                  (owners == null || owners[event.containerId] == directory))
+                event,
+      ];
+    } on FormatException catch (error) {
+      throw GcmException(
+        GcmErrorCode.internal,
+        'Docker returned malformed container event data.',
+        source: 'cli',
+        cause: error,
+      );
+    }
+  }
 
   /// Renders the effective model using the same global options as Compose.
   Future<Map<String, Object?>> effectiveConfig(ComposeProjectInput input) =>

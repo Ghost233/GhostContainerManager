@@ -53,8 +53,8 @@ void main() {
   });
 
   group('tool catalog', () {
-    test('47 entries across eight domains', () {
-      expect(kToolCatalog, hasLength(47));
+    test('48 entries across eight domains', () {
+      expect(kToolCatalog, hasLength(48));
       final byDomain = catalogByDomain();
       expect(byDomain.keys, <String>[
         'system',
@@ -71,7 +71,7 @@ void main() {
       expect(byDomain['image'], hasLength(7));
       expect(byDomain['mount'], hasLength(2));
       expect(byDomain['network'], hasLength(2));
-      expect(byDomain['compose'], hasLength(7));
+      expect(byDomain['compose'], hasLength(8));
       expect(byDomain['project'], hasLength(12));
       expect(byDomain['registry'], hasLength(3));
     });
@@ -203,6 +203,7 @@ void main() {
         'network_list': true,
         'network_get': true,
         'compose_list': true,
+        'compose_events': true,
         'compose_config': true,
         'compose_up': true,
         'compose_exec': false,

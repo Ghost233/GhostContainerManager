@@ -1168,6 +1168,57 @@ final List<ToolCatalogEntry> kToolCatalog = [
     annotations: _readOnly('List Compose Projects'),
   ),
   ToolCatalogEntry(
+    name: 'compose_events',
+    domain: 'compose',
+    title: 'Read Docker Container Events',
+    description:
+        '读取 Docker 当前保留的 create、start、die、oom 容器事件。'
+        '可按 Compose 项目名、服务名、完整容器 ID 或管理目录归属筛选。'
+        '容器回收后仍可查询引擎尚保留的事件。按 Docker 返回顺序分页。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        ..._listPageInputProperties,
+        'path': JsonString(description: '按已登记的绝对管理目录筛选（支持符号链接别名）'),
+        'projectName': JsonString(description: 'Compose 原生项目名'),
+        'service': JsonString(description: 'Compose 原生服务名'),
+        'containerId': JsonString(
+          description: '完整 Docker 容器 ID（无需容器仍在）',
+          pattern: r'^[a-f0-9]{64}$',
+        ),
+        'since': JsonString(
+          description: 'Docker 支持的起始时间戳、Unix 时间或相对时长，省略则读取所有保留事件',
+        ),
+      },
+      additionalProperties: false,
+    ),
+    outputSchema: JsonObject(
+      properties: <String, JsonSchema>{
+        'events': const JsonArray(
+          items: JsonObject(
+            properties: {
+              'action': JsonString(
+                enumValues: ['create', 'start', 'die', 'oom'],
+              ),
+              'containerId': JsonString(),
+              'time': JsonInteger(description: 'Docker Unix 时间（秒）'),
+              'timeNano': JsonString(description: 'Docker Unix 时间（纳秒，十进制字符串）'),
+              'name': JsonString(),
+              'image': JsonString(),
+              'projectName': JsonString(),
+              'service': JsonString(),
+              'exitCode': JsonInteger(),
+              'execDuration': JsonString(),
+            },
+            required: ['action', 'containerId', 'time', 'timeNano'],
+          ),
+        ),
+        ..._listPageOutputProperties,
+      },
+      required: ['events', ..._listPageRequired],
+    ),
+    annotations: _readOnly('Read Docker Container Events'),
+  ),
+  ToolCatalogEntry(
     name: 'compose_config',
     domain: 'compose',
     title: 'Validate Compose Configuration',

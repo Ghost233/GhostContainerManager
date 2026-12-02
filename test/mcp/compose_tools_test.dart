@@ -130,6 +130,192 @@ void main() {
       callTool('gcm_call', {'tool': 'compose_config', 'arguments': arguments});
 
   test(
+    'compose_events exposes Docker history through the public MCP tools',
+    () async {
+      final id = List.filled(64, 'a').join();
+      bridge = DockerContainerBridge(
+        runner: (arguments, timeout) async {
+          expect(arguments.first, 'events');
+          expect(arguments, containsAll(['type=container', 'event=oom']));
+          return BridgeCommandResult(
+            exitCode: 0,
+            stderr: '',
+            stdout: jsonEncode({
+              'Type': 'container',
+              'Action': 'oom',
+              'Actor': {
+                'ID': id,
+                'Attributes': {'image': 'example:v1', 'name': 'worker'},
+              },
+              'time': 1700000000,
+              'timeNano': 1700000000123456789,
+            }),
+          );
+        },
+      );
+      final tools = await listTools();
+      expect(tools['compose_events'], isNotNull);
+      final result = await callTool('gcm_call', {
+        'tool': 'compose_events',
+        'arguments': {'containerId': id},
+      });
+      expect(result['isError'], isNot(true), reason: '$result');
+      final events = (result['structuredContent'] as Map)['events'] as List;
+      expect(events.single, containsPair('action', 'oom'));
+      expect(events.single, containsPair('containerId', id));
+      expect(events.single, containsPair('image', 'example:v1'));
+      expect(events.single, containsPair('time', 1700000000));
+      expect(events.single, containsPair('timeNano', '1700000000123456789'));
+    },
+  );
+
+  test(
+    'compose_events reads scoped Docker history after container removal',
+    () async {
+      final docker = Platform.environment['GCM_COMPOSE_80_TEST_BINARY']!;
+      bridge = DockerContainerBridge(executable: docker);
+      final stage = await Directory.systemTemp.createTemp('gcm-compose80-');
+      addTearDown(() => stage.delete(recursive: true));
+      final dir = await stage.resolveSymbolicLinks();
+      final child = await Directory('$dir/child').create();
+      final alias = await Link('$dir/alias').create(dir);
+      directoryRegistry = DirectoryRegistry(File('$dir/registry.json'));
+      final project = dir.split('/').last.toLowerCase();
+      const image = 'python:3.12-alpine';
+      final file = await File('$dir/compose.yaml').writeAsString('''
+name: $project
+services:
+  worker:
+    image: $image
+    network_mode: none
+    command: [sh, -c, "exit 17"]
+  peer:
+    image: $image
+    network_mode: none
+    command: [sh, -c, "exit 23"]
+  memory:
+    image: $image
+    network_mode: none
+    mem_limit: 24m
+    memswap_limit: 24m
+    command: [python, -c, "bytearray(128 * 1024 * 1024)"]
+''');
+      final cli = ['compose', '--file', file.path];
+      Future<String> native(List<String> args) async {
+        final result = await Process.run(docker, args);
+        stdout.writeln('docker ${args.join(' ')} => ${result.exitCode}');
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return (result.stdout as String).trim();
+      }
+
+      Future<void> expectNoResources() async {
+        final filter = 'label=com.docker.compose.project=$project';
+        expect(await native(['ps', '-aq', '--filter', filter]), isEmpty);
+        expect(
+          await native(['network', 'ls', '-q', '--filter', filter]),
+          isEmpty,
+        );
+      }
+
+      await native(['image', 'inspect', image, '--format', '{{.Id}}']);
+      await expectNoResources();
+      addTearDown(() async {
+        await native([...cli, 'down']);
+        await expectNoResources();
+      });
+      final since = DateTime.now().toUtc().toIso8601String();
+      await listTools();
+      Future<Map> call(String tool, Map<String, Object?> arguments) async {
+        final response = await callTool('gcm_call', {
+          'tool': tool,
+          'arguments': arguments,
+        });
+        final data = response['structuredContent'] as Map;
+        stdout.writeln('$tool ${jsonEncode(arguments)} => ${jsonEncode(data)}');
+        expect(response['isError'], isNot(true), reason: '$response');
+        return data;
+      }
+
+      final up = await call('compose_up', {
+        'path': alias.path,
+        'file': file.path,
+        'noBuild': true,
+        'pull': 'never',
+      });
+      expect(up['exitCode'], 0);
+      final ids = <String, String>{};
+      for (final entry in {'worker': 17, 'peer': 23, 'memory': 137}.entries) {
+        final id = await native([...cli, 'ps', '--all', '--quiet', entry.key]);
+        expect(id, matches(r'^[a-f0-9]{64}$'));
+        ids[entry.key] = id;
+        final exit = await native(['wait', id]);
+        stdout.writeln('${entry.key} container exit $exit');
+        expect(exit, entry.value.toString());
+      }
+      Future<List<Map>> events(Map<String, Object?> filter) async {
+        final response = await call('compose_events', {
+          'since': since,
+          ...filter,
+        });
+        return (response['events'] as List).cast<Map>();
+      }
+
+      final managed = {'path': alias.path, 'projectName': project};
+      final worker = {...managed, 'service': 'worker'};
+      final before = await events(worker);
+      expect(before.map((row) => row['action']), ['create', 'start', 'die']);
+      await native([...cli, 'down']);
+      await expectNoResources();
+      expect(await events(worker), before);
+      expect(await events({...worker, 'path': dir}), before);
+      expect(await events({...worker, 'path': child.path}), isEmpty);
+      expect(
+        await events({...worker, 'projectName': '$project-absent'}),
+        isEmpty,
+      );
+      expect(await events({...worker, 'containerId': ids['peer']}), isEmpty);
+      expect(await events({'containerId': ids['worker']}), before);
+      expect(
+        await events({'projectName': project, 'service': 'worker'}),
+        before,
+      );
+      final all = await events(managed);
+      expect(all.map((row) => row['containerId']).toSet(), ids.values.toSet());
+      expect(
+        all.where((row) => row['action'] == 'oom').single['containerId'],
+        ids['memory'],
+      );
+      final exit = before.last;
+      expect(exit['exitCode'], 17);
+      expect(exit['image'], image);
+      final raw = await native([
+        'events',
+        '--since',
+        since,
+        '--until',
+        DateTime.now().toUtc().toIso8601String(),
+        '--filter',
+        'type=container',
+        '--filter',
+        'event=die',
+        '--filter',
+        'container=${ids['worker']}',
+        '--format',
+        '{{json .}}',
+      ]);
+      final dockerEvent = jsonDecode(raw) as Map;
+      expect(exit['time'], dockerEvent['time']);
+      expect(exit['timeNano'], dockerEvent['timeNano'].toString());
+      final attrs = (dockerEvent['Actor'] as Map)['Attributes'] as Map;
+      expect(exit['execDuration'], attrs['execDuration']);
+    },
+    skip: Platform.environment['GCM_COMPOSE_80_TEST_BINARY'] == null
+        ? 'Set GCM_COMPOSE_80_TEST_BINARY for isolated Docker acceptance.'
+        : false,
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test(
     'compose_config returns the native effective model through gcm_call',
     () async {
       await listTools();

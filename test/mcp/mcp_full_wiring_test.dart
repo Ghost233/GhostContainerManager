@@ -227,6 +227,7 @@ void main() {
         'network_list',
         'network_get',
         'compose_list',
+        'compose_events',
         'compose_config',
         'compose_up',
         'compose_exec',

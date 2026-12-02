@@ -9,7 +9,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | image | `image_list`, `image_inspect`, `image_delete`, `image_delete_audit`, `image_pull`, `image_save`, `image_load` |
 | mount | `mount_list`, `mount_inspect` |
 | network | `network_list`, `network_get` |
-| compose | `compose_list`, `compose_config`, `compose_up`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
+| compose | `compose_list`, `compose_events`, `compose_config`, `compose_up`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
 | project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute` |
 | registry | `registry_status`, `registry_start`, `registry_stop` |
 
@@ -34,6 +34,10 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 传入绝对管理目录 `path` 后，GCM 核对实际 Compose 项目和目录归属，并登记此次创建的完整容器 ID。`wait` 失败也会登记已创建且归属可核实的容器。目录模式省略 `pull` 时采用 Compose 配置的拉取策略。省略 `path` 的调用继续使用 `missing` 作为默认拉取策略。
 
 `compose_list` 可按 `path`、`projectName` 和 `service` 过滤。返回容器 ID、运行状态及 Docker 原生 `health`。容器没有健康检查时，`health` 为 `null`。
+
+`compose_events` 查询 Docker 当前端点已保留的 `create`、`start`、`die` 和 `oom` 事件。可叠加 `projectName`、`service`、完整 `containerId` 及绝对管理目录 `path`。目录以完整容器 ID 的登记归属为准，符号链接别名与规范路径等价，独立登记的父目录和子目录分别匹配。容器回收后仍可按项目、服务或旧 ID 查到 Docker 尚保留的事件。使用 `path` 时还需存在该 ID 的归属登记。
+
+`since` 接受 Docker 时间戳、Unix 时间及相对时长，省略时读取全部保留历史，查询截至调用时。`events` 按 Docker 返回顺序应用 `limit` / `offset`。每条记录包含 `action`、`containerId`、Docker Unix 秒 `time` 和保留完整精度的十进制纳秒字符串 `timeNano`。名称、镜像引用、Compose 项目和服务随 Docker 提供，`die` 事件带 Docker 提供的 `exitCode` 和 `execDuration`。历史随引擎保留范围变化。
 
 `compose_exec`、`compose_logs` 和 `compose_stop` 使用相同的 Compose 输入，并核对管理目录 `path` 与项目归属。三者均要求 `service`。
 

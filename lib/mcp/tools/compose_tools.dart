@@ -50,6 +50,39 @@ void registerComposeTools(
 
   registerCatalogTool(
     service,
+    'compose_events',
+    callback: (args, extra) => guardToolCall(() async {
+      final events = await composeService.readEvents(
+        path: args['path'] as String?,
+        projectName: args['projectName'] as String?,
+        service: args['service'] as String?,
+        containerId: args['containerId'] as String?,
+        since: args['since'] as String?,
+      );
+      final page = listPageArguments(args);
+      final slice = listPageSlice(
+        events,
+        limit: page.limit,
+        offset: page.offset,
+      );
+      return (
+        data: <String, Object?>{
+          'events': slice
+              .map((event) => event.toWire())
+              .toList(growable: false),
+          ...listPageEnvelope(
+            total: events.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary: 'Docker 保留 ${events.length} 条匹配事件，本页 ${slice.length} 条。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
     'compose_config',
     callback: (args, extra) => guardToolCall(() async {
       if (args['mode'] == 'effective') {
