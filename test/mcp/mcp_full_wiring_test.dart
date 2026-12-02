@@ -104,154 +104,163 @@ void main() {
     enableJsonResponse: true,
   );
 
-  test('tools/list exposes the slim two-tool surface; gcm_help catalogs all 41 tools', () async {
-    final server = makeServer();
-    await server.start();
-    addTearDown(server.stop);
+  test(
+    'tools/list exposes two tools and gcm_help catalogs all business tools',
+    () async {
+      final server = makeServer();
+      await server.start();
+      addTearDown(server.stop);
 
-    final http = HttpClient();
-    addTearDown(http.close);
+      final http = HttpClient();
+      addTearDown(http.close);
 
-    Future<(Map<String, dynamic>?, String?, String?)> rpc(
-      Map<String, dynamic> message, {
-      String? sessionId,
-      String? protocolVersion,
-    }) async {
-      final request = await http.postUrl(
-        Uri.parse('http://127.0.0.1:${server.boundPort}/mcp'),
-      );
-      request.headers
-        ..set('content-type', 'application/json')
-        ..set('accept', 'application/json, text/event-stream');
-      if (sessionId != null) request.headers.set('mcp-session-id', sessionId);
-      if (protocolVersion != null) {
-        request.headers.set('mcp-protocol-version', protocolVersion);
+      Future<(Map<String, dynamic>?, String?, String?)> rpc(
+        Map<String, dynamic> message, {
+        String? sessionId,
+        String? protocolVersion,
+      }) async {
+        final request = await http.postUrl(
+          Uri.parse('http://127.0.0.1:${server.boundPort}/mcp'),
+        );
+        request.headers
+          ..set('content-type', 'application/json')
+          ..set('accept', 'application/json, text/event-stream');
+        if (sessionId != null) request.headers.set('mcp-session-id', sessionId);
+        if (protocolVersion != null) {
+          request.headers.set('mcp-protocol-version', protocolVersion);
+        }
+        request.write(jsonEncode(message));
+        final response = await request.close();
+        final body = await utf8.decoder.bind(response).join();
+        return (
+          body.trim().isEmpty ? null : jsonDecode(body) as Map<String, dynamic>,
+          response.headers.value('mcp-session-id'),
+          response.headers.value('mcp-protocol-version'),
+        );
       }
-      request.write(jsonEncode(message));
-      final response = await request.close();
-      final body = await utf8.decoder.bind(response).join();
-      return (
-        body.trim().isEmpty ? null : jsonDecode(body) as Map<String, dynamic>,
-        response.headers.value('mcp-session-id'),
-        response.headers.value('mcp-protocol-version'),
-      );
-    }
 
-    final (initBody, sessionId, _) = await rpc(<String, dynamic>{
-      'jsonrpc': '2.0',
-      'id': 1,
-      'method': 'initialize',
-      'params': <String, dynamic>{
-        'protocolVersion': '2025-06-18',
-        'capabilities': <String, dynamic>{},
-        'clientInfo': <String, dynamic>{
-          'name': 'wiring-test',
-          'version': '0.0.0',
-        },
-      },
-    });
-    expect(initBody?['result'], isNotNull);
-    final negotiatedVersion =
-        (initBody!['result'] as Map<String, dynamic>)['protocolVersion']
-            as String?;
-
-    // notifications/initialized（必须先于 tools/list）。
-    await rpc(
-      <String, dynamic>{
+      final (initBody, sessionId, _) = await rpc(<String, dynamic>{
         'jsonrpc': '2.0',
-        'method': 'notifications/initialized',
-      },
-      sessionId: sessionId,
-      protocolVersion: negotiatedVersion,
-    );
-
-    final (listBody, _, _) = await rpc(
-      <String, dynamic>{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
-      sessionId: sessionId,
-      protocolVersion: negotiatedVersion,
-    );
-    final tools = (listBody?['result'] as Map)['tools'] as List;
-    final names = tools.map((t) => (t as Map)['name'] as String).toSet();
-    // 精简注册模式（2026-10-26 用户拍板）：tools/list 只暴露两个入口工具。
-    expect(names, <String>{'gcm_help', 'gcm_call'});
-
-    final (helpBody, _, _) = await rpc(
-      <String, dynamic>{
-        'jsonrpc': '2.0',
-        'id': 3,
-        'method': 'tools/call',
+        'id': 1,
+        'method': 'initialize',
         'params': <String, dynamic>{
-          'name': 'gcm_help',
-          'arguments': <String, dynamic>{},
+          'protocolVersion': '2025-06-18',
+          'capabilities': <String, dynamic>{},
+          'clientInfo': <String, dynamic>{
+            'name': 'wiring-test',
+            'version': '0.0.0',
+          },
         },
-      },
-      sessionId: sessionId,
-      protocolVersion: negotiatedVersion,
-    );
-    final structured =
-        (helpBody?['result'] as Map)['structuredContent']
-            as Map<String, dynamic>;
-    final domains = structured['domains'] as Map<String, dynamic>;
-    final catalogNames = <String>{
-      for (final domainTools in domains.values)
-        for (final tool in domainTools as List) (tool as Map)['name'] as String,
-    };
+      });
+      expect(initBody?['result'], isNotNull);
+      final negotiatedVersion =
+          (initBody!['result'] as Map<String, dynamic>)['protocolVersion']
+              as String?;
 
-    const expected = {
-      'system_status',
-      'system_start',
-      'system_stop',
-      'container_list',
-      'container_inspect',
-      'container_stats',
-      'container_create',
-      'container_start',
-      'container_stop',
-      'container_restart',
-      'container_delete',
-      'container_kill',
-      'container_exec',
-      'image_list',
-      'image_inspect',
-      'image_delete',
-      'image_pull',
-      'image_save',
-      'image_load',
-      'mount_list',
-      'mount_inspect',
-      'network_list',
-      'network_get',
-      'compose_list',
-      'compose_config',
-      'compose_up',
-      'compose_down',
-      'project_list',
-      'project_get',
-      'project_init',
-      'project_build',
-      'project_test',
-      'project_reclaim',
-      'project_resource_record',
-      'project_cleanup_plan',
-      'project_cleanup_execute',
-      'project_resource_release_keep',
-      'project_publish',
-      'project_restore',
-      'registry_status',
-      'registry_start',
-      'registry_stop',
-    };
-    expect(catalogNames, hasLength(42), reason: 'catalog: $catalogNames');
+      // notifications/initialized（必须先于 tools/list）。
+      await rpc(
+        <String, dynamic>{
+          'jsonrpc': '2.0',
+          'method': 'notifications/initialized',
+        },
+        sessionId: sessionId,
+        protocolVersion: negotiatedVersion,
+      );
 
-    expect(
-      catalogNames,
-      expected,
-      reason:
-          'missing: ${expected.difference(catalogNames)}; '
-          'unexpected: ${catalogNames.difference(expected)}',
-    );
-    expect(structured['totalTools'], 42);
-  });
+      final (listBody, _, _) = await rpc(
+        <String, dynamic>{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
+        sessionId: sessionId,
+        protocolVersion: negotiatedVersion,
+      );
+      final tools = (listBody?['result'] as Map)['tools'] as List;
+      final names = tools.map((t) => (t as Map)['name'] as String).toSet();
+      // 精简注册模式（2026-10-26 用户拍板）：tools/list 只暴露两个入口工具。
+      expect(names, <String>{'gcm_help', 'gcm_call'});
+
+      final (helpBody, _, _) = await rpc(
+        <String, dynamic>{
+          'jsonrpc': '2.0',
+          'id': 3,
+          'method': 'tools/call',
+          'params': <String, dynamic>{
+            'name': 'gcm_help',
+            'arguments': <String, dynamic>{},
+          },
+        },
+        sessionId: sessionId,
+        protocolVersion: negotiatedVersion,
+      );
+      final structured =
+          (helpBody?['result'] as Map)['structuredContent']
+              as Map<String, dynamic>;
+      final domains = structured['domains'] as Map<String, dynamic>;
+      final catalogNames = <String>{
+        for (final domainTools in domains.values)
+          for (final tool in domainTools as List)
+            (tool as Map)['name'] as String,
+      };
+
+      const expected = {
+        'system_status',
+        'system_start',
+        'system_stop',
+        'container_list',
+        'container_inspect',
+        'container_stats',
+        'container_create',
+        'container_start',
+        'container_stop',
+        'container_restart',
+        'container_delete',
+        'container_kill',
+        'container_exec',
+        'image_list',
+        'image_inspect',
+        'image_delete',
+        'image_delete_audit',
+        'image_pull',
+        'image_save',
+        'image_load',
+        'mount_list',
+        'mount_inspect',
+        'network_list',
+        'network_get',
+        'compose_list',
+        'compose_config',
+        'compose_up',
+        'compose_down',
+        'project_list',
+        'project_get',
+        'project_init',
+        'project_build',
+        'project_test',
+        'project_reclaim',
+        'project_resource_record',
+        'project_cleanup_plan',
+        'project_cleanup_execute',
+        'project_resource_release_keep',
+        'project_publish',
+        'project_restore',
+        'registry_status',
+        'registry_start',
+        'registry_stop',
+      };
+      expect(
+        catalogNames,
+        hasLength(expected.length),
+        reason: 'catalog: $catalogNames',
+      );
+
+      expect(
+        catalogNames,
+        expected,
+        reason:
+            'missing: ${expected.difference(catalogNames)}; '
+            'unexpected: ${catalogNames.difference(expected)}',
+      );
+      expect(structured['totalTools'], expected.length);
+    },
+  );
 
   test('settings switch on launch starts the server; off stops it', () async {
     final controller = McpSettingsController(

@@ -16,6 +16,7 @@ import '../tool_catalog.dart';
 import '../tool_registrar.dart';
 
 import '../../services/errors.dart';
+import '../../services/image_deletion_audit.dart';
 import '../../services/image_models.dart';
 import '../../services/image_service.dart';
 import 'pagination.dart';
@@ -77,11 +78,57 @@ void registerImageTools(ToolRegistrar service, ImageService imageService) {
     'image_delete',
     callback: (args, extra) => guardToolCall(() async {
       final reference = args['reference'] as String;
-      await imageService.delete(reference);
+      final audit = await imageService.delete(
+        reference,
+        source: ImageDeletionSource.mcp,
+      );
       final normalized = validateImageReference(reference).reference;
       return (
-        data: <String, Object?>{'reference': normalized, 'deleted': true},
+        data: <String, Object?>{
+          'reference': normalized,
+          'deleted': true,
+          'auditStatus': ?audit?.name,
+        },
         summary: '已删除镜像 $normalized（tag 已移除，未引用的层由 GC 回收）',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'image_delete_audit',
+    callback: (args, extra) => guardToolCall(() async {
+      final since = _auditTime(args['since'] as String?);
+      final until = _auditTime(args['until'] as String?);
+      if (since != null && until != null && since.isAfter(until)) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          'since 必须早于或等于 until。',
+        );
+      }
+      final page = listPageArguments(args);
+      final result =
+          imageService.deletionAudit?.query(
+            since: since,
+            until: until,
+            project: args['project'] as String?,
+            reference: args['reference'] as String?,
+            imageId: args['imageId'] as String?,
+            result: args['result'] as String?,
+            limit: page.limit,
+            offset: page.offset,
+          ) ??
+          (entries: <Map<String, Object?>>[], total: 0);
+      return (
+        data: <String, Object?>{
+          'entries': result.entries,
+          ...listPageEnvelope(
+            total: result.total,
+            returned: result.entries.length,
+            offset: page.offset,
+          ),
+        },
+        summary: '共 ${result.total} 条镜像删除审计，本页 ${result.entries.length} 条。',
       );
     }),
   );
@@ -167,3 +214,26 @@ void registerImageTools(ToolRegistrar service, ImageService imageService) {
     }),
   );
 }
+
+DateTime? _auditTime(String? input) {
+  if (input == null) return null;
+  final match = _auditTimestamp.firstMatch(input);
+  if (match != null) {
+    final year = int.parse(match[1]!);
+    final month = int.parse(match[2]!);
+    final day = int.parse(match[3]!);
+    final date = DateTime.utc(year, month, day);
+    if (date.month == month && date.day == day) {
+      return DateTime.parse(input.toUpperCase());
+    }
+  }
+  throw const GcmException(
+    GcmErrorCode.invalidArgument,
+    '审计时间必须为含时区的 RFC 3339 时间。',
+  );
+}
+
+final _auditTimestamp = RegExp(
+  r'^(\d{4})-(\d{2})-(\d{2})[Tt](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d'
+  r'(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$',
+);

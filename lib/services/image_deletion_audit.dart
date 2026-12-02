@@ -1,0 +1,229 @@
+import 'dart:async';
+import 'dart:developer' as developer;
+import 'dart:io';
+
+import 'package:sqlite3/sqlite3.dart';
+
+import 'errors.dart';
+import 'image_models.dart';
+
+enum ImageDeletionSource {
+  mcp,
+  ui,
+  approvedCleanup,
+  projectReclaim,
+  publishDeleteLocal,
+  publishRollback,
+  service,
+}
+
+enum ImageDeletionResult { deleted, retained, failed }
+
+enum ImageDeletionAuditStatus { recorded, failed }
+
+/// Receipts accompany the operation outcome, including when storage fails.
+void addImageDeletionAuditStatus(
+  List<Map<String, Object?>> receipts,
+  String reference,
+  String? status,
+) {
+  if (status != null) {
+    receipts.add({'reference': reference, 'status': status});
+  }
+}
+
+class ImageDeletionAudit {
+  ImageDeletionAudit(File file, {DateTime Function()? clock})
+    : _file = file,
+      _clock = clock ?? DateTime.now;
+
+  final File _file;
+  final DateTime Function() _clock;
+  Timer? _midnight;
+
+  /// Check at startup and schedule the next local calendar midnight.
+  /// The app also calls this on resume to account for sleep or a zone change.
+  void startMaintenance() {
+    stopMaintenance();
+    try {
+      _prune(_clock());
+    } catch (error, stack) {
+      _log('cleanup', error, stack);
+    } finally {
+      final now = _clock().toLocal();
+      final midnight = DateTime(now.year, now.month, now.day + 1);
+      _midnight = Timer(midnight.difference(now), startMaintenance);
+    }
+  }
+
+  void stopMaintenance() => _midnight?.cancel();
+
+  ImageDeletionAuditStatus record({
+    required ImageDeletionSource source,
+    required String? project,
+    required String reference,
+    required String? imageId,
+    required String reason,
+    required ImageDeletionResult result,
+  }) {
+    try {
+      _withDatabase((db) {
+        db.execute(
+          'INSERT INTO image_deletion_audit '
+          '(time_us, source, project, reference, image_id, reason, result) '
+          'VALUES (?, ?, ?, ?, ?, ?, ?)',
+          [
+            _clock().microsecondsSinceEpoch,
+            source.name,
+            project,
+            reference,
+            imageId != null && isFullImageId(imageId) ? imageId : null,
+            reason,
+            result.name,
+          ],
+        );
+      });
+      return ImageDeletionAuditStatus.recorded;
+    } catch (error, stack) {
+      _log('write', error, stack);
+      return ImageDeletionAuditStatus.failed;
+    }
+  }
+
+  ({List<Map<String, Object?>> entries, int total}) query({
+    DateTime? since,
+    DateTime? until,
+    String? project,
+    String? reference,
+    String? imageId,
+    String? result,
+    required int limit,
+    required int offset,
+  }) {
+    final filters = <String, Object>{
+      if (since != null) 'time_us >= ?': since.microsecondsSinceEpoch,
+      if (until != null) 'time_us <= ?': until.microsecondsSinceEpoch,
+      'project = ?': ?project,
+      'reference = ?': ?reference,
+      'image_id = ?': ?imageId,
+      'result = ?': ?result,
+    };
+    final where = filters.isEmpty ? '' : ' WHERE ${filters.keys.join(' AND ')}';
+    final params = filters.values.toList();
+    try {
+      // Distinguish a missing database from permission or other path errors.
+      try {
+        _file.resolveSymbolicLinksSync();
+      } on FileSystemException catch (error) {
+        // The synchronous resolver can return a plain exception for ENOENT.
+        if (error is! PathNotFoundException && error.osError?.errorCode != 2) {
+          rethrow;
+        }
+        return (entries: const [], total: 0);
+      }
+      return _withDatabase((db) {
+        db.execute('BEGIN');
+        final total =
+            db
+                    .select(
+                      'SELECT COUNT(*) AS total FROM image_deletion_audit$where',
+                      params,
+                    )
+                    .single['total']
+                as int;
+        final entries = db
+            .select(
+              'SELECT * FROM image_deletion_audit$where '
+              'ORDER BY time_us DESC, id DESC LIMIT ? OFFSET ?',
+              [...params, limit, offset],
+            )
+            .map(
+              (row) => <String, Object?>{
+                'time': DateTime.fromMicrosecondsSinceEpoch(
+                  row['time_us'] as int,
+                  isUtc: true,
+                ).toIso8601String(),
+                'source': row['source'],
+                'project': row['project'],
+                'reference': row['reference'],
+                'imageId': row['image_id'],
+                'reason': row['reason'],
+                'result': row['result'],
+              },
+            )
+            .toList(growable: false);
+        db.execute('COMMIT');
+        return (entries: entries, total: total);
+      }, readOnly: true);
+    } catch (error, stack) {
+      _log('read', error, stack);
+      throw GcmException(GcmErrorCode.internal, '无法读取镜像删除审计。', cause: error);
+    }
+  }
+
+  void _prune(DateTime now) {
+    final local = now.toLocal();
+    final day = local.year * 10000 + local.month * 100 + local.day;
+    final cutoff = now.subtract(const Duration(days: 7));
+    _withDatabase((db) {
+      // Taking the write lock before reading the marker prevents a second
+      // app instance or a restart from repeating that day's cleanup.
+      db.execute('BEGIN IMMEDIATE');
+      db.execute(
+        'INSERT INTO image_deletion_audit_maintenance (id, day) VALUES (1, ?) '
+        'ON CONFLICT(id) DO UPDATE SET day = excluded.day WHERE day < excluded.day',
+        [day],
+      );
+      if (db.updatedRows != 0) {
+        db.execute('DELETE FROM image_deletion_audit WHERE time_us < ?', [
+          cutoff.microsecondsSinceEpoch,
+        ]);
+      }
+      db.execute('COMMIT');
+    });
+  }
+
+  T _withDatabase<T>(T Function(Database) use, {bool readOnly = false}) {
+    if (!readOnly) _file.parent.createSync(recursive: true);
+    final db = sqlite3.open(
+      _file.path,
+      mode: readOnly ? OpenMode.readOnly : OpenMode.readWriteCreate,
+    );
+    try {
+      db.execute('PRAGMA busy_timeout = 500');
+      if (!readOnly) _initializeSchema(db);
+      return use(db);
+    } finally {
+      db.dispose();
+    }
+  }
+
+  void _initializeSchema(Database db) {
+    db.execute('''
+        CREATE TABLE IF NOT EXISTS image_deletion_audit (
+          id INTEGER PRIMARY KEY,
+          time_us INTEGER NOT NULL, source TEXT NOT NULL, project TEXT,
+          reference TEXT NOT NULL, image_id TEXT, reason TEXT NOT NULL,
+          result TEXT NOT NULL
+        )
+      ''');
+    db.execute('''
+        CREATE INDEX IF NOT EXISTS image_deletion_audit_recent
+        ON image_deletion_audit (time_us DESC, id DESC)
+      ''');
+    db.execute('''
+        CREATE TABLE IF NOT EXISTS image_deletion_audit_maintenance (
+          id INTEGER PRIMARY KEY CHECK (id = 1), day INTEGER NOT NULL
+        )
+      ''');
+  }
+
+  static void _log(String action, Object error, StackTrace stack) {
+    developer.log(
+      'Image deletion audit $action failed',
+      name: 'ImageDeletionAudit',
+      error: error,
+      stackTrace: stack,
+    );
+  }
+}

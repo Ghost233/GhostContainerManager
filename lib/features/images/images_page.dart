@@ -16,6 +16,7 @@ import 'package:flutter/material.dart' hide ImageInfo;
 
 import '../../app/placeholders.dart';
 import '../../services/errors.dart';
+import '../../services/image_deletion_audit.dart';
 import '../../services/image_models.dart';
 import '../../services/image_service.dart';
 import '../../ui/colors.dart';
@@ -176,10 +177,15 @@ class _ImagesPageState extends State<ImagesPage> {
     if (confirmed != true || !mounted) return;
     setState(() => _deleting.add(image.reference));
     try {
-      await widget.service.delete(
+      final audit = await widget.service.delete(
         image.reference,
         expectedImageId: image.digest,
+        source: ImageDeletionSource.ui,
       );
+      if (mounted && audit == ImageDeletionAuditStatus.failed) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('镜像已删除，删除审计写入失败。')));
+      }
       await _refresh();
     } on GcmException catch (e) {
       // 先清行内 spinner 再弹错误对话框（弹窗期间不能留着无限动画）。
@@ -194,7 +200,8 @@ class _ImagesPageState extends State<ImagesPage> {
             width: 480,
             child: Text(
               '${e.message}\n错误码：${e.code.wireName}'
-              '${e.hint != null ? '\n${e.hint}' : ''}',
+              '${e.hint != null ? '\n${e.hint}' : ''}'
+              '${e.auditStatus == ImageDeletionAuditStatus.failed.name ? '\n删除审计写入失败。' : ''}',
             ),
           ),
           actions: [

@@ -187,6 +187,7 @@ JsonObject _projectReclaimOutput() => JsonObject(
     'disk': const JsonObject(),
     'errors': const JsonArray(items: JsonString()),
     'imageCandidates': const JsonObject(),
+    'imageDeletionAudit': _imageDeletionAuditReceipts,
   },
   required: ['project', 'containers', 'images', 'disk', 'errors'],
 );
@@ -196,6 +197,7 @@ JsonObject _projectPublishOutput() => JsonObject(
     'project': const JsonString(),
     'pushed': const JsonArray(items: JsonObject()),
     'retainedLocal': const JsonArray(items: JsonObject()),
+    'imageDeletionAudit': _imageDeletionAuditReceipts,
   },
   required: ['project', 'pushed'],
 );
@@ -220,6 +222,16 @@ JsonObject _registryStatusOutput() => JsonObject(
 
 const String _referenceDescription =
     'Docker 镜像引用：name:tag、name@sha256:digest 或镜像 ID；普通名称省略 tag 时默认 :latest。';
+
+const _imageDeletionAuditReceipts = JsonArray(
+  items: JsonObject(
+    properties: {
+      'reference': JsonString(),
+      'status': JsonString(enumValues: ['recorded', 'failed']),
+    },
+    required: ['reference', 'status'],
+  ),
+);
 
 /// issue #31：全部列表工具统一的分页入参。limit 默认 50、上限 500；
 /// 超出 [1, 500] 由 gcm_call 分发前的 schema 校验拒绝（INVALID_ARGUMENT），
@@ -689,7 +701,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
     ),
     annotations: _annotations('Execute Container Command'),
   ),
-  // ---- image（6）----
+  // ---- image ----
   ToolCatalogEntry(
     name: 'image_list',
     domain: 'image',
@@ -776,6 +788,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
       properties: <String, JsonSchema>{
         'reference': const JsonString(),
         'deleted': const JsonBoolean(),
+        'auditStatus': const JsonString(enumValues: ['recorded', 'failed']),
       },
       required: ['reference', 'deleted'],
     ),
@@ -784,6 +797,63 @@ final List<ToolCatalogEntry> kToolCatalog = [
       destructive: true,
       idempotent: true,
     ),
+  ),
+  ToolCatalogEntry(
+    name: 'image_delete_audit',
+    domain: 'image',
+    title: 'Query Image Deletion Audit',
+    description:
+        '查询最近七天的镜像删除、保留与失败记录，含已删除镜像。按时间倒序分页。'
+        '筛选条件同时生效，项目、引用与镜像 ID 精确匹配。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'since': JsonString(
+          format: 'date-time',
+          description: '含时区的 RFC 3339 起始时间（含）',
+        ),
+        'until': JsonString(
+          format: 'date-time',
+          description: '含时区的 RFC 3339 截止时间（含）',
+        ),
+        'project': JsonString(),
+        'reference': JsonString(),
+        'imageId': JsonString(),
+        'result': JsonString(enumValues: ['deleted', 'retained', 'failed']),
+        ..._listPageInputProperties,
+      },
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'entries': JsonArray(
+          items: JsonObject(
+            properties: <String, JsonSchema>{
+              'time': JsonString(),
+              'source': JsonString(),
+              'project': JsonUnion([JsonString(), JsonNull()]),
+              'reference': JsonString(),
+              'imageId': JsonUnion([JsonString(), JsonNull()]),
+              'reason': JsonString(),
+              'result': JsonString(
+                enumValues: ['deleted', 'retained', 'failed'],
+              ),
+            },
+            required: [
+              'time',
+              'source',
+              'project',
+              'reference',
+              'imageId',
+              'reason',
+              'result',
+            ],
+          ),
+        ),
+        ..._listPageOutputProperties,
+      },
+      required: ['entries', ..._listPageRequired],
+    ),
+    annotations: _readOnly('Query Image Deletion Audit'),
   ),
   ToolCatalogEntry(
     name: 'image_pull',
@@ -1375,6 +1445,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'deleted': JsonArray(items: JsonString()),
         'skipped': JsonArray(items: JsonObject()),
         'failed': JsonArray(items: JsonObject()),
+        'imageDeletionAudit': _imageDeletionAuditReceipts,
       },
       required: ['project', 'planId', 'deleted', 'skipped', 'failed'],
     ),

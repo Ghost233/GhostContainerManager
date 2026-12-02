@@ -2,6 +2,10 @@ library;
 
 import 'errors.dart';
 
+final _fullImageId = RegExp(r'^sha256:[0-9a-f]{64}$');
+
+bool isFullImageId(String value) => _fullImageId.hasMatch(value);
+
 /// Validates a user-supplied image reference and returns the normalized
 /// `name:tag` form (tag-less input defaults to `:latest`, matching upstream
 /// CLI behaviour).

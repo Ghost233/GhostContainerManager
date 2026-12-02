@@ -31,6 +31,7 @@ class GcmException implements Exception {
     this.hint,
     this.source,
     this.cause,
+    this.auditStatus,
   });
 
   final GcmErrorCode code;
@@ -44,8 +45,20 @@ class GcmException implements Exception {
   /// Original error / raw output kept for diagnostics.
   final Object? cause;
 
+  final String? auditStatus;
+
+  GcmException withAuditStatus(String status) => GcmException(
+    code,
+    message,
+    hint: hint,
+    source: source,
+    cause: cause,
+    auditStatus: status,
+  );
+
   /// JSON-serialisable MCP tool-error payload (`isError: true` content).
   Map<String, Object?> toWire() => <String, Object?>{
+    'auditStatus': ?auditStatus,
     'error': <String, Object?>{
       'code': code.wireName,
       'message': message,

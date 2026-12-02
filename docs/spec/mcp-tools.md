@@ -6,7 +6,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 |---|---|
 | system | `system_status`, `system_start`, `system_stop` |
 | container | `container_list`, `container_inspect`, `container_stats`, `container_create`, `container_start`, `container_stop`, `container_restart`, `container_kill`, `container_delete`, `container_exec` |
-| image | `image_list`, `image_inspect`, `image_delete`, `image_pull`, `image_save`, `image_load` |
+| image | `image_list`, `image_inspect`, `image_delete`, `image_delete_audit`, `image_pull`, `image_save`, `image_load` |
 | mount | `mount_list`, `mount_inspect` |
 | network | `network_list`, `network_get` |
 | compose | `compose_list`, `compose_config`, `compose_up`, `compose_down` |
@@ -32,6 +32,12 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 - 文件始终在 **GCM 所在电脑** 上，不是远程 Docker 主机的路径。远程 context 由 Docker CLI 传输归档。导入前确认本机临时目录有足够容纳一份归档的空间。导入超时或连接中断后先检查目标镜像，不能直接假定未导入或重试。
 
 ## 结果与资源保护
+
+通过 `gcm_call` 调用 `image_delete_audit`，用 `since` 和 `until` 指定包含边界的 RFC 3339 时间范围。可按 `project`、`reference`、`imageId` 与 `result` 精确匹配，多个条件同时生效。`result` 接受 `deleted`、`retained` 或 `failed`。记录按时间倒序排列，同一时间先返回后写入的记录。分页使用现有 `limit` / `offset` 契约。
+
+每条记录包含 UTC `time`、`source`、`project`、`reference`、`imageId`、`reason` 与 `result`。项目归属不明确或操作未取得完整镜像 ID 时，相应字段为 `null`。被参数校验拒绝的镜像引用不写入数据库。审计保存于 GCM 本机的 SQLite 数据库，已删除镜像仍可查询。首次建库前查询返回空页，查询本身不初始化数据库。启动和本机零点检查七天保留期，每自然日最多清理一次。
+
+`image_delete` 在真实结果旁返回 `auditStatus`（`recorded` 或 `failed`）。项目清理、回收和发布返回 `imageDeletionAudit`，逐引用给出审计状态。发布失败回滚的审计状态随原错误返回。计划和 dry-run 不写审计。
 
 协议错误留在 JSON-RPC；业务失败返回 isError 和结构化 error（code/message/hint/source）。exec 和测试的非零退出保留为结果数据，超时和取消不计为通过。源数据与原始错误用于诊断，不把清理失败覆盖为业务成功。
 

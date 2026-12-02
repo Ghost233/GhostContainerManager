@@ -6,15 +6,20 @@ import 'package:ghost_container_manager/bridge/docker_container_bridge.dart';
 import 'package:ghost_container_manager/bridge/project_cli_adapter.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/errors.dart';
+import 'package:ghost_container_manager/services/image_deletion_audit.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 
 void main() {
-  final live = Platform.environment['GCM_TEST_IMAGE_RETENTION'] == '1';
+  final verifyAudit =
+      Platform.environment['GCM_TEST_IMAGE_DELETION_AUDIT'] == '1';
+  final live =
+      verifyAudit || Platform.environment['GCM_TEST_IMAGE_RETENTION'] == '1';
   test(
     'retention protects isolated Docker images across deletion entry points',
     () async {
-      final project = 'gcm74-${DateTime.now().microsecondsSinceEpoch}';
+      final prefix = verifyAudit ? 'gcm75' : 'gcm74';
+      final project = '$prefix-${DateTime.now().microsecondsSinceEpoch}';
       final owner = '$project-owner';
       final archive = '$project-archive';
       final source = '$archive-image:latest';
@@ -22,7 +27,9 @@ void main() {
       final target = '$localRegistryPrefix/$source';
       final reclaim = '$owner-image:latest';
       final registry = '$project-registry';
-      final temp = await Directory.systemTemp.createTemp('gcm74-');
+      final temp = await Directory.systemTemp.createTemp('$prefix-');
+      final auditFile = File('${temp.path}/audit.sqlite3');
+      final audit = verifyAudit ? ImageDeletionAudit(auditFile) : null;
       final bridge = DockerContainerBridge(
         processStarter: (args) => Process.start('docker', [
           ...args,
@@ -39,7 +46,11 @@ void main() {
         ]),
       );
       final containers = ContainerService(bridge: bridge);
-      final images = ImageService(bridge: bridge, containerService: containers);
+      final images = ImageService(
+        bridge: bridge,
+        containerService: containers,
+        deletionAudit: audit,
+      );
       final projects = ProjectService(
         cli: _IsolatedProjectCli(bridge),
         containerService: containers,
@@ -101,6 +112,7 @@ void main() {
           resultsCollected: true,
         );
         final plan = await projects.planProjectCleanup(project: archive);
+        if (audit != null) expect(audit.query(limit: 1, offset: 0).total, 0);
         final candidateId = candidate['id'] as String;
         expect(
           (plan['candidates'] as List).map((row) => (row as Map)['id']),
@@ -122,7 +134,10 @@ void main() {
           {'id': candidateId, 'reason': 'keep'},
         ]);
         for (final reference in [source, alias, imageId]) {
-          await expectLater(images.delete(reference), throwsA(kept));
+          await expectLater(
+            images.delete(reference, source: ImageDeletionSource.ui),
+            throwsA(kept),
+          );
         }
         await expectLater(
           projects.publishProject(project: archive, name: 'image'),
@@ -139,6 +154,13 @@ void main() {
           project: project,
           recordId: retained['id'] as String,
         );
+        if (audit != null) {
+          // Docker refuses rm by ID while several named references exist.
+          await expectLater(
+            images.delete(imageId, source: ImageDeletionSource.mcp),
+            throwsA(isA<GcmException>()),
+          );
+        }
         await expectLater(
           projects.publishProject(project: archive, name: 'image'),
           throwsA(isA<GcmException>()),
@@ -263,10 +285,12 @@ void main() {
         await expectLater(images.inspect(source), throwsA(missing));
         await expectLater(images.inspect(target), throwsA(missing));
 
+        final beforePreview = audit?.query(limit: 1, offset: 0).total;
         final preview = await projects.reclaimProject(
           project: owner,
           dryRun: true,
         );
+        expect(audit?.query(limit: 1, offset: 0).total, beforePreview);
         expect(preview.imageCandidates.keys, [reclaim]);
         final reclaimKeep = await projects.recordProjectResource(
           project: owner,
@@ -290,6 +314,51 @@ void main() {
         );
         expect(reclaimed.deletedImages, [reclaim]);
         await expectLater(images.inspect(reclaim), throwsA(missing));
+        if (audit != null) {
+          final reopened = ImageDeletionAudit(auditFile);
+          final entries = reopened.query(limit: 50, offset: 0).entries;
+          List<({Object? result, Object? reason})> outcomes(String source) => [
+            for (final e in entries)
+              if (e['source'] == source)
+                (result: e['result'], reason: e['reason']),
+          ];
+          expect(outcomes('approvedCleanup'), [
+            (result: 'deleted', reason: 'eligible'),
+            (result: 'retained', reason: 'identityChanged'),
+            (result: 'retained', reason: 'keep'),
+          ]);
+          expect(outcomes('publishRollback'), [
+            (result: 'deleted', reason: 'eligible'),
+            (result: 'retained', reason: 'keep'),
+          ]);
+          expect(outcomes('publishDeleteLocal'), [
+            (result: 'deleted', reason: 'eligible'),
+            (result: 'deleted', reason: 'eligible'),
+            (result: 'retained', reason: 'keep'),
+            (result: 'retained', reason: 'keep'),
+          ]);
+          expect(outcomes('projectReclaim'), [
+            (result: 'deleted', reason: 'eligible'),
+            (result: 'retained', reason: 'keep'),
+          ]);
+          expect(
+            outcomes('ui'),
+            List.filled(3, (result: 'retained', reason: 'keep')),
+          );
+          expect(outcomes('mcp').single.result, 'failed');
+          expect(
+            reopened
+                .query(
+                  project: owner,
+                  reference: reclaim,
+                  result: 'deleted',
+                  limit: 1,
+                  offset: 0,
+                )
+                .total,
+            1,
+          );
+        }
       } finally {
         if (registryAttempted) {
           await bridge.cliRun(['container', 'rm', '-f', '-v', registry]);

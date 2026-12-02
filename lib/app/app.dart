@@ -6,6 +6,7 @@
 library;
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 
@@ -16,8 +17,10 @@ import '../features/settings/mcp_settings_controller.dart';
 import '../features/system/onboarding_page.dart';
 import '../features/system/readiness_controller.dart';
 import '../launcher/maclauncher_bridge.dart';
+import '../services/app_constants.dart';
 import '../services/compose_service.dart';
 import '../services/container_service.dart';
+import '../services/image_deletion_audit.dart';
 import '../services/image_service.dart';
 import '../services/mount_service.dart';
 import '../services/network_service.dart';
@@ -57,6 +60,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
   late final SystemService _systemService;
   late final ContainerService _containerService;
   late final ImageService _imageService;
+  AppLifecycleListener? _auditLifecycle;
   late final MountService _mountService;
   late final NetworkService _networkService;
   late final ComposeService _composeService;
@@ -77,10 +81,23 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
     final bridge = widget.bridge ?? DockerContainerBridge();
     _systemService = SystemService(bridge: bridge);
     _containerService = ContainerService(bridge: bridge);
+    final home = Platform.environment['HOME'] ?? '.';
+    final audit = widget.bridge == null
+        ? ImageDeletionAudit(
+            File(
+              '$home/Library/Application Support/$applicationBundleId/image-deletion-audit.sqlite3',
+            ),
+          )
+        : null;
     _imageService = ImageService(
       bridge: bridge,
       containerService: _containerService,
+      deletionAudit: audit,
     );
+    if (audit != null) {
+      audit.startMaintenance();
+      _auditLifecycle = AppLifecycleListener(onResume: audit.startMaintenance);
+    }
     _mountService = MountService(containerService: _containerService);
     _networkService = NetworkService(
       bridge: bridge,
@@ -146,6 +163,8 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
     // the public switch stops the server without reaching into settings.
     unawaited(_mcp.setEnabled(false));
     _mcp.dispose();
+    _auditLifecycle?.dispose();
+    _imageService.deletionAudit?.stopMaintenance();
     _menuBar.dispose();
     // 先断开 MacLauncher（取消在飞日志、关闭 SDK），再停容器服务。
     unawaited(_launcher?.dispose());

@@ -18,41 +18,61 @@ import '../bridge/container_bridge.dart';
 import 'container_service.dart';
 import 'errors.dart';
 import 'image_archive.dart';
+import 'image_deletion_audit.dart';
 import 'image_models.dart';
 
 /// A verified reason that GCM retained a local image reference.
 class ImageDeletionBlocked extends GcmException {
-  const ImageDeletionBlocked(this.reason, String message, {super.hint})
-    : super(GcmErrorCode.conflict, message);
+  const ImageDeletionBlocked(
+    this.reason,
+    String message, {
+    super.hint,
+    super.auditStatus,
+  }) : super(GcmErrorCode.conflict, message);
 
   final String reason;
+
+  @override
+  ImageDeletionBlocked withAuditStatus(String status) =>
+      ImageDeletionBlocked(reason, message, hint: hint, auditStatus: status);
 }
 
 class ImageService {
   ImageService({
     required ContainerBridge bridge,
     ContainerService? containerService,
+    this.deletionAudit,
   }) : _bridge = bridge,
        _containerService = containerService,
        archives = ImageArchiveService(bridge);
 
   final ContainerBridge _bridge;
   final ImageArchiveService archives;
+  final ImageDeletionAudit? deletionAudit;
 
   /// Used only for the delete in-use pre-check. When null (e.g. minimal
   /// wiring), the pre-check is skipped and the upstream error passes
   /// through [mapImageFailure] instead.
   final ContainerService? _containerService;
-  static final _imageIdPattern = RegExp(r'^sha256:[0-9a-f]{64}$');
-  Future<bool> Function(String imageId)? _isRetained;
+  Future<({bool keep, String? project})> Function(
+    String reference,
+    String imageId,
+  )?
+  _retention;
   Future<void> _retentionTail = Future<void>.value();
 
   /// ProjectCleanup supplies the shared, persisted project relationship store.
-  void bindImageRetention(Future<bool> Function(String imageId) isRetained) {
-    if (_isRetained != null) {
+  void bindImageRetention(
+    Future<({bool keep, String? project})> Function(
+      String reference,
+      String imageId,
+    )
+    retention,
+  ) {
+    if (_retention != null) {
       throw StateError('Image retention is already bound');
     }
-    _isRetained = isRetained;
+    _retention = retention;
   }
 
   /// Serialize GCM keep writes with the final check and the delete command.
@@ -67,7 +87,7 @@ class ImageService {
 
   String requireImageId(ImageInspection image) {
     final imageId = image.digest;
-    if (imageId == null || !_imageIdPattern.hasMatch(imageId)) {
+    if (imageId == null || !isFullImageId(imageId)) {
       throw ImageDeletionBlocked(
         'identityUnknown',
         '无法核实镜像 ${image.reference} 的完整 ID。',
@@ -110,29 +130,69 @@ class ImageService {
   /// images referenced by ANY container are refused up front with
   /// [GcmErrorCode.conflict] naming the referencing containers — clearer
   /// than the upstream error. Without one, the upstream refusal is mapped.
-  Future<void> delete(
+  Future<ImageDeletionAuditStatus?> delete(
     String reference, {
     String? expectedImageId,
     String? expectedProject,
+    String? project,
+    ImageDeletionSource source = ImageDeletionSource.service,
   }) => serializeImageRetention(() async {
-    final imageId = await checkDeletion(
-      reference,
-      expectedImageId: expectedImageId,
-      expectedProject: expectedProject,
+    final auditedReference = validateImageReference(reference).reference;
+    var auditedId = expectedImageId;
+    var auditedProject = project ?? expectedProject;
+    ImageDeletionAuditStatus? record(
+      ImageDeletionResult result,
+      String reason,
+    ) => deletionAudit?.record(
+      source: source,
+      project: auditedProject,
+      reference: auditedReference,
+      imageId: auditedId,
+      reason: reason,
+      result: result,
     );
-    final parsed = validateImageReference(reference);
-    // Resolve the mutable reference again after the asynchronous policy and
-    // container reads. Docker has no atomic compare-and-remove for tags.
-    await _checkIdentity(parsed.reference, imageId, expectedProject);
     try {
-      await _bridge.imageDelete(parsed.reference);
-    } on BridgeCallException catch (e) {
-      throw mapImageFailure(
-        e,
-        operation: 'delete',
-        reference: parsed.reference,
+      final imageId = await _checkDeletion(
+        auditedReference,
+        expectedImageId: expectedImageId,
+        expectedProject: expectedProject,
+        onIdentity: (image, imageId) {
+          auditedId ??= imageId;
+          auditedProject ??= image.labels['com.ghost233.project'];
+        },
+        onProject: (project) => auditedProject ??= project,
       );
+      // Resolve the mutable reference again after the asynchronous policy and
+      // container reads. Docker has no atomic compare-and-remove for tags.
+      await _checkIdentity(auditedReference, imageId, expectedProject);
+      try {
+        await _bridge.imageDelete(auditedReference);
+      } on BridgeCallException catch (error) {
+        throw mapImageFailure(
+          error,
+          operation: 'delete',
+          reference: auditedReference,
+        );
+      }
+    } catch (error, stack) {
+      final status = switch (error) {
+        ImageDeletionBlocked(:final reason) => record(
+          ImageDeletionResult.retained,
+          reason,
+        ),
+        GcmException(:final code) => record(
+          ImageDeletionResult.failed,
+          code.wireName,
+        ),
+        _ => record(ImageDeletionResult.failed, GcmErrorCode.internal.wireName),
+      };
+      if (status == null) rethrow;
+      final failure = error is GcmException
+          ? error
+          : GcmException(GcmErrorCode.internal, '删除镜像失败。', cause: error);
+      Error.throwWithStackTrace(failure.withAuditStatus(status.name), stack);
     }
+    return record(ImageDeletionResult.deleted, 'eligible');
   });
 
   /// Reads current conditions for a deletion or its read-only preview.
@@ -140,14 +200,29 @@ class ImageService {
     String reference, {
     String? expectedImageId,
     String? expectedProject,
+  }) => _checkDeletion(
+    reference,
+    expectedImageId: expectedImageId,
+    expectedProject: expectedProject,
+  );
+
+  Future<String> _checkDeletion(
+    String reference, {
+    String? expectedImageId,
+    String? expectedProject,
+    void Function(ImageInspection image, String imageId)? onIdentity,
+    void Function(String? project)? onProject,
   }) async {
     final parsed = validateImageReference(reference);
     final imageId = await _checkIdentity(
       parsed.reference,
       expectedImageId,
       expectedProject,
+      onIdentity: onIdentity,
     );
-    if (await _isRetained?.call(imageId) ?? false) {
+    final retention = await _retention?.call(parsed.reference, imageId);
+    onProject?.call(retention?.project);
+    if (retention?.keep ?? false) {
       throw ImageDeletionBlocked(
         'keep',
         '镜像 ${parsed.reference}（$imageId）受项目保留记录保护。',
@@ -169,8 +244,9 @@ class ImageService {
   Future<String> _checkIdentity(
     String reference,
     String? expectedImageId,
-    String? expectedProject,
-  ) async {
+    String? expectedProject, {
+    void Function(ImageInspection image, String imageId)? onIdentity,
+  }) async {
     final ImageInspection image;
     try {
       image = await inspect(reference);
@@ -181,6 +257,7 @@ class ImageService {
       throw ImageDeletionBlocked('identityUnknown', '镜像 $reference 已无法解析。');
     }
     final imageId = requireImageId(image);
+    onIdentity?.call(image, imageId);
     if (expectedImageId != null && imageId != expectedImageId) {
       throw ImageDeletionBlocked(
         'identityChanged',
@@ -207,7 +284,7 @@ class ImageService {
       final image = container.rawConfiguration['image'];
       final descriptor = image is Map ? image['descriptor'] : null;
       final digest = descriptor is Map ? descriptor['digest'] : null;
-      if (digest is String && _imageIdPattern.hasMatch(digest)) {
+      if (digest is String && isFullImageId(digest)) {
         if (digest == imageId) users.add(container.id);
       } else {
         aliases ??= {

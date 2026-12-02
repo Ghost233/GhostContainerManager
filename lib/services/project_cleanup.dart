@@ -12,6 +12,7 @@ import 'dart:math';
 import 'container_models.dart';
 import 'container_service.dart';
 import 'errors.dart';
+import 'image_deletion_audit.dart';
 import 'image_models.dart';
 import 'image_service.dart';
 
@@ -32,7 +33,7 @@ class _CleanupPlan {
   _CleanupPlan(this.project, this.expiresAt, this.candidates);
   final String project;
   final DateTime expiresAt;
-  final Map<String, String> candidates;
+  final Map<String, _Resource> candidates;
 }
 
 /// One shared instance serializes relationship writes and cleanup execution.
@@ -46,9 +47,7 @@ class ProjectCleanup {
   }) : _containers = containers,
        _images = images,
        _clock = clock ?? DateTime.now {
-    _images.bindImageRetention(
-      (imageId) async => _keepsImage(await _all(), imageId),
-    );
+    _images.bindImageRetention(_imageRetention);
   }
 
   /// Null selects an isolated in-memory store for UI tests.
@@ -175,6 +174,25 @@ class ProjectCleanup {
             row.identity == imageId &&
             row.data['keep'] == true,
       );
+
+  Future<({bool keep, String? project})> _imageRetention(
+    String reference,
+    String imageId,
+  ) async {
+    final records = await _all();
+    final exact = <String>{};
+    final projects = <String>{};
+    for (final row in records) {
+      if (row.kind != 'image' || row.identity != imageId) continue;
+      projects.add(row.project);
+      if (row.reference == reference) exact.add(row.project);
+    }
+    final owners = exact.isEmpty ? projects : exact;
+    return (
+      keep: _keepsImage(records, imageId),
+      project: owners.length == 1 ? owners.single : null,
+    );
+  }
 
   /// Change only the identified record, even if its tag now points elsewhere.
   Future<Map<String, Object?>> releaseKeep({
@@ -440,9 +458,7 @@ class ProjectCleanup {
     final expires = _clock().add(const Duration(minutes: 30));
     _plans[planId] = _CleanupPlan(project, expires, {
       for (final row in candidates)
-        row['id'] as String: jsonEncode(
-          all.singleWhere((r) => r.id == row['id']).data,
-        ),
+        row['id'] as String: all.singleWhere((r) => r.id == row['id']),
     });
     return {
       'project': project,
@@ -482,35 +498,62 @@ class ProjectCleanup {
     final deleted = <String>[];
     final skipped = <Map<String, Object?>>[];
     final failed = <Map<String, Object?>>[];
+    final audit = <Map<String, Object?>>[];
     // Containers first; images are evaluated against fresh runtime references.
-    final initial = await _read(project);
-    final ids = [...approved]
+    final candidates = [for (final id in approved) plan.candidates[id]!]
       ..sort((a, b) {
-        final ak = initial.where((r) => r.id == a).firstOrNull?.kind ?? '';
-        final bk = initial.where((r) => r.id == b).firstOrNull?.kind ?? '';
-        final order = ak.compareTo(bk);
-        return order == 0 ? a.compareTo(b) : order;
+        final order = a.kind.compareTo(b.kind);
+        return order == 0 ? a.id.compareTo(b.id) : order;
       });
-    for (final id in ids) {
+    for (final candidate in candidates) {
+      final id = candidate.id;
+      final isImage = candidate.kind == 'image';
+      var reachedDelete = false;
+      void reportAudit(String? status) =>
+          addImageDeletionAuditStatus(audit, candidate.reference, status);
+      void auditDecision(ImageDeletionResult result, String reason) {
+        if (!isImage) return;
+        reportAudit(
+          _images.deletionAudit
+              ?.record(
+                source: ImageDeletionSource.approvedCleanup,
+                project: project,
+                reference: candidate.reference,
+                imageId: candidate.identity,
+                result: result,
+                reason: reason,
+              )
+              .name,
+        );
+      }
+
       try {
         final all = await _all();
         final row = all
             .where((r) => r.id == id && r.project == project)
             .firstOrNull;
         String? reason;
-        if (row == null || jsonEncode(row.data) != plan.candidates[id]) {
+        if (row == null || jsonEncode(row.data) != jsonEncode(candidate.data)) {
           reason = 'recordChanged';
         } else {
           reason = await _retention(row, all);
         }
         if (reason != null) {
+          auditDecision(ImageDeletionResult.retained, reason);
           skipped.add({'id': id, 'reason': reason});
           continue;
         }
         if (row!.kind == 'container') {
           await _containers.delete(row.reference, force: false);
         } else {
-          await _images.delete(row.reference, expectedImageId: row.identity);
+          reachedDelete = true;
+          final status = await _images.delete(
+            row.reference,
+            expectedImageId: row.identity,
+            project: project,
+            source: ImageDeletionSource.approvedCleanup,
+          );
+          reportAudit(status?.name);
         }
         // Persist before reporting success. Disk errors are returned explicitly.
         final remaining = await _read(project);
@@ -518,8 +561,23 @@ class ProjectCleanup {
         await _write(project, remaining);
         deleted.add(id);
       } on ImageDeletionBlocked catch (error) {
+        if (reachedDelete) {
+          reportAudit(error.auditStatus);
+        } else {
+          auditDecision(ImageDeletionResult.retained, error.reason);
+        }
         skipped.add({'id': id, 'reason': error.reason});
       } on Object catch (error) {
+        if (reachedDelete) {
+          if (error is GcmException) reportAudit(error.auditStatus);
+        } else {
+          auditDecision(
+            ImageDeletionResult.failed,
+            error is GcmException
+                ? error.code.wireName
+                : GcmErrorCode.internal.wireName,
+          );
+        }
         failed.add({'id': id, 'error': error.toString()});
       }
     }
@@ -529,6 +587,7 @@ class ProjectCleanup {
       'deleted': deleted,
       'skipped': skipped,
       'failed': failed,
+      if (audit.isNotEmpty) 'imageDeletionAudit': audit,
     };
   });
 }

@@ -53,8 +53,8 @@ void main() {
   });
 
   group('tool catalog', () {
-    test('42 entries across eight domains, matching the v1 spec', () {
-      expect(kToolCatalog, hasLength(42));
+    test('43 entries across eight domains, matching the v1 spec', () {
+      expect(kToolCatalog, hasLength(43));
       final byDomain = catalogByDomain();
       expect(byDomain.keys, <String>[
         'system',
@@ -68,7 +68,7 @@ void main() {
       ]);
       expect(byDomain['system'], hasLength(3));
       expect(byDomain['container'], hasLength(10));
-      expect(byDomain['image'], hasLength(6));
+      expect(byDomain['image'], hasLength(7));
       expect(byDomain['mount'], hasLength(2));
       expect(byDomain['network'], hasLength(2));
       expect(byDomain['compose'], hasLength(4));
@@ -193,6 +193,7 @@ void main() {
         'image_list': true,
         'image_inspect': true,
         'image_delete': true,
+        'image_delete_audit': true,
         'image_pull': true,
         'image_save': false,
         'image_load': false,

@@ -20,6 +20,7 @@ import 'container_models.dart';
 import 'container_service.dart';
 import 'directory_registry.dart';
 import 'errors.dart';
+import 'image_deletion_audit.dart';
 import 'image_models.dart';
 import 'image_service.dart';
 import 'project_build_log_store.dart';
@@ -235,17 +236,20 @@ class ProjectPublishResult {
     required this.project,
     required this.pushed,
     this.retainedLocal = const [],
+    this.imageDeletionAudit = const [],
   });
 
   final String project;
   final List<ProjectPushResult> pushed;
   final List<ProjectRetainedImage> retainedLocal;
+  final List<Map<String, Object?>> imageDeletionAudit;
 
   Map<String, Object?> toJson() => <String, Object?>{
     'project': project,
     'pushed': pushed.map((image) => image.toJson()).toList(growable: false),
     if (retainedLocal.isNotEmpty)
       'retainedLocal': retainedLocal.map((image) => image.toJson()).toList(),
+    if (imageDeletionAudit.isNotEmpty) 'imageDeletionAudit': imageDeletionAudit,
   };
 }
 
@@ -324,6 +328,7 @@ class ProjectReclaimReport {
     required this.disk,
     required this.errors,
     this.imageCandidates = const {},
+    this.imageDeletionAudit = const [],
   });
 
   final String project;
@@ -335,6 +340,7 @@ class ProjectReclaimReport {
   final List<ProjectExternalImage> skippedExternalImages;
   final ProjectDiskReport disk;
   final List<String> errors;
+  final List<Map<String, Object?>> imageDeletionAudit;
 
   /// The references and identities shown for deletion in a reclaim preview.
   final Map<String, String> imageCandidates;
@@ -358,6 +364,7 @@ class ProjectReclaimReport {
     'disk': disk.toJson(),
     'errors': errors,
     'imageCandidates': imageCandidates,
+    if (imageDeletionAudit.isNotEmpty) 'imageDeletionAudit': imageDeletionAudit,
   };
 }
 
@@ -871,14 +878,34 @@ class ProjectService {
     return _withProjectLock(resolved.project, () async {
       final source = _projectImage(resolved.project, name);
       final target = '$localRegistryPrefix/$source';
-      final inspection = await _imageService.inspect(source);
-      final imageId = _imageService.requireImageId(inspection);
-      if (expectedImageId != null && imageId != expectedImageId) {
-        throw ImageDeletionBlocked(
-          'identityChanged',
-          '镜像 $source 的当前 ID 与已选择的镜像不符。',
+      final ImageInspection inspection;
+      String? observedId;
+      try {
+        inspection = await _imageService.inspect(source);
+        observedId = _imageService.requireImageId(inspection);
+        if (expectedImageId != null && observedId != expectedImageId) {
+          throw ImageDeletionBlocked(
+            'identityChanged',
+            '镜像 $source 的当前 ID 与已选择的镜像不符。',
+          );
+        }
+      } on GcmException catch (error, stack) {
+        final audit = _imageService.deletionAudit;
+        if (!deleteLocal || audit == null) rethrow;
+        final blocked = error is ImageDeletionBlocked;
+        final status = audit.record(
+          source: ImageDeletionSource.publishDeleteLocal,
+          project: resolved.project,
+          reference: source,
+          imageId: expectedImageId ?? observedId,
+          result: blocked
+              ? ImageDeletionResult.retained
+              : ImageDeletionResult.failed,
+          reason: blocked ? error.reason : error.code.wireName,
         );
+        Error.throwWithStackTrace(error.withAuditStatus(status.name), stack);
       }
+      final imageId = observedId;
       var targetExisted = true;
       try {
         await _imageService.inspect(target);
@@ -895,20 +922,25 @@ class ProjectService {
         );
         _ensureProcessSucceeded(pushed, '推送项目镜像');
       } on Object catch (error, stackTrace) {
-        final cleanupIssue = targetExisted
+        final rollback = targetExisted
             ? null
-            : await _cleanupFailedPublishTag(target, imageId);
-        if (cleanupIssue != null && error is GcmException) {
+            : await _cleanupFailedPublishTag(target, imageId, resolved.project);
+        if (rollback != null &&
+            (error is GcmException || rollback.auditStatus != null) &&
+            (rollback.issue != null || rollback.auditStatus != null)) {
+          final failure = error is GcmException
+              ? error
+              : GcmException(GcmErrorCode.internal, '推送项目镜像失败。', cause: error);
           Error.throwWithStackTrace(
             GcmException(
-              error.code,
-              error.message,
-              hint: [
-                if (error.hint != null) error.hint,
-                cleanupIssue,
-              ].join(' '),
-              source: error.source,
-              cause: error.cause,
+              failure.code,
+              failure.message,
+              hint: rollback.issue == null
+                  ? failure.hint
+                  : [?failure.hint, rollback.issue!].join(' '),
+              source: failure.source,
+              cause: failure.cause,
+              auditStatus: rollback.auditStatus,
             ),
             stackTrace,
           );
@@ -916,21 +948,41 @@ class ProjectService {
         rethrow;
       }
       final retainedLocal = <ProjectRetainedImage>[];
+      final audit = <Map<String, Object?>>[];
       if (deleteLocal) {
         // Both names are local references. Removing only the project tag would
         // retain the same content through the registry tag and release nothing.
         for (final reference in [target, source]) {
           try {
-            await _imageService.delete(reference, expectedImageId: imageId);
+            final status = await _imageService.delete(
+              reference,
+              expectedImageId: imageId,
+              project: resolved.project,
+              source: ImageDeletionSource.publishDeleteLocal,
+            );
+            addImageDeletionAuditStatus(audit, reference, status?.name);
           } on ImageDeletionBlocked catch (error) {
+            addImageDeletionAuditStatus(audit, reference, error.auditStatus);
             retainedLocal.add(
               ProjectRetainedImage(reference: reference, reason: error.reason),
             );
+          } on GcmException catch (error, stack) {
+            if (audit.any(
+              (receipt) =>
+                  receipt['status'] == ImageDeletionAuditStatus.failed.name,
+            )) {
+              Error.throwWithStackTrace(
+                error.withAuditStatus(ImageDeletionAuditStatus.failed.name),
+                stack,
+              );
+            }
+            rethrow;
           }
         }
       }
       return ProjectPublishResult(
         retainedLocal: List.unmodifiable(retainedLocal),
+        imageDeletionAudit: List.unmodifiable(audit),
         project: resolved.project,
         pushed: <ProjectPushResult>[
           ProjectPushResult(
@@ -943,15 +995,29 @@ class ProjectService {
     });
   }
 
-  Future<String?> _cleanupFailedPublishTag(
+  Future<({String? issue, String? auditStatus})> _cleanupFailedPublishTag(
     String target,
     String imageId,
+    String project,
   ) async {
     try {
-      await _imageService.delete(target, expectedImageId: imageId);
-      return null;
+      final status = await _imageService.delete(
+        target,
+        expectedImageId: imageId,
+        project: project,
+        source: ImageDeletionSource.publishRollback,
+      );
+      return (
+        issue: status == ImageDeletionAuditStatus.failed
+            ? '已删除临时引用 $target。'
+            : null,
+        auditStatus: status?.name,
+      );
     } on ImageDeletionBlocked catch (error) {
-      return '临时引用 $target 已保留（${error.reason}）：${error.message}';
+      return (
+        issue: '临时引用 $target 已保留（${error.reason}）：${error.message}',
+        auditStatus: error.auditStatus,
+      );
     } on Object catch (error, stackTrace) {
       developer.log(
         'Failed to clean project publish tag $target',
@@ -959,7 +1025,10 @@ class ProjectService {
         error: error,
         stackTrace: stackTrace,
       );
-      return '清理临时引用 $target 失败：$error';
+      return (
+        issue: '清理临时引用 $target 失败：$error',
+        auditStatus: error is GcmException ? error.auditStatus : null,
+      );
     }
   }
 
@@ -1066,6 +1135,31 @@ class ProjectService {
       final imageCandidates = <String, String>{};
       final retained = <ProjectRetainedImage>[];
       final skippedExternal = <ProjectExternalImage>[];
+      final audit = <Map<String, Object?>>[];
+      void auditDecision(
+        String reference,
+        String? imageId,
+        ImageDeletionResult result,
+        String reason,
+      ) {
+        if (dryRun) return;
+        final String normalized;
+        try {
+          normalized = validateImageReference(reference).reference;
+        } on GcmException {
+          return;
+        }
+        final status = _imageService.deletionAudit?.record(
+          source: ImageDeletionSource.projectReclaim,
+          project: resolved.project,
+          reference: normalized,
+          imageId: imageId,
+          result: result,
+          reason: reason,
+        );
+        addImageDeletionAuditStatus(audit, reference, status?.name);
+      }
+
       if (approvedImages != null && !dryRun) {
         final inventoryReferences = candidates
             .map((entry) => entry.info.reference)
@@ -1078,6 +1172,12 @@ class ProjectService {
               expectedImageId: entry.value,
               expectedProject: resolved.project,
             );
+            auditDecision(
+              entry.key,
+              entry.value,
+              ImageDeletionResult.retained,
+              'identityUnknown',
+            );
             retained.add(
               ProjectRetainedImage(
                 reference: entry.key,
@@ -1085,16 +1185,31 @@ class ProjectService {
               ),
             );
           } on ImageDeletionBlocked catch (error) {
+            auditDecision(
+              entry.key,
+              entry.value,
+              ImageDeletionResult.retained,
+              error.reason,
+            );
             retained.add(
               ProjectRetainedImage(reference: entry.key, reason: error.reason),
             );
           } on Object catch (error) {
+            auditDecision(
+              entry.key,
+              entry.value,
+              ImageDeletionResult.failed,
+              error is GcmException
+                  ? error.code.wireName
+                  : GcmErrorCode.internal.wireName,
+            );
             errors.add('image ${entry.key}: $error');
           }
         }
       }
       for (final candidate in candidates) {
         final reference = candidate.info.reference;
+        final imageId = candidate.info.digest;
         final projectUsers = <String>[];
         final externalUsers = <String>[];
         for (final container in freshContainers) {
@@ -1108,6 +1223,12 @@ class ProjectService {
         projectUsers.sort();
         externalUsers.sort();
         if (externalUsers.isNotEmpty) {
+          auditDecision(
+            reference,
+            imageId,
+            ImageDeletionResult.retained,
+            'inUse.external',
+          );
           skippedExternal.add(
             ProjectExternalImage(
               reference: reference,
@@ -1117,13 +1238,18 @@ class ProjectService {
           continue;
         }
         if (projectUsers.isNotEmpty) {
+          auditDecision(
+            reference,
+            imageId,
+            ImageDeletionResult.retained,
+            'inUse.project',
+          );
           retained.add(
             ProjectRetainedImage(reference: reference, reason: 'inUse.project'),
           );
           continue;
         }
         try {
-          final imageId = candidate.info.digest;
           if (imageId == null) {
             throw ImageDeletionBlocked(
               'identityUnknown',
@@ -1146,18 +1272,42 @@ class ProjectService {
             );
             imageCandidates[reference] = imageId;
           } else {
-            await _imageService.delete(
+            final status = await _imageService.delete(
               reference,
               expectedImageId: imageId,
               expectedProject: resolved.project,
+              source: ImageDeletionSource.projectReclaim,
             );
+            addImageDeletionAuditStatus(audit, reference, status?.name);
           }
           deletedImages.add(reference);
         } on ImageDeletionBlocked catch (error) {
+          if (error.auditStatus case final status?) {
+            addImageDeletionAuditStatus(audit, reference, status);
+          } else {
+            auditDecision(
+              reference,
+              imageId,
+              ImageDeletionResult.retained,
+              error.reason,
+            );
+          }
           retained.add(
             ProjectRetainedImage(reference: reference, reason: error.reason),
           );
         } on Object catch (error) {
+          if (error is GcmException && error.auditStatus != null) {
+            addImageDeletionAuditStatus(audit, reference, error.auditStatus);
+          } else {
+            auditDecision(
+              reference,
+              imageId,
+              ImageDeletionResult.failed,
+              error is GcmException
+                  ? error.code.wireName
+                  : GcmErrorCode.internal.wireName,
+            );
+          }
           errors.add('image $reference: $error');
         }
       }
@@ -1182,6 +1332,7 @@ class ProjectService {
               : 0,
         ),
         errors: List<String>.unmodifiable(errors),
+        imageDeletionAudit: List.unmodifiable(audit),
       );
     });
   }

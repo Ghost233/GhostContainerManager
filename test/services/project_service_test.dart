@@ -7,6 +7,7 @@ import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/errors.dart';
+import 'package:ghost_container_manager/services/image_deletion_audit.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/project_build_log_store.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
@@ -1292,6 +1293,36 @@ void main() {
     expect(result.retainedImages, isEmpty);
     expect(result.errors.single, contains('PERMISSION_DENIED'));
   });
+
+  test(
+    'reclaim audit excludes rejected references and invalid image IDs',
+    () async {
+      final audit = ImageDeletionAudit(File('${temp.path}/audit.sqlite3'));
+      final projects = ProjectService(
+        cli: cli,
+        containerService: containers,
+        imageService: ImageService(
+          bridge: bridge,
+          containerService: containers,
+          deletionAudit: audit,
+        ),
+        buildLogDirectory: '${temp.path}/build-logs',
+      );
+      cli.onRun = (_) async => diskUsageResult(100);
+      final result = await projects.reclaimProject(
+        project: 'myapp',
+        approvedImages: {
+          'fixture secret with spaces': 'sha256:${'1' * 64}',
+          'myapp-missing:latest': 'unvalidated fixture image ID',
+        },
+      );
+      expect(result.deletedImages, isEmpty);
+      expect(result.errors, hasLength(1));
+      final entry = audit.query(limit: 10, offset: 0).entries.single;
+      expect(entry['reference'], 'myapp-missing:latest');
+      expect(entry['imageId'], isNull);
+    },
+  );
 
   test('project reclaim protects a project image kept by an alias', () async {
     const source = 'myapp-go1:latest';

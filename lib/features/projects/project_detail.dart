@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import '../../services/container_models.dart';
 import '../../services/container_service.dart';
 import '../../services/errors.dart';
+import '../../services/image_deletion_audit.dart';
 import '../../services/image_footprint_service.dart';
 import '../../services/image_service.dart';
 import '../../services/project_service.dart';
@@ -303,6 +304,10 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
       setState(() {
         _logState = BuildLogState.failed;
         _logLines.add('$error');
+        if (error is GcmException &&
+            error.auditStatus == ImageDeletionAuditStatus.failed.name) {
+          _logLines.add(_auditWarning);
+        }
       });
       _scrollLogToBottom();
     }
@@ -395,6 +400,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
         _lastReclaim = report;
         _lastReclaimAt = DateTime.now();
       });
+      if (_auditFailed(report.imageDeletionAudit)) _showError(_auditWarning);
       unawaited(_refresh());
     } catch (error) {
       _showError(error);
@@ -416,17 +422,27 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
           deleteLocal: true,
           expectedImageId: image.digest,
         );
+        final warnings = <String>[];
         if (result.retainedLocal.isNotEmpty) {
           final retained = result.retainedLocal
               .map((image) => '${image.reference}（${image.reason}）')
               .join('、');
-          _showError('归档成功，已保留本地镜像：$retained');
+          warnings.add('归档成功，已保留本地镜像：$retained');
         }
+        if (_auditFailed(result.imageDeletionAudit)) {
+          warnings.add(_auditWarning);
+        }
+        if (warnings.isNotEmpty) _showError(warnings.join('\n'));
       } else {
-        await widget.imageService.delete(
+        final status = await widget.imageService.delete(
           image.reference,
           expectedImageId: image.digest,
+          project: widget.project,
+          source: ImageDeletionSource.ui,
         );
+        if (status == ImageDeletionAuditStatus.failed) {
+          _showError('镜像已删除。$_auditWarning');
+        }
       }
       unawaited(_refresh());
     } catch (error) {
@@ -445,6 +461,12 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
     return name;
   }
 
+  static const _auditWarning = '镜像删除审计写入失败。';
+
+  bool _auditFailed(List<Map<String, Object?>> receipts) => receipts.any(
+    (receipt) => receipt['status'] == ImageDeletionAuditStatus.failed.name,
+  );
+
   void _showError(Object error) {
     if (!mounted) return;
     final messenger = ScaffoldMessenger.of(context);
@@ -455,6 +477,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
           error is GcmException
               ? '${error.code.name}: ${error.message}'
                     '${error.hint == null ? '' : '\n${error.hint}'}'
+                    '${error.auditStatus == ImageDeletionAuditStatus.failed.name ? '\n$_auditWarning' : ''}'
               : '$error',
         ),
       ),
