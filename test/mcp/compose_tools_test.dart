@@ -10,6 +10,7 @@ import 'package:ghost_container_manager/mcp/tool_registrar.dart';
 import 'package:ghost_container_manager/mcp/tools/catalog_tools.dart';
 import 'package:ghost_container_manager/services/compose_service.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
+import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 
 void main() {
@@ -19,10 +20,12 @@ void main() {
   late String baseUrl;
   String? sessionId;
   String? protocolVersion;
+  DirectoryRegistry? directoryRegistry;
 
   setUp(() async {
     sessionId = null;
     protocolVersion = null;
+    directoryRegistry = null;
     bridge = FakeContainerBridge();
     httpServer = StreamableMcpServer(
       serverFactory: (_) {
@@ -32,6 +35,7 @@ void main() {
         final composeService = ComposeService(
           bridge: bridge,
           containerService: ContainerService(bridge: bridge),
+          directoryRegistry: directoryRegistry,
         );
         final registry = ToolCallbackRegistry();
         registerComposeTools(registry, composeService);
@@ -380,6 +384,277 @@ services:
     skip: docker == null
         ? 'Set GCM_COMPOSE_77_TEST_BINARY for isolated Docker acceptance.'
         : false,
+  );
+
+  final docker78 = Platform.environment['GCM_COMPOSE_78_TEST_BINARY'];
+  test(
+    'managed Compose up and list preserve directory and service scope',
+    () async {
+      bridge = DockerContainerBridge(executable: docker78);
+      final stage = await Directory.systemTemp.createTemp('gcm-compose78-');
+      addTearDown(() => stage.delete(recursive: true));
+      final dir = await stage.resolveSymbolicLinks();
+      final other = await Directory('$dir/other').create();
+      final alias = await Link('$dir-alias').create(dir);
+      addTearDown(alias.delete);
+      directoryRegistry = DirectoryRegistry(File('$dir/registry.json'));
+      final project = dir.split('/').last.toLowerCase();
+      final otherProject = '$project-other';
+      const image = 'python:3.12-alpine';
+      final base = await File('$dir/compose.yaml').writeAsString('''
+name: $project
+services:
+  target:
+    image: $image
+    build: ./absent-build-context
+    profiles: [test]
+    network_mode: none
+    command: [sleep, '300']
+    stop_grace_period: 1s
+    depends_on: [peer]
+    environment:
+      EXPECTED: wrong
+      ACTUAL: \${GCM78_TEST_VALUE}
+    healthcheck:
+      test: [CMD-SHELL, 'test \$\$EXPECTED = \$\$ACTUAL']
+      interval: 1s
+      timeout: 1s
+      retries: 1
+  peer:
+    image: $image
+    network_mode: none
+    command: [sleep, '300']
+    stop_grace_period: 1s
+  broken:
+    image: $image
+    network_mode: none
+    command: [sleep, '300']
+    stop_grace_period: 1s
+    healthcheck:
+      test: [CMD, 'false']
+      interval: 1s
+      timeout: 1s
+      retries: 1
+''');
+      final override = await File('$dir/override.yaml').writeAsString('''
+services:
+  target:
+    environment:
+      EXPECTED: override-env
+''');
+      final env1 = await File('$dir/base.env')
+          .writeAsString('GCM78_TEST_VALUE=base-env\n');
+      final env2 = await File('$dir/override.env')
+          .writeAsString('GCM78_TEST_VALUE=override-env\n');
+      final otherFile = await base.copy('${other.path}/compose.yaml');
+      final input = <String, Object?>{
+        'path': alias.path,
+        'files': [base.path, override.path],
+        'envFiles': [env1.path, env2.path],
+        'profiles': ['test'],
+        'noBuild': true,
+        'pull': 'never',
+        'noDeps': true,
+        'wait': true,
+      };
+      final cli = [
+        'compose',
+        '--file',
+        base.path,
+        '--file',
+        override.path,
+        '--env-file',
+        env1.path,
+        '--env-file',
+        env2.path,
+        '--profile',
+        'test',
+      ];
+      Future<String> native(List<String> args) async {
+        final result = await Process.run(docker78!, args);
+        stdout.writeln('docker ${args.join(' ')} => ${result.exitCode}');
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return (result.stdout as String).trim();
+      }
+
+      Future<String> projectIds(String name) => native([
+        'container',
+        'ls',
+        '--all',
+        '--quiet',
+        '--no-trunc',
+        '--filter',
+        'label=com.docker.compose.project=$name',
+      ]);
+      Future<String> projectNetworks(String name) => native([
+        'network',
+        'ls',
+        '--quiet',
+        '--filter',
+        'label=com.docker.compose.project=$name',
+      ]);
+      await native(['image', 'inspect', image, '--format', '{{.Id}}']);
+      expect(await projectIds(project), isEmpty);
+      expect(await projectIds(otherProject), isEmpty);
+      expect(await projectNetworks(project), isEmpty);
+      expect(await projectNetworks(otherProject), isEmpty);
+      addTearDown(() async {
+        await native([...cli, 'down']);
+        await native([...cli, '--project-name', otherProject, 'down']);
+        expect(await projectIds(project), isEmpty);
+        expect(await projectIds(otherProject), isEmpty);
+        expect(await projectNetworks(project), isEmpty);
+        expect(await projectNetworks(otherProject), isEmpty);
+      });
+      await listTools();
+      Future<Map<String, dynamic>> call(
+        String tool,
+        Map<String, Object?> args,
+      ) async {
+        stdout.writeln('$tool arguments ${jsonEncode(args)}');
+        final response = await callTool('gcm_call', {
+          'tool': tool,
+          'arguments': args,
+        });
+        stdout.writeln('$tool ${jsonEncode(response['structuredContent'])}');
+        return response;
+      }
+
+      Future<void> up(Map<String, Object?> args) async {
+        final response = await call('compose_up', args);
+        expect(response['isError'], isNot(true), reason: '$response');
+      }
+
+      Future<Map> listed(String name, String service) async {
+        final response = await call('compose_list', {
+          'path': dir,
+          'projectName': name,
+          'service': service,
+        });
+        expect(response['isError'], isNot(true), reason: '$response');
+        final data = response['structuredContent'] as Map;
+        final project = (data['projects'] as List).single as Map;
+        expect(project['name'], name);
+        final container = (project['services'] as List).single as Map;
+        expect(container['service'], service);
+        return container;
+      }
+
+      await up({
+        ...input,
+        'services': ['target'],
+      });
+      final target = await listed(project, 'target');
+      expect(target['health'], 'healthy');
+      expect(target['state'], 'running');
+      expect(await projectIds(project), target['containerId']);
+      await up({
+        ...input,
+        'services': ['peer'],
+        'wait': false,
+      });
+      final peer = await listed(project, 'peer');
+      expect(peer['health'], isNull);
+      await up({
+        ...input,
+        'services': ['target'],
+        'forceRecreate': true,
+      });
+      final rebuilt = await listed(project, 'target');
+      expect(rebuilt['containerId'], isNot(target['containerId']));
+      expect(rebuilt['health'], 'healthy');
+      expect(await listed(project, 'peer'), peer);
+      await up({
+        ...input,
+        'projectName': otherProject,
+        'services': ['peer'],
+        'wait': false,
+      });
+      final otherPeer = await listed(otherProject, 'peer');
+      expect(otherPeer['containerId'], isNot(peer['containerId']));
+
+      final collision = await call('compose_up', {
+        ...input,
+        'path': other.path,
+        'files': [otherFile.path],
+        'services': ['peer'],
+        'forceRecreate': true,
+      });
+      expect(collision['isError'], isTrue);
+      expect(
+        (collision['structuredContent'] as Map)['error'],
+        containsPair('code', 'CONFLICT'),
+      );
+      expect(await listed(project, 'peer'), peer);
+      expect(await listed(project, 'target'), rebuilt);
+      expect(
+        (await projectIds(project)).split('\n'),
+        unorderedEquals([peer['containerId'], rebuilt['containerId']]),
+      );
+      final otherList = await call('compose_list', {
+        'path': other.path,
+        'projectName': project,
+      });
+      expect(otherList['structuredContent'], containsPair('projects', []));
+      expect(await directoryRegistry!.query(other.path), isEmpty);
+
+      final failed = await call('compose_up', {
+        ...input,
+        'services': ['broken'],
+      });
+      expect(failed['isError'], isTrue);
+      expect(
+        (failed['structuredContent'] as Map)['error'],
+        containsPair('message', contains('exit 1')),
+      );
+      final broken = await listed(project, 'broken');
+      expect(broken['health'], 'unhealthy');
+      expect(
+        await directoryRegistry!.query(dir),
+        containsAll([
+          for (final row in [rebuilt, peer, otherPeer, broken])
+            'container:${row['containerId']}',
+        ]),
+      );
+    },
+    skip: docker78 == null
+        ? 'Set GCM_COMPOSE_78_TEST_BINARY for isolated Docker acceptance.'
+        : false,
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'compose_up preserves explicit and native default pull policies',
+    () async {
+      final directory = await Directory.systemTemp.createTemp('gcm-pull-');
+      addTearDown(() => directory.delete(recursive: true));
+      final path = await directory.resolveSymbolicLinks();
+      directoryRegistry = DirectoryRegistry(File('$path/registry.json'));
+      final fake = bridge as FakeContainerBridge;
+      final file = '$path/compose.yaml';
+      await listTools();
+      Future<void> up(Map<String, Object?> arguments) async {
+        final result = await callTool('gcm_call', {
+          'tool': 'compose_up',
+          'arguments': {'file': file, 'dryRun': true, ...arguments},
+        });
+        expect(result['isError'], isNot(true), reason: '$result');
+      }
+
+      await up({});
+      expect(fake.calls.last, endsWith('up --detach --pull missing'));
+      fake.composeRunScript = const [
+        BridgeCommandResult(
+          exitCode: 0,
+          stdout: '{"name":"example"}',
+          stderr: '',
+        ),
+      ];
+      await up({'path': path});
+      expect(fake.calls.last, endsWith('up --detach'));
+      await up({'path': path, 'noBuild': true, 'pull': 'never'});
+      expect(fake.calls.last, endsWith('up --detach --no-build --pull never'));
+    },
   );
 
   test('compose run tools declare their structured output schemas', () async {

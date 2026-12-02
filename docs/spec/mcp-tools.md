@@ -29,7 +29,13 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 
 显式 `mode: "effective"` 使用 `docker compose config --format json`。传 `file` 或有序的 `files`，可另传有序 `envFiles`、`profiles` 和 `projectName`。文件参数使用 Docker CLI 所在主机的绝对路径。返回 `valid: true` 与 `config`，其中字段保留 Compose 渲染后的原值，包括环境变量值。校验失败使用统一的结构化工具错误。
 
-`compose_up` 使用 `docker compose --file ... up --detach`，dry-run 是 Compose 全局参数；`compose_down` 使用标准 down，removeOrphans 删除孤立容器，不表示保留网络。默认不删除持久卷。
+`compose_up` 复用生效配置的文件、环境文件、profiles 和项目名。`services` 选择启动目标，`noDeps`、`wait` 和 `forceRecreate` 对应原生 Compose 参数。`build`、`noBuild` 与 `pull` 控制构建和拉取，`dryRun` 使用 Compose 全局参数。
+
+传入绝对管理目录 `path` 后，GCM 核对实际 Compose 项目和目录归属，并登记此次创建的完整容器 ID。`wait` 失败也会登记已创建且归属可核实的容器。目录模式省略 `pull` 时采用 Compose 配置的拉取策略。省略 `path` 的调用继续使用 `missing` 作为默认拉取策略。
+
+`compose_list` 可按 `path`、`projectName` 和 `service` 过滤。返回容器 ID、运行状态及 Docker 原生 `health`。容器没有健康检查时，`health` 为 `null`。
+
+`compose_down` 使用标准 down，removeOrphans 删除孤立容器，不表示保留网络。默认不删除持久卷。
 
 ## 镜像归档
 

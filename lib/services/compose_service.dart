@@ -4,12 +4,14 @@ library;
 // ignore_for_file: prefer_initializing_formals
 
 import 'dart:convert';
+import 'dart:io';
 
 import '../bridge/container_bridge.dart';
 import 'compose_config_validator.dart';
 import 'compose_project_input.dart';
 import 'container_models.dart';
 import 'container_service.dart';
+import 'directory_registry.dart';
 import 'errors.dart';
 
 /// Result of the `docker compose --help` plugin-presence probe.
@@ -52,16 +54,19 @@ class ComposeProjectService {
     required this.serviceName,
     required this.containerId,
     required this.state,
+    this.health,
   });
 
   final String serviceName;
   final String containerId;
   final ContainerState state;
+  final String? health;
 
   Map<String, Object?> toWire() => <String, Object?>{
     'service': serviceName,
     'containerId': containerId,
     'state': state.wireName,
+    'health': health,
   };
 }
 
@@ -89,13 +94,16 @@ class ComposeService {
   ComposeService({
     required ContainerBridge bridge,
     required ContainerService containerService,
+    DirectoryRegistry? directoryRegistry,
     int maxOutputBytes = defaultMaxOutputBytes,
   }) : _bridge = bridge,
        _containerService = containerService,
+       _directoryRegistry = directoryRegistry,
        maxOutputBytes = maxOutputBytes;
 
   final ContainerBridge _bridge;
   final ContainerService _containerService;
+  final DirectoryRegistry? _directoryRegistry;
 
   /// Same 64 KiB cap as container_exec (#19 shell/pty analogy).
   static const int defaultMaxOutputBytes = 64 * 1024;
@@ -103,6 +111,8 @@ class ComposeService {
 
   static const String projectLabel = 'com.docker.compose.project';
   static const String serviceLabel = 'com.docker.compose.service';
+  static const String _workingDirectoryLabel =
+      'com.docker.compose.project.working_dir';
 
   static const String installHint =
       'Install standard Docker Compose and verify docker compose version.';
@@ -138,21 +148,35 @@ class ComposeService {
   }
 
   /// Compose projects currently present, aggregated from container labels.
-  Future<List<ComposeProject>> listProjects() async {
-    final containers = await _containerService.listContainers(
-      const ContainerQuery(label: null),
+  Future<List<ComposeProject>> listProjects({
+    String? path,
+    String? projectName,
+    String? service,
+  }) async {
+    final directory = path == null ? null : await _canonicalDirectory(path);
+    final owners = directory == null ? null : await _registry.containerOwners();
+    final containers = await _containerService.readRuntimeContainers(
+      labels: [
+        projectName == null ? projectLabel : '$projectLabel=$projectName',
+        if (service != null) '$serviceLabel=$service',
+      ],
     );
     final byProject = <String, List<ComposeProjectService>>{};
     for (final container in containers) {
       final project = container.labels[projectLabel];
       if (project == null || project.isEmpty) continue;
+      if (projectName != null && project != projectName) continue;
+      final serviceName = container.labels[serviceLabel] ?? '';
+      if (service != null && serviceName != service) continue;
+      if (owners != null && owners[container.dockerId] != directory) continue;
       byProject
           .putIfAbsent(project, () => <ComposeProjectService>[])
           .add(
             ComposeProjectService(
-              serviceName: container.labels[serviceLabel] ?? '',
-              containerId: container.id,
+              serviceName: serviceName,
+              containerId: container.dockerId ?? container.id,
               state: container.state,
+              health: container.dockerHealth,
             ),
           );
     }
@@ -172,12 +196,17 @@ class ComposeService {
   }) => ComposeConfigValidator(_bridge).validate(file, summary: summary);
 
   /// Renders the effective model using the same global options as Compose.
-  Future<Map<String, Object?>> effectiveConfig(
-    ComposeProjectInput input,
-  ) async {
+  Future<Map<String, Object?>> effectiveConfig(ComposeProjectInput input) =>
+      _readConfig(input);
+
+  Future<Map<String, Object?>> _readConfig(
+    ComposeProjectInput input, {
+    bool nameOnly = false,
+  }) async {
     final result = await _bridge.composeRun([
       ...input.arguments,
       'config',
+      if (nameOnly) '--no-consistency',
       '--format',
       'json',
     ], timeout: const Duration(seconds: 30));
@@ -229,31 +258,205 @@ class ComposeService {
     bool dryRun = false,
     bool forceRecreate = false,
     String pull = 'missing',
+  }) => upProject(
+    ComposeProjectInput(
+      files: [file],
+      projectName: projectName == '' ? null : projectName,
+    ),
+    dryRun: dryRun,
+    forceRecreate: forceRecreate,
+    pull: pull,
+  );
+
+  Future<ComposeRunResult> upProject(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const [],
+    bool noDeps = false,
+    bool wait = false,
+    bool build = false,
+    bool noBuild = false,
+    bool dryRun = false,
+    bool forceRecreate = false,
+    String? pull,
   }) {
-    _requireAbsolute(file);
+    final pullPolicy = pull ?? (path == null ? 'missing' : null);
     const allowedPull = <String>{'missing', 'always', 'never'};
-    if (!allowedPull.contains(pull)) {
+    if (pullPolicy != null && !allowedPull.contains(pullPolicy)) {
       throw GcmException(
         GcmErrorCode.invalidArgument,
         'Invalid pull policy "$pull".',
         hint: 'Allowed values: ${allowedPull.join(', ')}.',
       );
     }
-    final arguments = <String>[
-      '--file',
-      file,
-      if (projectName != null && projectName.isNotEmpty) ...[
-        '--project-name',
-        projectName,
-      ],
+    if (build && noBuild) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Compose build and noBuild are mutually exclusive.',
+      );
+    }
+    if (services.any(
+      (service) =>
+          service.trim().isEmpty ||
+          service.startsWith('-') ||
+          service.contains('\x00'),
+    )) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Compose services must be non-empty names.',
+      );
+    }
+    final command = <String>[
       if (dryRun) '--dry-run',
       'up',
       '--detach',
+      if (noDeps) '--no-deps',
+      if (wait) '--wait',
       if (forceRecreate) '--force-recreate',
-      '--pull',
-      pull,
+      if (build) '--build',
+      if (noBuild) '--no-build',
+      if (pullPolicy != null) ...['--pull', pullPolicy],
+      ...services,
     ];
-    return _run(arguments);
+    if (path == null) return _run([...input.arguments, ...command], 'up');
+    return _upInDirectory(input, path, command, dryRun: dryRun);
+  }
+
+  DirectoryRegistry get _registry =>
+      _directoryRegistry ??
+      (throw const GcmException(
+        GcmErrorCode.internal,
+        'Compose directory registration is unavailable.',
+      ));
+
+  Future<String> _canonicalDirectory(String path) async {
+    try {
+      return await _registry.canonicalPath(path);
+    } on ArgumentError {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Provide an existing absolute management directory.',
+      );
+    } on FileSystemException catch (error) {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        'Unable to resolve the management directory.',
+        cause: error,
+      );
+    }
+  }
+
+  Future<ComposeRunResult> _upInDirectory(
+    ComposeProjectInput input,
+    String path,
+    List<String> command, {
+    required bool dryRun,
+  }) async {
+    final directory = await _canonicalDirectory(path);
+    final workingDirectory = await _canonicalDirectory(
+      File(input.files.first).parent.path,
+    );
+    if (directory != '/' &&
+        workingDirectory != directory &&
+        !workingDirectory.startsWith('$directory/')) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'The first Compose file must be in the management directory.',
+      );
+    }
+
+    await _requirePlugin();
+    final config = await _readConfig(input, nameOnly: true);
+    final project = config['name'];
+    if (project is! String || project.isEmpty) {
+      throw const GcmException(
+        GcmErrorCode.internal,
+        'Compose did not report a project name.',
+        source: 'cli',
+      );
+    }
+    return _registry.withComposeProjectLock(project, () async {
+      final before = await _projectContainers(project);
+      final owners = await _registry.containerOwners();
+      for (final entry in before.entries) {
+        final owner = owners[entry.key];
+        final matches = owner != null
+            ? owner == directory
+            : await _matchesWorkingDirectory(entry.value, workingDirectory);
+        if (!matches) {
+          throw GcmException(
+            GcmErrorCode.conflict,
+            'Compose project "$project" already has containers outside the selected directory scope.',
+          );
+        }
+      }
+      final result = await _bridge.composeRun([
+        ...input.arguments,
+        if (input.projectName == null) ...['--project-name', project],
+        ...command,
+      ]);
+      if (!dryRun) {
+        try {
+          final created = <String>[];
+          for (final entry in (await _projectContainers(project)).entries) {
+            if (!before.containsKey(entry.key) &&
+                await _matchesWorkingDirectory(entry.value, workingDirectory)) {
+              created.add(entry.key);
+            }
+          }
+          if (created.isNotEmpty) {
+            await _registry.registerContainers(directory, created);
+          }
+        } catch (error) {
+          final hint = _truncate(_combine(result)).value;
+          throw GcmException(
+            result.timedOut ? GcmErrorCode.timeout : GcmErrorCode.internal,
+            'compose up exited ${result.exitCode}, but directory registration could not be verified.',
+            hint: hint.isEmpty ? null : hint,
+            source: result.ok ? 'registry' : 'cli',
+            cause: error,
+          );
+        }
+      }
+      return _runResult(result, 'up');
+    });
+  }
+
+  Future<Map<String, ContainerSnapshotInfo>> _projectContainers(
+    String project,
+  ) async {
+    final containers = await _containerService.readRuntimeContainers(
+      labels: ['$projectLabel=$project'],
+    );
+    final matches = <String, ContainerSnapshotInfo>{};
+    for (final container in containers) {
+      if (container.labels[projectLabel] != project) continue;
+      final id = container.dockerId;
+      if (id == null || !RegExp(r'^[0-9a-f]{64}$').hasMatch(id)) {
+        throw const GcmException(
+          GcmErrorCode.internal,
+          'Unable to verify a full Docker container ID for the Compose project.',
+          source: 'cli',
+        );
+      }
+      matches[id] = container;
+    }
+    return matches;
+  }
+
+  Future<bool> _matchesWorkingDirectory(
+    ContainerSnapshotInfo container,
+    String workingDirectory,
+  ) async {
+    final label = container.labels[_workingDirectoryLabel];
+    if (label == null) return false;
+    try {
+      return await _registry.canonicalPath(label) == workingDirectory;
+    } on ArgumentError {
+      return false;
+    } on FileSystemException {
+      return false;
+    }
   }
 
   /// `docker compose down`. At least one of [file] / [projectName] is
@@ -278,17 +481,23 @@ class ComposeService {
       'down',
       if (removeOrphans) '--remove-orphans',
     ];
-    return _run(arguments);
+    return _run(arguments, 'down');
   }
 
-  Future<ComposeRunResult> _run(List<String> arguments) async {
+  Future<ComposeRunResult> _run(
+    List<String> arguments,
+    String operation,
+  ) async {
     await _requirePlugin();
-    final result = await _bridge.composeRun(arguments);
+    return _runResult(await _bridge.composeRun(arguments), operation);
+  }
+
+  ComposeRunResult _runResult(BridgeCommandResult result, String operation) {
     final output = _combine(result);
     if (!result.ok) {
       throw GcmException(
-        GcmErrorCode.internal,
-        'compose ${arguments.first} failed (exit ${result.exitCode}).',
+        result.timedOut ? GcmErrorCode.timeout : GcmErrorCode.internal,
+        'compose $operation failed (exit ${result.exitCode}).',
         hint: _truncate(output).value,
         source: 'cli',
       );

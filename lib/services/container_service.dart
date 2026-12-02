@@ -198,16 +198,25 @@ class ContainerService {
     if (_refreshInFlight) return currentContainers;
     _refreshInFlight = true;
     try {
-      final raw = await _bridge.containerList();
-      _lastSnapshot = raw
-          .map(ContainerSnapshotInfo.fromMap)
-          .toList(growable: false);
+      _lastSnapshot = await readRuntimeContainers();
       if (!_snapshots.isClosed) _snapshots.add(currentContainers);
       return currentContainers;
-    } on BridgeCallException catch (e) {
-      throw mapContainerFailure(e, operation: 'list');
     } finally {
       _refreshInFlight = false;
+    }
+  }
+
+  /// Reads Docker directly without cached snapshots or pending UI writes.
+  Future<List<ContainerSnapshotInfo>> readRuntimeContainers({
+    List<String> labels = const [],
+  }) async {
+    try {
+      final rows = labels.isEmpty
+          ? await _bridge.containerList()
+          : await _bridge.containerListByLabels(labels);
+      return rows.map(ContainerSnapshotInfo.fromMap).toList(growable: false);
+    } on BridgeCallException catch (error) {
+      throw mapContainerFailure(error, operation: 'list');
     }
   }
 

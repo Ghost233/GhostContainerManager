@@ -223,6 +223,9 @@ abstract interface class ContainerBridge {
 
   Future<List<Map<String, Object?>>> containerList();
 
+  /// Reads containers that match Docker label filters (`key` or `key=value`).
+  Future<List<Map<String, Object?>>> containerListByLabels(List<String> labels);
+
   Future<Map<String, Object?>> containerInspect(String id);
 
   Future<Map<String, Object?>> containerStats(String id);

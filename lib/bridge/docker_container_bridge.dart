@@ -199,13 +199,20 @@ class DockerContainerBridge
   }
 
   @override
-  Future<List<Map<String, Object?>>> containerList() async {
+  Future<List<Map<String, Object?>>> containerList() =>
+      containerListByLabels(const []);
+
+  @override
+  Future<List<Map<String, Object?>>> containerListByLabels(
+    List<String> labels,
+  ) async {
     final result = await cliRun([
       'container',
       'ls',
       '--all',
       '--quiet',
       '--no-trunc',
+      for (final label in labels) ...['--filter', 'label=$label'],
     ]);
     if (!result.ok) throw BridgeCallException(result.combinedOutput);
     final ids = result.stdout

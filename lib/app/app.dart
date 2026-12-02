@@ -103,10 +103,6 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       bridge: bridge,
       containerService: _containerService,
     );
-    _composeService = ComposeService(
-      bridge: bridge,
-      containerService: _containerService,
-    );
     _readiness = ReadinessController(
       systemService: _systemService,
       bridge: bridge,
@@ -115,6 +111,11 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       cli: BridgeProjectCli(bridge),
       containerService: _containerService,
       imageService: _imageService,
+    );
+    _composeService = ComposeService(
+      bridge: bridge,
+      containerService: _containerService,
+      directoryRegistry: _projectService.directoryRegistry,
     );
     _registryService = RegistryService(
       containers: _containerService,

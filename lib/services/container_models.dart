@@ -126,6 +126,20 @@ class ContainerSnapshotInfo {
   /// Full `configuration` dictionary, kept for inspect passthrough.
   final Map<String, Object?> rawConfiguration;
 
+  String? get dockerId {
+    final docker = rawConfiguration['docker'];
+    final id = docker is Map ? docker['Id'] : null;
+    return id is String && id.isNotEmpty ? id : null;
+  }
+
+  String? get dockerHealth {
+    final docker = rawConfiguration['docker'];
+    final state = docker is Map ? docker['State'] : null;
+    final health = state is Map ? state['Health'] : null;
+    final status = health is Map ? health['Status'] : null;
+    return status is String && status.isNotEmpty ? status : null;
+  }
+
   /// Parses one bridge payload entry.
   ///
   /// Throws [GcmException] with [GcmErrorCode.internal] when the payload

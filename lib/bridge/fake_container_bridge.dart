@@ -137,6 +137,27 @@ class FakeContainerBridge implements ContainerBridge {
   }
 
   @override
+  Future<List<Map<String, Object?>>> containerListByLabels(
+    List<String> labels,
+  ) async {
+    final rows = await containerList();
+    return rows
+        .where((row) {
+          final configuration = row['configuration'];
+          final values = configuration is Map ? configuration['labels'] : null;
+          if (values is! Map) return false;
+          return labels.every((label) {
+            final equals = label.indexOf('=');
+            return equals < 0
+                ? values.containsKey(label)
+                : values[label.substring(0, equals)] ==
+                      label.substring(equals + 1);
+          });
+        })
+        .toList(growable: false);
+  }
+
+  @override
   Future<Map<String, Object?>> containerInspect(String id) async {
     calls.add('containerInspect:$id');
     final failure = inspectFailures[id];

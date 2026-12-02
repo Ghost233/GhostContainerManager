@@ -52,7 +52,10 @@ void main() {
   test('refresh wraps non-GcmException failures', () async {
     fake.containers = [
       <String, Object?>{
-        'configuration': <String, Object?>{'id': 7},
+        'configuration': <String, Object?>{
+          'id': 7,
+          'labels': {'com.docker.compose.project': 'shop'},
+        },
       },
     ];
     final controller = ComposeController(service: composeService);
@@ -73,7 +76,10 @@ void main() {
   test('run wraps non-GcmException failures', () async {
     fake.containers = [
       <String, Object?>{
-        'configuration': <String, Object?>{'id': 7},
+        'configuration': <String, Object?>{
+          'id': 7,
+          'labels': {'com.docker.compose.project': 'shop'},
+        },
       },
     ];
     final controller = ComposeController(service: composeService);

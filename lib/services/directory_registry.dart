@@ -4,6 +4,8 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:crypto/crypto.dart';
+
 // macOS flock locks open file descriptions, unlike process-scoped fcntl locks.
 // Isolates can therefore contend safely even inside the same process.
 final class _MacFileLock {
@@ -262,8 +264,10 @@ class DirectoryRegistry {
   final File storage;
   static final Map<String, Future<void>> _locks = {};
 
-  Future<String> _identity(String path) async {
-    if (!path.startsWith('/')) throw ArgumentError.value(path, 'path');
+  Future<String> canonicalPath(String path) async {
+    if (!path.startsWith('/') || path.contains('\x00')) {
+      throw ArgumentError.value(path, 'path');
+    }
     final directory = Directory(path);
     if (!await directory.exists()) {
       throw ArgumentError.value(path, 'path', 'Must be an existing directory');
@@ -382,22 +386,53 @@ class DirectoryRegistry {
   }
 
   Future<List<String>> query(String path) async {
-    final identity = await _identity(path);
+    final identity = await canonicalPath(path);
     return List.unmodifiable((await _read()).entries[identity] ?? <String>[]);
   }
 
+  /// Current registry ownership indexed by complete runtime container ID.
+  Future<Map<String, String>> containerOwners() async => {
+    for (final entry in (await _read()).entries.entries)
+      for (final resource in entry.value)
+        ?_resourceContainerId(resource): entry.key,
+  };
+
+  /// Serializes managed writes to the native project on this endpoint.
+  Future<T> withComposeProjectLock<T>(
+    String projectName,
+    Future<T> Function() action,
+  ) => _locked(
+    '.compose-${sha256.convert(utf8.encode(projectName))}.lock',
+    action,
+  );
+
   /// Registers a full Docker container ID using the ownership-aware encoding.
   Future<void> registerContainer(String path, String containerId) {
-    if (!_validId(containerId)) {
-      throw ArgumentError.value(containerId, 'containerId');
+    return registerContainers(path, [containerId]);
+  }
+
+  /// Records resources from a single Compose operation together.
+  Future<void> registerContainers(
+    String path,
+    List<String> containerIds,
+  ) async {
+    if (containerIds.any((id) => !_validId(id))) {
+      throw ArgumentError.value(containerIds, 'containerIds');
     }
-    return register(path, 'container:$containerId');
+    final identity = await canonicalPath(path);
+    await _locked('.lock', () async {
+      final data = await _read();
+      for (final id in containerIds) {
+        _register(data, identity, 'container:$id');
+      }
+      await _write(data);
+    });
   }
 
   /// Legacy opaque resources remain supported. Only `container:<full-id>`
   /// represents container ownership; other strings have no inferred type.
   Future<void> register(String path, String resource) async {
-    final identity = await _identity(path);
+    final identity = await canonicalPath(path);
     await _locked('.lock', () async {
       final data = await _read();
       _register(data, identity, resource);
@@ -462,7 +497,7 @@ class DirectoryRegistry {
         runtimeName.isEmpty) {
       throw ArgumentError('Invalid creation intent');
     }
-    final identity = await _identity(directory);
+    final identity = await canonicalPath(directory);
     return _locked('.lock', () async {
       final data = await _read();
       final existing = data.intents[operationId];

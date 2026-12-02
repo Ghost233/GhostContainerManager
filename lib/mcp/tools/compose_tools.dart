@@ -18,7 +18,11 @@ void registerComposeTools(
     service,
     'compose_list',
     callback: (args, extra) => guardToolCall(() async {
-      final projects = await composeService.listProjects();
+      final projects = await composeService.listProjects(
+        path: args['path'] as String?,
+        projectName: args['projectName'] as String?,
+        service: args['service'] as String?,
+      );
       // issue #31：稳定排序（项目名升序）后统一分页。
       final sorted = List.of(projects)
         ..sort((a, b) => a.name.compareTo(b.name));
@@ -90,21 +94,17 @@ void registerComposeTools(
     service,
     'compose_up',
     callback: (args, extra) => guardToolCall(() async {
-      final file = args['file'];
-      // 防御层（ADR-0002）：分发前 schema 校验已挡掉缺失/错类型；
-      // 这里的业务校验保留，不删。
-      if (file is! String || file.isEmpty) {
-        throw const GcmException(
-          GcmErrorCode.invalidArgument,
-          'compose_up requires a non-empty "file" argument.',
-        );
-      }
-      final result = await composeService.up(
-        file: file,
-        projectName: args['projectName'] as String?,
+      final result = await composeService.upProject(
+        composeProjectInputFromArgs(args),
+        path: args['path'] as String?,
+        services: (args['services'] as List?)?.cast<String>() ?? const [],
+        noDeps: args['noDeps'] == true,
+        wait: args['wait'] == true,
+        build: args['build'] == true,
+        noBuild: args['noBuild'] == true,
         dryRun: args['dryRun'] == true,
         forceRecreate: args['forceRecreate'] == true,
-        pull: args['pull'] as String? ?? 'missing',
+        pull: args['pull'] as String?,
       );
       return (
         data: result.toWire(),

@@ -1126,11 +1126,16 @@ final List<ToolCatalogEntry> kToolCatalog = [
     description:
         '按容器 label（com.docker.compose.project / com.docker.compose.service）聚合当前存在的 '
         'Compose 项目：项目名、服务清单、各服务对应容器与状态。'
-        '插件只提供 up/down，项目发现走 label 聚合（不需要插件也可工作）。'
+        '支持按管理目录登记、项目名和服务名筛选，返回 Docker 健康状态。'
         '结果按 name 升序；分页：limit（默认 50，上限 500，超限报错）+ '
         'offset（默认 0），响应带 total/returned/hasMore/nextOffset。',
     inputSchema: const JsonObject(
-      properties: _listPageInputProperties,
+      properties: <String, JsonSchema>{
+        ..._listPageInputProperties,
+        'path': JsonString(description: '按已登记的绝对管理目录筛选容器'),
+        'projectName': JsonString(description: '按 Compose 原生项目名筛选'),
+        'service': JsonString(description: '按 Compose 原生服务名筛选'),
+      },
       additionalProperties: false,
     ),
     outputSchema: JsonObject(
@@ -1181,28 +1186,38 @@ final List<ToolCatalogEntry> kToolCatalog = [
     title: 'Compose Up',
     description:
         '运行标准 docker compose up --detach（未安装 Docker Compose 时返回'
-        ' NOT_FOUND 与安装指引）。file 必须是绝对路径。输出为插件的人类可读文本'
+        ' NOT_FOUND 与安装指引）。接受与 compose_config 生效模式相同的项目选项。'
+        '指定 path 时核对管理目录与实际 Compose 项目，登记新建的容器。'
+        '输出为插件的人类可读文本'
         '原样透传（超长时保留尾部并标记 truncated）。'
         '可用 dryRun 只打印计划不改动任何资源。项目工程容器以项目内维护的 Compose 及环境配置固定运行参数。',
     inputSchema: const JsonObject(
       properties: <String, JsonSchema>{
-        'file': JsonString(description: 'compose 文件绝对路径'),
-        'projectName': JsonString(description: '项目名（缺省取文件 name 或目录名）'),
+        ...composeProjectInputProperties,
+        'path': JsonString(description: '绝对管理目录，省略时保留原有启动行为'),
+        'services': JsonArray(
+          description: '要启动的 Compose 服务，省略时使用原生默认选择',
+          items: JsonString(),
+          minItems: 1,
+        ),
+        'noDeps': JsonBoolean(description: '不启动依赖服务（--no-deps）'),
+        'wait': JsonBoolean(description: '等待服务运行或健康（--wait）'),
+        'build': JsonBoolean(description: '启动前构建镜像（--build）'),
+        'noBuild': JsonBoolean(description: '禁止构建镜像（--no-build）'),
         'dryRun': JsonBoolean(
           description: '只计算并打印计划，不创建/修改资源',
           defaultValue: false,
         ),
         'forceRecreate': JsonBoolean(
-          description: '强制重建所有服务容器',
+          description: '强制重建 Compose 选中的容器（--force-recreate）',
           defaultValue: false,
         ),
         'pull': JsonString(
-          description: '镜像拉取策略',
+          description:
+              '显式覆盖镜像拉取策略。省略时，有 path 使用 Compose 原生策略，无 path 沿用 missing',
           enumValues: ['missing', 'always', 'never'],
-          defaultValue: 'missing',
         ),
       },
-      required: ['file'],
       additionalProperties: false,
     ),
     outputSchema: _composeRunOutput(),
