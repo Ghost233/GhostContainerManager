@@ -13,7 +13,7 @@ import 'errors.dart';
     throw GcmException(GcmErrorCode.invalidArgument, '镜像引用不能为空');
   }
   if (RegExp(r'^(sha256:)?[0-9a-f]{12,64}$').hasMatch(input) ||
-      RegExp(r'^\S+@sha256:[0-9a-f]{64}$').hasMatch(input)) {
+      RegExp(r'^[^-@\s][^@\s]*@sha256:[0-9a-f]{64}$').hasMatch(input)) {
     return (reference: input, defaultedTag: false);
   }
   if (input.contains('@') ||

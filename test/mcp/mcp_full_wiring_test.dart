@@ -234,13 +234,15 @@ void main() {
       'project_resource_record',
       'project_cleanup_plan',
       'project_cleanup_execute',
+      'project_resource_release_keep',
       'project_publish',
       'project_restore',
       'registry_status',
       'registry_start',
       'registry_stop',
     };
-    expect(catalogNames, hasLength(41), reason: 'catalog: $catalogNames');
+    expect(catalogNames, hasLength(42), reason: 'catalog: $catalogNames');
+
     expect(
       catalogNames,
       expected,
@@ -248,7 +250,7 @@ void main() {
           'missing: ${expected.difference(catalogNames)}; '
           'unexpected: ${catalogNames.difference(expected)}',
     );
-    expect(structured['totalTools'], 41);
+    expect(structured['totalTools'], 42);
   });
 
   test('settings switch on launch starts the server; off stops it', () async {

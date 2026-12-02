@@ -154,3 +154,21 @@ GCM_APP_VERSION=<版本>` 注入版本号）后逐项核对：
 ```
 
 没有明确批准就不调用执行工具。计划 30 分钟有效且只能执行一次；新的同项目计划和应用重启会使旧计划失效。执行时状态或引用发生变化会跳过资源，报告不会自动重试或扩大范围。整项目 `project_reclaim` 仍会按既有参数停删资源，不用于此流程。
+
+## 镜像保留
+
+`keep=true` 按镜像内容身份生效，不需要 `ghostcontainer.toml`：用 `project_resource_record` 显式传 `project` 即可登记没有目录配置的项目。
+
+```jsonc
+// 冻结评测依赖；省略 keep 的后续更新沿用原值。
+{"tool":"project_resource_record","arguments":{"project":"zx-bench","kind":"image","reference":"bench/runtime:22","purpose":"frozen runtime","keep":true}}
+// tag 改绑后用记录 ID 解除旧内容的保留（记录 ID 来自 project_get.resources）。
+{"tool":"project_resource_release_keep","arguments":{"project":"zx-bench","recordId":"<资源 ID>"}}
+```
+
+以下入口在每次删除前重查最新记录；任一项目对同一镜像 ID 的 `keep` 保护它的全部 tag、摘要引用与镜像 ID：`image_delete`、`project_cleanup_execute`、`project_reclaim`、`project_publish(deleteLocal:true)` 与发布失败的临时引用清理。
+
+- 获批清理在预检阶段跳过受保护候选，`skipped[].reason` 为 `keep`、`identityChanged`、`ownerChanged` 或 `identityUnknown`，`failed` 只表示运行时错误。
+- `project_reclaim(dryRun:true)` 返回 `imageCandidates`（引用 → 镜像 ID）；实际执行时传回 `approvedImages`，预览后新增保留、引用改绑或归属改变都会进入 `retained`。
+- `project_publish(deleteLocal:true)` 对受保护的本地 tag 不发起删除，在 `retainedLocal` 报告原因；推送失败后只尝试回滚本次新建的 registry tag；若临时 tag 保留或回滚失败，推送错误的 `hint` 会说明。
+- 被拒删除返回 `CONFLICT`，不会伪装成成功；这些检查只约束 GCM 发起的删除，外部 Docker 客户端不受影响。

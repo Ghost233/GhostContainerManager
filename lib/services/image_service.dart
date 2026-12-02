@@ -20,6 +20,14 @@ import 'errors.dart';
 import 'image_archive.dart';
 import 'image_models.dart';
 
+/// A verified reason that GCM retained a local image reference.
+class ImageDeletionBlocked extends GcmException {
+  const ImageDeletionBlocked(this.reason, String message, {super.hint})
+    : super(GcmErrorCode.conflict, message);
+
+  final String reason;
+}
+
 class ImageService {
   ImageService({
     required ContainerBridge bridge,
@@ -35,6 +43,38 @@ class ImageService {
   /// wiring), the pre-check is skipped and the upstream error passes
   /// through [mapImageFailure] instead.
   final ContainerService? _containerService;
+  static final _imageIdPattern = RegExp(r'^sha256:[0-9a-f]{64}$');
+  Future<bool> Function(String imageId)? _isRetained;
+  Future<void> _retentionTail = Future<void>.value();
+
+  /// ProjectCleanup supplies the shared, persisted project relationship store.
+  void bindImageRetention(Future<bool> Function(String imageId) isRetained) {
+    if (_isRetained != null) {
+      throw StateError('Image retention is already bound');
+    }
+    _isRetained = isRetained;
+  }
+
+  /// Serialize GCM keep writes with the final check and the delete command.
+  Future<T> serializeImageRetention<T>(Future<T> Function() action) {
+    final result = _retentionTail.then((_) => action());
+    _retentionTail = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return result;
+  }
+
+  String requireImageId(ImageInspection image) {
+    final imageId = image.digest;
+    if (imageId == null || !_imageIdPattern.hasMatch(imageId)) {
+      throw ImageDeletionBlocked(
+        'identityUnknown',
+        '无法核实镜像 ${image.reference} 的完整 ID。',
+      );
+    }
+    return imageId;
+  }
 
   int _pullCounter = 0;
 
@@ -70,17 +110,20 @@ class ImageService {
   /// images referenced by ANY container are refused up front with
   /// [GcmErrorCode.conflict] naming the referencing containers — clearer
   /// than the upstream error. Without one, the upstream refusal is mapped.
-  Future<void> delete(String reference) async {
+  Future<void> delete(
+    String reference, {
+    String? expectedImageId,
+    String? expectedProject,
+  }) => serializeImageRetention(() async {
+    final imageId = await checkDeletion(
+      reference,
+      expectedImageId: expectedImageId,
+      expectedProject: expectedProject,
+    );
     final parsed = validateImageReference(reference);
-    final users = await containersUsing(parsed.reference);
-    if (users.isNotEmpty) {
-      throw GcmException(
-        GcmErrorCode.conflict,
-        '镜像 ${parsed.reference} 正被 ${users.length} 个容器引用：'
-        '${users.join('、')}',
-        hint: '先删除这些容器，或改用项目回收（project_reclaim）处理。',
-      );
-    }
+    // Resolve the mutable reference again after the asynchronous policy and
+    // container reads. Docker has no atomic compare-and-remove for tags.
+    await _checkIdentity(parsed.reference, imageId, expectedProject);
     try {
       await _bridge.imageDelete(parsed.reference);
     } on BridgeCallException catch (e) {
@@ -90,35 +133,93 @@ class ImageService {
         reference: parsed.reference,
       );
     }
+  });
+
+  /// Reads current conditions for a deletion or its read-only preview.
+  Future<String> checkDeletion(
+    String reference, {
+    String? expectedImageId,
+    String? expectedProject,
+  }) async {
+    final parsed = validateImageReference(reference);
+    final imageId = await _checkIdentity(
+      parsed.reference,
+      expectedImageId,
+      expectedProject,
+    );
+    if (await _isRetained?.call(imageId) ?? false) {
+      throw ImageDeletionBlocked(
+        'keep',
+        '镜像 ${parsed.reference}（$imageId）受项目保留记录保护。',
+        hint: '通过 project_get 查询登记，再按记录 ID 显式解除保留。',
+      );
+    }
+    final users = await _containersUsing(parsed.reference, imageId);
+    if (users.isNotEmpty) {
+      throw ImageDeletionBlocked(
+        'containerReference',
+        '镜像 ${parsed.reference} 正被 ${users.length} 个容器引用：'
+            '${users.join('、')}',
+        hint: '先删除引用该镜像的容器。',
+      );
+    }
+    return imageId;
   }
 
-  /// Ids of containers whose configured image matches [reference] exactly.
-  /// Returns empty when no [ContainerService] is wired.
-  Future<List<String>> containersUsing(String reference) async {
+  Future<String> _checkIdentity(
+    String reference,
+    String? expectedImageId,
+    String? expectedProject,
+  ) async {
+    final ImageInspection image;
+    try {
+      image = await inspect(reference);
+    } on GcmException catch (error) {
+      if (expectedImageId == null || error.code != GcmErrorCode.notFound) {
+        rethrow;
+      }
+      throw ImageDeletionBlocked('identityUnknown', '镜像 $reference 已无法解析。');
+    }
+    final imageId = requireImageId(image);
+    if (expectedImageId != null && imageId != expectedImageId) {
+      throw ImageDeletionBlocked(
+        'identityChanged',
+        '镜像 $reference 的当前 ID 与已选择的镜像不符。',
+      );
+    }
+    if (expectedProject != null &&
+        image.labels['com.ghost233.project'] != expectedProject) {
+      throw ImageDeletionBlocked('ownerChanged', '镜像 $reference 的项目归属已改变。');
+    }
+    return imageId;
+  }
+
+  Future<List<String>> _containersUsing(
+    String reference,
+    String imageId,
+  ) async {
     final containers = _containerService;
     if (containers == null) return const <String>[];
     final all = await containers.listContainers(const ContainerQuery());
-    final images = await listImages();
-    final matched = images
-        .where((i) => i.reference == reference || i.digest == reference)
-        .toList();
-    final digests = matched.map((i) => i.digest).whereType<String>().toSet();
-    final aliases =
-        images
-            .where((i) => digests.contains(i.digest))
-            .map((i) => i.reference)
-            .toSet()
-          ..add(reference);
-    return all
-        .where((c) {
-          final image = c.rawConfiguration['image'];
-          final descriptor = image is Map ? image['descriptor'] : null;
-          final digest = descriptor is Map ? descriptor['digest'] : null;
-          return aliases.contains(c.image) ||
-              (digest is String && digests.contains(digest));
-        })
-        .map((c) => c.id)
-        .toList(growable: false);
+    final users = <String>[];
+    Set<String>? aliases;
+    for (final container in all) {
+      final image = container.rawConfiguration['image'];
+      final descriptor = image is Map ? image['descriptor'] : null;
+      final digest = descriptor is Map ? descriptor['digest'] : null;
+      if (digest is String && _imageIdPattern.hasMatch(digest)) {
+        if (digest == imageId) users.add(container.id);
+      } else {
+        aliases ??= {
+          reference,
+          imageId,
+          for (final image in await listImages())
+            if (image.digest == imageId) image.reference,
+        };
+        if (aliases.contains(container.image)) users.add(container.id);
+      }
+    }
+    return users;
   }
 
   /// Generates a fresh pull id for [pull] / [cancelPull].

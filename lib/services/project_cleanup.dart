@@ -45,7 +45,11 @@ class ProjectCleanup {
     DateTime Function()? clock,
   }) : _containers = containers,
        _images = images,
-       _clock = clock ?? DateTime.now;
+       _clock = clock ?? DateTime.now {
+    _images.bindImageRetention(
+      (imageId) async => _keepsImage(await _all(), imageId),
+    );
+  }
 
   /// Null selects an isolated in-memory store for UI tests.
   final String? directory;
@@ -111,9 +115,26 @@ class ProjectCleanup {
       return _memory.values.expand((rows) => rows).toList();
     }
     final dir = Directory(directory!);
-    if (!await dir.exists()) return [];
+    final List<FileSystemEntity> entries;
+    try {
+      entries = await dir.list(followLinks: false).toList();
+    } on FileSystemException catch (error) {
+      // Directory.exists also returns false for a path occupied by a file.
+      final code = error.osError?.errorCode;
+      final missing = code == 2 || (Platform.isWindows && code == 3);
+      if (missing &&
+          await FileSystemEntity.type(dir.path, followLinks: false) ==
+              FileSystemEntityType.notFound) {
+        return [];
+      }
+      throw GcmException(
+        GcmErrorCode.internal,
+        '无法读取项目资源保留库：${dir.path}',
+        cause: error,
+      );
+    }
     final result = <_Resource>[];
-    await for (final file in dir.list(followLinks: false)) {
+    for (final file in entries) {
       if (file is File && file.path.endsWith('.json')) {
         final name = file.uri.pathSegments.last;
         result.addAll(await _read(name.substring(0, name.length - 5)));
@@ -147,6 +168,34 @@ class ProjectCleanup {
             .toList(),
   );
 
+  static bool _keepsImage(List<_Resource> records, String imageId) =>
+      records.any(
+        (row) =>
+            row.kind == 'image' &&
+            row.identity == imageId &&
+            row.data['keep'] == true,
+      );
+
+  /// Change only the identified record, even if its tag now points elsewhere.
+  Future<Map<String, Object?>> releaseKeep({
+    required String project,
+    required String recordId,
+  }) => _serial(
+    () => _images.serializeImageRetention(() async {
+      final rows = await _read(project);
+      final row = rows.where((row) => row.id == recordId).firstOrNull;
+      if (row == null) {
+        throw const GcmException(GcmErrorCode.notFound, '该项目没有此资源记录。');
+      }
+      final data = {...row.data, 'keep': false};
+      if (row.data['keep'] == true) {
+        rows[rows.indexOf(row)] = _Resource(data);
+        await _write(project, rows);
+      }
+      return Map<String, Object?>.from(data);
+    }),
+  );
+
   /// Explicit registration also adopts unlabelled resources. A conflicting
   /// project label is rejected; inferred names never grant cleanup permission.
   Future<Map<String, Object?>> record({
@@ -159,132 +208,130 @@ class ProjectCleanup {
     List<String> supersedes = const [],
     bool temporary = false,
     bool resultsCollected = false,
-    bool keep = false,
-  }) => _serial(() async {
-    _project(project);
-    if (!['container', 'image'].contains(kind) || purpose.trim().isEmpty) {
-      throw const GcmException(GcmErrorCode.invalidArgument, '需要合法资源类型和非空用途');
-    }
-    final rows = await _read(project);
-    final all = await _all();
-    final linked = <String>{...dependsOn, ...supersedes};
-    for (final id in linked) {
-      final matches = all.where((r) => r.id == id).toList();
-      if (matches.length != 1 ||
-          (supersedes.contains(id) &&
-              (matches.single.project != project ||
-                  matches.single.kind != kind))) {
-        throw const GcmException(
-          GcmErrorCode.invalidArgument,
-          '关系目标不存在或不属于本项目同类资源',
-        );
+    bool? keep,
+  }) => _serial(
+    () => _images.serializeImageRetention(() async {
+      _project(project);
+      if (!['container', 'image'].contains(kind) || purpose.trim().isEmpty) {
+        throw const GcmException(GcmErrorCode.invalidArgument, '需要合法资源类型和非空用途');
       }
-    }
-    String identity;
-    String? owner;
-    Map<String, Object?>? usesImage;
-    final dependencies = dependsOn.toSet();
-    if (kind == 'image') {
-      final normalized = validateImageReference(reference).reference;
-      if (normalized != reference) {
-        throw const GcmException(
-          GcmErrorCode.invalidArgument,
-          '请使用完整 name:tag',
-        );
+      final rows = await _read(project);
+      final all = await _all();
+      final linked = <String>{...dependsOn, ...supersedes};
+      for (final id in linked) {
+        final matches = all.where((r) => r.id == id).toList();
+        if (matches.length != 1 ||
+            (supersedes.contains(id) &&
+                (matches.single.project != project ||
+                    matches.single.kind != kind))) {
+          throw const GcmException(
+            GcmErrorCode.invalidArgument,
+            '关系目标不存在或不属于本项目同类资源',
+          );
+        }
       }
-      final matches = (await _images.listImages())
-          .where((i) => i.reference == reference)
-          .toList();
-      if (matches.length != 1 || (matches.single.digest?.isEmpty ?? true)) {
-        throw const GcmException(GcmErrorCode.notFound, '镜像不存在或缺少内容摘要');
+      String identity;
+      String? owner;
+      Map<String, Object?>? usesImage;
+      final dependencies = dependsOn.toSet();
+      if (kind == 'image') {
+        final normalized = validateImageReference(reference).reference;
+        if (normalized != reference) {
+          throw const GcmException(
+            GcmErrorCode.invalidArgument,
+            '请使用完整 name:tag、摘要引用或镜像 ID。',
+          );
+        }
+        final inspection = await _images.inspect(normalized);
+        identity = _images.requireImageId(inspection);
+        owner = inspection.labels[_projectLabel];
+      } else {
+        final container = await _containers.inspect(reference);
+        if (container.createdAt == null) {
+          throw const GcmException(GcmErrorCode.conflict, '容器缺少创建时间，无法绑定资源身份');
+        }
+        identity = container.createdAt!.toUtc().toIso8601String();
+        owner = container.labels[_projectLabel];
+        final raw = container.rawConfiguration['image'];
+        final descriptor = raw is Map ? raw['descriptor'] : null;
+        final digest = descriptor is Map ? descriptor['digest'] : null;
+        usesImage = {
+          'reference': container.image,
+          if (digest is String) 'digest': digest,
+        };
+        if (digest is String) {
+          dependencies.addAll(
+            all
+                .where((r) => r.kind == 'image' && r.identity == digest)
+                .map((r) => r.id),
+          );
+          linked.addAll(dependencies);
+        }
       }
-      identity = matches.single.digest!;
-      owner = (await _images.inspect(reference)).labels[_projectLabel];
-    } else {
-      final container = await _containers.inspect(reference);
-      if (container.createdAt == null) {
-        throw const GcmException(GcmErrorCode.conflict, '容器缺少创建时间，无法绑定资源身份');
+      if (owner != null && owner != project) {
+        throw const GcmException(GcmErrorCode.conflict, '资源已属于其他项目');
       }
-      identity = container.createdAt!.toUtc().toIso8601String();
-      owner = container.labels[_projectLabel];
-      final raw = container.rawConfiguration['image'];
-      final descriptor = raw is Map ? raw['descriptor'] : null;
-      final digest = descriptor is Map ? descriptor['digest'] : null;
-      usesImage = {
-        'reference': container.image,
-        if (digest is String) 'digest': digest,
-      };
-      if (digest is String) {
-        dependencies.addAll(
-          all
-              .where((r) => r.kind == 'image' && r.identity == digest)
-              .map((r) => r.id),
-        );
-        linked.addAll(dependencies);
+      if (all.any(
+        (r) =>
+            r.kind == kind &&
+            r.identity == identity &&
+            r.reference == reference &&
+            r.project != project,
+      )) {
+        throw const GcmException(GcmErrorCode.conflict, '资源已登记到其他项目');
       }
-    }
-    if (owner != null && owner != project) {
-      throw const GcmException(GcmErrorCode.conflict, '资源已属于其他项目');
-    }
-    if (all.any(
-      (r) =>
-          r.kind == kind &&
-          r.identity == identity &&
-          r.reference == reference &&
-          r.project != project,
-    )) {
-      throw const GcmException(GcmErrorCode.conflict, '资源已登记到其他项目');
-    }
-    final existing = rows
-        .where(
-          (r) =>
-              r.kind == kind &&
-              r.reference == reference &&
-              r.identity == identity,
-        )
-        .firstOrNull;
-    final id = existing?.id ?? _token();
-    if (linked.contains(id)) {
-      throw const GcmException(GcmErrorCode.invalidArgument, '资源不能依赖或替代自身');
-    }
-    // Edges point to existing records. Reject cycles on updates as well.
-    bool reaches(String next, Set<String> visited) {
-      if (next == id) return true;
-      if (!visited.add(next)) return false;
-      final row = all.where((r) => r.id == next).firstOrNull;
-      return row != null &&
-          [
-            ...row.links('dependsOn'),
-            ...row.links('supersedes'),
-          ].any((link) => reaches(link, visited));
-    }
+      final existing = rows
+          .where(
+            (r) =>
+                r.kind == kind &&
+                r.reference == reference &&
+                r.identity == identity,
+          )
+          .firstOrNull;
+      final id = existing?.id ?? _token();
+      if (linked.contains(id)) {
+        throw const GcmException(GcmErrorCode.invalidArgument, '资源不能依赖或替代自身');
+      }
+      // Edges point to existing records. Reject cycles on updates as well.
+      bool reaches(String next, Set<String> visited) {
+        if (next == id) return true;
+        if (!visited.add(next)) return false;
+        final row = all.where((r) => r.id == next).firstOrNull;
+        return row != null &&
+            [
+              ...row.links('dependsOn'),
+              ...row.links('supersedes'),
+            ].any((link) => reaches(link, visited));
+      }
 
-    if (linked.any((link) => reaches(link, {}))) {
-      throw const GcmException(GcmErrorCode.invalidArgument, '资源关系形成循环');
-    }
-    final data = <String, Object?>{
-      'id': id,
-      'project': project,
-      'kind': kind,
-      'reference': reference,
-      'identity': identity,
-      'purpose': purpose,
-      'taskId': ?taskId,
-      'dependsOn': dependencies.toList(),
-      'usesImage': ?usesImage,
-      'supersedes': supersedes.toSet().toList(),
-      'temporary': temporary,
-      'resultsCollected': resultsCollected,
-      'keep': keep,
-    };
-    rows.removeWhere((r) => r.id == id);
-    rows.add(_Resource(data));
-    await _write(project, rows);
-    return Map<String, Object?>.from(data);
-  });
+      if (linked.any((link) => reaches(link, {}))) {
+        throw const GcmException(GcmErrorCode.invalidArgument, '资源关系形成循环');
+      }
+      final data = <String, Object?>{
+        'id': id,
+        'project': project,
+        'kind': kind,
+        'reference': reference,
+        'identity': identity,
+        'purpose': purpose,
+        'taskId': ?taskId,
+        'dependsOn': dependencies.toList(),
+        'usesImage': ?usesImage,
+        'supersedes': supersedes.toSet().toList(),
+        'temporary': temporary,
+        'resultsCollected': resultsCollected,
+        'keep': keep ?? existing?.data['keep'] ?? false,
+      };
+      rows.removeWhere((r) => r.id == id);
+      rows.add(_Resource(data));
+      await _write(project, rows);
+      return Map<String, Object?>.from(data);
+    }),
+  );
 
   Future<String?> _retention(_Resource row, List<_Resource> all) async {
     if (row.data['keep'] == true) return 'keep';
+    if (row.kind == 'image' && _keepsImage(all, row.identity)) return 'keep';
     if (row.data['temporary'] == true && row.data['resultsCollected'] != true) {
       return 'resultsPending';
     }
@@ -327,32 +374,39 @@ class ProjectCleanup {
       }
       if (live.state != ContainerState.stopped) return live.state.wireName;
     } else {
-      final images = await _images.listImages();
-      final live = images
-          .where((i) => i.reference == row.reference)
-          .firstOrNull;
-      if (live == null) return 'missingOrUntagged';
-      if (live.digest != row.identity) return 'identityChanged';
-      if ((await _images.inspect(row.reference)).labels[_projectLabel]
-          case final String owner when owner != row.project) {
+      final ImageInspection inspection;
+      try {
+        inspection = await _images.inspect(row.reference);
+        if (_images.requireImageId(inspection) != row.identity) {
+          return 'identityChanged';
+        }
+      } on ImageDeletionBlocked catch (error) {
+        return error.reason;
+      } on GcmException catch (error) {
+        if (error.code != GcmErrorCode.notFound) rethrow;
+        return 'identityUnknown';
+      }
+      if (inspection.labels[_projectLabel] case final String owner
+          when owner != row.project) {
         return 'ownerChanged';
       }
-      final aliases =
-          images
-              .where((i) => i.digest == row.identity)
-              .map((i) => i.reference)
-              .toSet()
-            ..add(row.reference);
       // A container's old tag may now resolve to different content. Its stored
       // descriptor, when present, remains authoritative. Unknown digests retain.
       for (final c in containers) {
         final image = c.rawConfiguration['image'];
         final descriptor = image is Map ? image['descriptor'] : null;
         final digest = descriptor is Map ? descriptor['digest'] : null;
-        if (digest == row.identity || aliases.contains(c.image)) {
-          return 'containerReference';
+        if (digest == row.identity) return 'containerReference';
+        if (digest == null) {
+          final aliases = {
+            row.reference,
+            for (final image in await _images.listImages())
+              if (image.digest == row.identity) image.reference,
+          };
+          return aliases.contains(c.image)
+              ? 'containerReference'
+              : 'unknownContainerReference';
         }
-        if (digest == null) return 'unknownContainerReference';
       }
     }
     if (all.any(
@@ -456,13 +510,15 @@ class ProjectCleanup {
         if (row!.kind == 'container') {
           await _containers.delete(row.reference, force: false);
         } else {
-          await _images.delete(row.reference);
+          await _images.delete(row.reference, expectedImageId: row.identity);
         }
         // Persist before reporting success. Disk errors are returned explicitly.
         final remaining = await _read(project);
         remaining.removeWhere((r) => r.id == id);
         await _write(project, remaining);
         deleted.add(id);
+      } on ImageDeletionBlocked catch (error) {
+        skipped.add({'id': id, 'reason': error.reason});
       } on Object catch (error) {
         failed.add({'id': id, 'error': error.toString()});
       }

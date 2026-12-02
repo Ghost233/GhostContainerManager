@@ -388,6 +388,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
       final report = await widget.service.reclaimProject(
         project: widget.project,
         force: confirmation.force,
+        approvedImages: preview.imageCandidates,
       );
       if (!mounted) return;
       setState(() {
@@ -409,13 +410,23 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
     final name = _imageName(image.reference);
     try {
       if (choice == DeleteLocalChoice.archiveAndDelete) {
-        await widget.service.publishProject(
+        final result = await widget.service.publishProject(
           project: widget.project,
           name: name,
           deleteLocal: true,
+          expectedImageId: image.digest,
         );
+        if (result.retainedLocal.isNotEmpty) {
+          final retained = result.retainedLocal
+              .map((image) => '${image.reference}（${image.reason}）')
+              .join('、');
+          _showError('归档成功，已保留本地镜像：$retained');
+        }
       } else {
-        await widget.imageService.delete(image.reference);
+        await widget.imageService.delete(
+          image.reference,
+          expectedImageId: image.digest,
+        );
       }
       unawaited(_refresh());
     } catch (error) {

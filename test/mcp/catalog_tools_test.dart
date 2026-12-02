@@ -53,8 +53,8 @@ void main() {
   });
 
   group('tool catalog', () {
-    test('41 entries across eight domains, matching the v1 spec', () {
-      expect(kToolCatalog, hasLength(41));
+    test('42 entries across eight domains, matching the v1 spec', () {
+      expect(kToolCatalog, hasLength(42));
       final byDomain = catalogByDomain();
       expect(byDomain.keys, <String>[
         'system',
@@ -72,7 +72,7 @@ void main() {
       expect(byDomain['mount'], hasLength(2));
       expect(byDomain['network'], hasLength(2));
       expect(byDomain['compose'], hasLength(4));
-      expect(byDomain['project'], hasLength(11));
+      expect(byDomain['project'], hasLength(12));
       expect(byDomain['registry'], hasLength(3));
     });
 
@@ -213,6 +213,7 @@ void main() {
         'project_resource_record': true,
         'project_cleanup_plan': false,
         'project_cleanup_execute': false,
+        'project_resource_release_keep': true,
         'project_publish': true,
         'project_restore': true,
         'registry_status': true,

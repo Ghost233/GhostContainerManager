@@ -164,7 +164,7 @@ void registerProjectTools(
         supersedes: (args['supersedes'] as List?)?.cast<String>() ?? const [],
         temporary: args['temporary'] as bool? ?? false,
         resultsCollected: args['resultsCollected'] as bool? ?? false,
-        keep: args['keep'] as bool? ?? false,
+        keep: args['keep'] as bool?,
       );
       return (data: result, summary: '已登记项目资源 ${result['id']}');
     }),
@@ -211,6 +211,9 @@ void registerProjectTools(
         path: args['path'] as String?,
         dryRun: args['dryRun'] as bool? ?? false,
         force: args['force'] as bool? ?? true,
+        approvedImages: (args['approvedImages'] as Map?)?.map(
+          (key, value) => MapEntry(key.toString(), value.toString()),
+        ),
       );
       return (
         data: result.toJson(),
@@ -232,6 +235,7 @@ void registerProjectTools(
           path: args['path'] as String?,
           name: args['name'] as String,
           deleteLocal: args['deleteLocal'] as bool? ?? false,
+          expectedImageId: args['expectedImageId'] as String?,
           cancellation: cancellation,
           onProgress: (line) {
             lines += 1;
@@ -267,6 +271,19 @@ void registerProjectTools(
         data: result.toJson(),
         summary: '项目 ${result.project} 已恢复 ${result.restored.length} 个镜像',
       );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'project_resource_release_keep',
+    callback: (args, extra) => guardToolCall(() async {
+      final result = await projectService.releaseProjectResourceKeep(
+        project: args['project'] as String?,
+        path: args['path'] as String?,
+        recordId: args['recordId'] as String,
+      );
+      return (data: result, summary: '已解除资源 ${result['id']} 的保留');
     }),
   );
 }

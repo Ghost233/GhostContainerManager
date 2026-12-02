@@ -42,6 +42,12 @@ Future<(FakeContainerBridge, ImageService)> _pumpPage(
   WidgetTester tester,
   FakeContainerBridge fake,
 ) async {
+  for (final row in fake.images) {
+    fake.imageInspectResponses.putIfAbsent(
+      row['reference'] as String,
+      () => row,
+    );
+  }
   final readiness = ReadinessController(
     systemService: SystemService(bridge: fake),
     bridge: fake,

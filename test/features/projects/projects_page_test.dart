@@ -540,9 +540,8 @@ void main() {
       expect(args.join(' '), contains('image push'));
       return pushProcess;
     };
-    // publish 先 inspect 源镜像取 sizeBytes。
-    fixture.bridge.imageInspectResponses['mysite-go1:latest'] =
-        <String, Object?>{'reference': 'mysite-go1:latest', 'sizeBytes': 100};
+    final sourceId =
+        fixture.bridge.imageInspectResponses['mysite-go1:latest']!['digest'];
     await _pumpPage(tester, bridge: fixture.bridge, cli: fixture.cli);
 
     await tester.tap(find.text('mysite'));
@@ -576,7 +575,7 @@ void main() {
     final runs = fixture.cli.runs.map((args) => args.join(' ')).toList();
     expect(
       runs,
-      contains('image tag mysite-go1:latest 127.0.0.1:5056/mysite-go1:latest'),
+      contains('image tag $sourceId 127.0.0.1:5056/mysite-go1:latest'),
     );
   });
 
@@ -614,9 +613,8 @@ void main() {
       expect(args.join(' '), contains('image push'));
       return pushProcess;
     };
-    // publish 先 inspect 源镜像取 sizeBytes。
-    fixture.bridge.imageInspectResponses['mysite-go2:latest'] =
-        <String, Object?>{'reference': 'mysite-go2:latest', 'sizeBytes': 200};
+    final sourceId =
+        fixture.bridge.imageInspectResponses['mysite-go2:latest']!['digest'];
     await _pumpPage(tester, bridge: fixture.bridge, cli: fixture.cli);
 
     await tester.tap(find.text('mysite'));
@@ -639,7 +637,7 @@ void main() {
     final runs = fixture.cli.runs.map((args) => args.join(' ')).toList();
     expect(
       runs,
-      contains('image tag mysite-go2:latest 127.0.0.1:5056/mysite-go2:latest'),
+      contains('image tag $sourceId 127.0.0.1:5056/mysite-go2:latest'),
     );
     // 面板仍打开（标题含推送目标）；成功收尾由 ProjectService 单测覆盖，
     // UI 层 fake 域与真实 StreamController 混用不验证终态文本。

@@ -186,6 +186,7 @@ JsonObject _projectReclaimOutput() => JsonObject(
     'images': const JsonObject(),
     'disk': const JsonObject(),
     'errors': const JsonArray(items: JsonString()),
+    'imageCandidates': const JsonObject(),
   },
   required: ['project', 'containers', 'images', 'disk', 'errors'],
 );
@@ -194,6 +195,7 @@ JsonObject _projectPublishOutput() => JsonObject(
   properties: <String, JsonSchema>{
     'project': const JsonString(),
     'pushed': const JsonArray(items: JsonObject()),
+    'retainedLocal': const JsonArray(items: JsonObject()),
   },
   required: ['project', 'pushed'],
 );
@@ -761,7 +763,8 @@ final List<ToolCatalogEntry> kToolCatalog = [
     title: 'Delete Image',
     description:
         '删除镜像（移除 tag；未被引用的层由运行时 GC 回收）。正被容器引用的'
-        '镜像会被拒绝并列出引用它的容器（CONFLICT）。',
+        '镜像会被拒绝并列出引用它的容器（CONFLICT）。执行前按当前镜像 ID 重查'
+        '项目保留记录：任一项目登记 keep 即保护该 ID 的全部 tag、摘要引用与镜像 ID。',
     inputSchema: JsonObject(
       properties: <String, JsonSchema>{
         'reference': const JsonString(description: _referenceDescription),
@@ -1221,11 +1224,17 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'project_reclaim',
     domain: 'project',
     title: 'Reclaim Project',
-    description: '停删项目容器并仅释放无引用项目镜像；dryRun 返回同构预演。',
+    description:
+        '停删项目容器并仅释放无引用项目镜像；dryRun 返回同构预演与 imageCandidates。'
+        '执行前按预览确认的引用和镜像 ID 重查项目归属、容器引用与跨项目保留；'
+        '变化或受保护项列入 retained，不发起删除。',
     inputSchema: _selectorInput(
       properties: <String, JsonSchema>{
         'dryRun': const JsonBoolean(defaultValue: false),
         'force': const JsonBoolean(defaultValue: true),
+        'approvedImages': const JsonObject(
+          description: 'dryRun 返回的 imageCandidates，用于执行前核对引用和镜像 ID',
+        ),
       },
     ),
     outputSchema: _projectReclaimOutput(),
@@ -1239,11 +1248,17 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'project_publish',
     domain: 'project',
     title: 'Publish Project Image',
-    description: 'tag 并 plain-HTTP 推送到 127.0.0.1:5056，可选删除两个本地 tag。',
+    description:
+        'tag 并 plain-HTTP 推送到 127.0.0.1:5056，可选删除两个本地 tag。'
+        '删除同样受项目保留保护：被保留的 tag 留在本地并在 retainedLocal 报告原因；'
+        '推送失败只回滚本次新建的 registry tag。',
     inputSchema: _selectorInput(
       properties: <String, JsonSchema>{
         'name': const JsonString(pattern: _prefixPattern),
         'deleteLocal': const JsonBoolean(defaultValue: false),
+        'expectedImageId': const JsonString(
+          description: '已选择的完整镜像 ID；与当前内容不符时拒绝删除本地 tag',
+        ),
       },
       required: ['name'],
     ),
@@ -1268,7 +1283,11 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'project_resource_record',
     domain: 'project',
     title: 'Record Project Resource',
-    description: '登记或更新资源用途、任务、依赖与替代关系；显式登记可接管无标签资源。依赖使用资源 ID，替代对象仅限本项目同类资源。完整更新元数据，缺省标志为 false；资源清单由 project_get.resources 读取。',
+    description:
+        '登记或更新资源用途、任务、依赖与替代关系；显式登记可接管无标签资源。'
+        '依赖使用资源 ID，替代对象仅限本项目同类资源。完整更新元数据，缺省标志为 false，'
+        '但省略 keep 沿用原保留状态；解除保留使用 project_resource_release_keep。'
+        '资源清单由 project_get.resources 读取。',
     inputSchema: _selectorInput(
       properties: <String, JsonSchema>{
         'kind': const JsonString(enumValues: ['image', 'container']),
@@ -1281,7 +1300,9 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'supersedes': const JsonArray(items: JsonString()),
         'temporary': const JsonBoolean(defaultValue: false),
         'resultsCollected': const JsonBoolean(defaultValue: false),
-        'keep': const JsonBoolean(defaultValue: false),
+        'keep': const JsonBoolean(
+          description: '保留该镜像内容；省略时沿用原值，显式 false 解除本条记录的保留',
+        ),
       },
       required: ['kind', 'reference', 'purpose'],
     ),
@@ -1313,6 +1334,24 @@ final List<ToolCatalogEntry> kToolCatalog = [
       ],
     ),
     annotations: _annotations('Plan Project Cleanup'),
+  ),
+  ToolCatalogEntry(
+    name: 'project_resource_release_keep',
+    domain: 'project',
+    title: 'Release Resource Keep',
+    description:
+        '按资源记录 ID 显式解除该条镜像保留，即使 tag 已改绑到新内容。'
+        '其他仍指向同一镜像 ID 的 keep 记录继续保护它；这是更新登记记录，不删除资源。',
+    inputSchema: _selectorInput(
+      properties: <String, JsonSchema>{
+        'recordId': const JsonString(
+          description: 'project_get.resources 返回的资源 ID',
+        ),
+      },
+      required: ['recordId'],
+    ),
+    outputSchema: const JsonObject(),
+    annotations: _annotations('Release Resource Keep', idempotent: true),
   ),
   ToolCatalogEntry(
     name: 'project_cleanup_execute',

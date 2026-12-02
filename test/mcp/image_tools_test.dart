@@ -229,9 +229,12 @@ void main() {
   });
 
   test('image_delete 被容器引用 → isError + CONFLICT', () async {
-    bridge.containers = [
-      snapshotPayload(id: 'web', image: 'docker.io/library/alpine:3.19'),
-    ];
+    const ref = 'docker.io/library/alpine:3.19';
+    bridge.imageInspectResponses[ref] = {
+      'reference': ref,
+      'digest': 'sha256:${'a' * 64}',
+    };
+    bridge.containers = [snapshotPayload(id: 'web', image: ref)];
     await initialize();
     final result = await callTool('image_delete', <String, dynamic>{
       // Pre-check matches the exact stored reference (no tag defaulting

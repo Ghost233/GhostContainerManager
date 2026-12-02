@@ -10,7 +10,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | mount | `mount_list`, `mount_inspect` |
 | network | `network_list`, `network_get` |
 | compose | `compose_list`, `compose_config`, `compose_up`, `compose_down` |
-| project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_cleanup_plan`, `project_cleanup_execute` |
+| project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute` |
 | registry | `registry_status`, `registry_start`, `registry_stop` |
 
 ## Docker 行为
@@ -36,5 +36,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 协议错误留在 JSON-RPC；业务失败返回 isError 和结构化 error（code/message/hint/source）。exec 和测试的非零退出保留为结果数据，超时和取消不计为通过。源数据与原始错误用于诊断，不把清理失败覆盖为业务成功。
 
 每个项目登记资源身份、依赖和替代关系。`project_cleanup_plan` 不删除资源；`project_cleanup_execute` 只接受计划内明确批准的 ID，并重新核对身份、状态、引用和保留标记。运行中的旧容器不被强制停止。清单外资源、持久数据和依赖缓存不会因创建新资源被全局清理。
+
+镜像 `keep` 按运行时镜像 ID 生效，覆盖该内容的全部标签、摘要引用与 ID。显式 `project` 可登记没有目录配置的项目，省略 `keep` 沿用原值。用 `project_resource_release_keep` 按记录 ID 解除保留。具体删除入口及返回字段见 [项目工作流](project-workflow.md#镜像保留)。
 
 依赖镜像与缓存按输入复用，SDK 提前准备，最终组装和启动时不安装 SDK；临时测试数据留在容器内，先取回结果再清理。

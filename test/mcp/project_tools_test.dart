@@ -319,6 +319,19 @@ void main() {
     expect((registered['structuredContent'] as Map)['id'], 'resource-one');
     expect(projects.lastResource!['dependsOn'], ['sdk']);
     expect(projects.lastResource!['resultsCollected'], isTrue);
+    await callTool('project_resource_record', <String, dynamic>{
+      'project': 'myapp',
+      'kind': 'image',
+      'reference': 'demo:latest',
+      'purpose': 'keep untouched',
+    });
+    expect(projects.lastResource!['keep'], isNull);
+    final released = await callTool(
+      'project_resource_release_keep',
+      <String, dynamic>{'project': 'myapp', 'recordId': 'resource-one'},
+    );
+    expect((released['structuredContent'] as Map)['keep'], isFalse);
+    expect(projects.calls, contains('release:resource-one'));
     final plan = await callTool('project_cleanup_plan', <String, dynamic>{
       'project': 'myapp',
     });
@@ -428,7 +441,7 @@ class _FakeProjectService implements ProjectService {
     List<String> supersedes = const [],
     bool temporary = false,
     bool resultsCollected = false,
-    bool keep = false,
+    bool? keep,
   }) async {
     _throwError();
     lastResource = {
@@ -443,6 +456,17 @@ class _FakeProjectService implements ProjectService {
       'keep': keep,
     };
     return {'id': 'resource-one', ...lastResource!};
+  }
+
+  @override
+  Future<Map<String, Object?>> releaseProjectResourceKeep({
+    String? project,
+    String? path,
+    required String recordId,
+  }) async {
+    _throwError();
+    calls.add('release:$recordId');
+    return {'id': recordId, 'keep': false};
   }
 
   @override
@@ -605,6 +629,7 @@ class _FakeProjectService implements ProjectService {
     String? path,
     required String name,
     bool deleteLocal = false,
+    String? expectedImageId,
     void Function(String line)? onProgress,
     Stream<void>? cancellation,
   }) async {
@@ -653,6 +678,7 @@ class _FakeProjectService implements ProjectService {
     String? path,
     bool dryRun = false,
     bool force = true,
+    Map<String, String>? approvedImages,
   }) async {
     lastDryRun = dryRun;
     lastForce = force;

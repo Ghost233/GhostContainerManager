@@ -176,7 +176,10 @@ class _ImagesPageState extends State<ImagesPage> {
     if (confirmed != true || !mounted) return;
     setState(() => _deleting.add(image.reference));
     try {
-      await widget.service.delete(image.reference);
+      await widget.service.delete(
+        image.reference,
+        expectedImageId: image.digest,
+      );
       await _refresh();
     } on GcmException catch (e) {
       // 先清行内 spinner 再弹错误对话框（弹窗期间不能留着无限动画）。

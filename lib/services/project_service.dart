@@ -231,14 +231,21 @@ class ProjectPushResult {
 }
 
 class ProjectPublishResult {
-  const ProjectPublishResult({required this.project, required this.pushed});
+  const ProjectPublishResult({
+    required this.project,
+    required this.pushed,
+    this.retainedLocal = const [],
+  });
 
   final String project;
   final List<ProjectPushResult> pushed;
+  final List<ProjectRetainedImage> retainedLocal;
 
   Map<String, Object?> toJson() => <String, Object?>{
     'project': project,
     'pushed': pushed.map((image) => image.toJson()).toList(growable: false),
+    if (retainedLocal.isNotEmpty)
+      'retainedLocal': retainedLocal.map((image) => image.toJson()).toList(),
   };
 }
 
@@ -316,6 +323,7 @@ class ProjectReclaimReport {
     required this.skippedExternalImages,
     required this.disk,
     required this.errors,
+    this.imageCandidates = const {},
   });
 
   final String project;
@@ -327,6 +335,9 @@ class ProjectReclaimReport {
   final List<ProjectExternalImage> skippedExternalImages;
   final ProjectDiskReport disk;
   final List<String> errors;
+
+  /// The references and identities shown for deletion in a reclaim preview.
+  final Map<String, String> imageCandidates;
 
   Map<String, Object?> toJson() => <String, Object?>{
     'project': project,
@@ -346,6 +357,7 @@ class ProjectReclaimReport {
     },
     'disk': disk.toJson(),
     'errors': errors,
+    'imageCandidates': imageCandidates,
   };
 }
 
@@ -748,7 +760,7 @@ class ProjectService {
     List<String> supersedes = const [],
     bool temporary = false,
     bool resultsCollected = false,
-    bool keep = false,
+    bool? keep,
   }) async {
     final resolved = await _resolveProject(project: project, path: path);
     return _withProjectLock(
@@ -776,6 +788,18 @@ class ProjectService {
     return _withProjectLock(
       resolved.project,
       () => _cleanup.plan(resolved.project),
+    );
+  }
+
+  Future<Map<String, Object?>> releaseProjectResourceKeep({
+    String? project,
+    String? path,
+    required String recordId,
+  }) async {
+    final resolved = await _resolveProject(project: project, path: path);
+    return _withProjectLock(
+      resolved.project,
+      () => _cleanup.releaseKeep(project: resolved.project, recordId: recordId),
     );
   }
 
@@ -838,6 +862,7 @@ class ProjectService {
     String? path,
     required String name,
     bool deleteLocal = false,
+    String? expectedImageId,
     void Function(String line)? onProgress,
     Stream<void>? cancellation,
   }) async {
@@ -847,7 +872,21 @@ class ProjectService {
       final source = _projectImage(resolved.project, name);
       final target = '$localRegistryPrefix/$source';
       final inspection = await _imageService.inspect(source);
-      await _runCli(<String>['image', 'tag', source, target]);
+      final imageId = _imageService.requireImageId(inspection);
+      if (expectedImageId != null && imageId != expectedImageId) {
+        throw ImageDeletionBlocked(
+          'identityChanged',
+          '镜像 $source 的当前 ID 与已选择的镜像不符。',
+        );
+      }
+      var targetExisted = true;
+      try {
+        await _imageService.inspect(target);
+      } on GcmException catch (error) {
+        if (error.code != GcmErrorCode.notFound) rethrow;
+        targetExisted = false;
+      }
+      await _runCli(<String>['image', 'tag', imageId, target]);
       try {
         final pushed = await _collectProcess(
           _cli.start(<String>['image', 'push', target]),
@@ -855,17 +894,43 @@ class ProjectService {
           cancellation: cancellation,
         );
         _ensureProcessSucceeded(pushed, '推送项目镜像');
-      } on Object {
-        unawaited(_cleanupFailedPublishTag(target));
+      } on Object catch (error, stackTrace) {
+        final cleanupIssue = targetExisted
+            ? null
+            : await _cleanupFailedPublishTag(target, imageId);
+        if (cleanupIssue != null && error is GcmException) {
+          Error.throwWithStackTrace(
+            GcmException(
+              error.code,
+              error.message,
+              hint: [
+                if (error.hint != null) error.hint,
+                cleanupIssue,
+              ].join(' '),
+              source: error.source,
+              cause: error.cause,
+            ),
+            stackTrace,
+          );
+        }
         rethrow;
       }
+      final retainedLocal = <ProjectRetainedImage>[];
       if (deleteLocal) {
         // Both names are local references. Removing only the project tag would
         // retain the same content through the registry tag and release nothing.
-        await _runCli(<String>['image', 'delete', target]);
-        await _runCli(<String>['image', 'delete', source]);
+        for (final reference in [target, source]) {
+          try {
+            await _imageService.delete(reference, expectedImageId: imageId);
+          } on ImageDeletionBlocked catch (error) {
+            retainedLocal.add(
+              ProjectRetainedImage(reference: reference, reason: error.reason),
+            );
+          }
+        }
       }
       return ProjectPublishResult(
+        retainedLocal: List.unmodifiable(retainedLocal),
         project: resolved.project,
         pushed: <ProjectPushResult>[
           ProjectPushResult(
@@ -878,9 +943,15 @@ class ProjectService {
     });
   }
 
-  Future<void> _cleanupFailedPublishTag(String target) async {
+  Future<String?> _cleanupFailedPublishTag(
+    String target,
+    String imageId,
+  ) async {
     try {
-      await _runCli(<String>['image', 'delete', target]);
+      await _imageService.delete(target, expectedImageId: imageId);
+      return null;
+    } on ImageDeletionBlocked catch (error) {
+      return '临时引用 $target 已保留（${error.reason}）：${error.message}';
     } on Object catch (error, stackTrace) {
       developer.log(
         'Failed to clean project publish tag $target',
@@ -888,6 +959,7 @@ class ProjectService {
         error: error,
         stackTrace: stackTrace,
       );
+      return '清理临时引用 $target 失败：$error';
     }
   }
 
@@ -927,6 +999,7 @@ class ProjectService {
     String? path,
     bool dryRun = false,
     bool force = true,
+    Map<String, String>? approvedImages,
   }) async {
     final resolved = await _resolveProject(project: project, path: path);
     return _withProjectLock(resolved.project, () async {
@@ -990,8 +1063,36 @@ class ProjectService {
           inventory.where((image) => image.project == resolved.project).toList()
             ..sort((a, b) => a.info.reference.compareTo(b.info.reference));
       final deletedImages = <String>[];
+      final imageCandidates = <String, String>{};
       final retained = <ProjectRetainedImage>[];
       final skippedExternal = <ProjectExternalImage>[];
+      if (approvedImages != null && !dryRun) {
+        final inventoryReferences = candidates
+            .map((entry) => entry.info.reference)
+            .toSet();
+        for (final entry in approvedImages.entries) {
+          if (inventoryReferences.contains(entry.key)) continue;
+          try {
+            await _imageService.checkDeletion(
+              entry.key,
+              expectedImageId: entry.value,
+              expectedProject: resolved.project,
+            );
+            retained.add(
+              ProjectRetainedImage(
+                reference: entry.key,
+                reason: 'identityUnknown',
+              ),
+            );
+          } on ImageDeletionBlocked catch (error) {
+            retained.add(
+              ProjectRetainedImage(reference: entry.key, reason: error.reason),
+            );
+          } on Object catch (error) {
+            errors.add('image ${entry.key}: $error');
+          }
+        }
+      }
       for (final candidate in candidates) {
         final reference = candidate.info.reference;
         final projectUsers = <String>[];
@@ -1021,13 +1122,41 @@ class ProjectService {
           );
           continue;
         }
-        if (dryRun) {
-          deletedImages.add(reference);
-          continue;
-        }
         try {
-          await _runCli(<String>['image', 'delete', reference]);
+          final imageId = candidate.info.digest;
+          if (imageId == null) {
+            throw ImageDeletionBlocked(
+              'identityUnknown',
+              '无法核实镜像 $reference 的完整 ID。',
+            );
+          }
+          if (approvedImages != null && approvedImages[reference] != imageId) {
+            throw ImageDeletionBlocked(
+              approvedImages.containsKey(reference)
+                  ? 'identityChanged'
+                  : 'notApproved',
+              '镜像 $reference 的当前引用和 ID 不在已确认的回收范围内。',
+            );
+          }
+          if (dryRun) {
+            await _imageService.checkDeletion(
+              reference,
+              expectedImageId: imageId,
+              expectedProject: resolved.project,
+            );
+            imageCandidates[reference] = imageId;
+          } else {
+            await _imageService.delete(
+              reference,
+              expectedImageId: imageId,
+              expectedProject: resolved.project,
+            );
+          }
           deletedImages.add(reference);
+        } on ImageDeletionBlocked catch (error) {
+          retained.add(
+            ProjectRetainedImage(reference: reference, reason: error.reason),
+          );
         } on Object catch (error) {
           errors.add('image $reference: $error');
         }
@@ -1040,6 +1169,7 @@ class ProjectService {
         deletedContainers: List<String>.unmodifiable(deleted),
         failedContainers: List<String>.unmodifiable(failed),
         deletedImages: List<String>.unmodifiable(deletedImages),
+        imageCandidates: Map.unmodifiable(imageCandidates),
         retainedImages: List<ProjectRetainedImage>.unmodifiable(retained),
         skippedExternalImages: List<ProjectExternalImage>.unmodifiable(
           skippedExternal,

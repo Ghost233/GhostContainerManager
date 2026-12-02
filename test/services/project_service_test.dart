@@ -114,15 +114,20 @@ void addImage(
   String reference, {
   String? project,
   int sizeBytes = 100,
+  String? imageId,
 }) {
+  final id =
+      imageId ??
+      'sha256:${reference.hashCode.toRadixString(16).padLeft(64, '0')}';
   bridge.images.add(<String, Object?>{
     'reference': reference,
-    'digest': 'sha256:${reference.hashCode.abs()}',
+    'digest': id,
     'sizeBytes': sizeBytes,
     'createdAt': '2026-10-24T00:00:00Z',
   });
   bridge.imageInspectResponses[reference] = <String, Object?>{
     'reference': reference,
+    'digest': id,
     'sizeBytes': sizeBytes,
     'config': <String, Object?>{
       'labels': <String, String>{'com.ghost233.project': ?project},
@@ -423,7 +428,9 @@ void main() {
 
     final first = await build(0);
     final old = (first.resourceTracking!['resource'] as Map)['id'];
-    bridge.images.single['digest'] = 'sha256:new-content';
+    final rebuiltId = 'sha256:${'a' * 64}';
+    bridge.images.single['digest'] = rebuiltId;
+    bridge.imageInspectResponses['demo-api:latest']!['digest'] = rebuiltId;
     final second = await build(0);
     expect((second.resourceTracking!['resource'] as Map)['supersedes'], [old]);
     expect(second.resourceTracking!['cleanupPlan'], isA<Map>());
@@ -1056,7 +1063,22 @@ void main() {
   test(
     'publish tags, pushes over HTTP and optionally removes local tags',
     () async {
-      addImage(bridge, 'myapp-go1:latest', project: 'myapp', sizeBytes: 4096);
+      const source = 'myapp-go1:latest';
+      const target = '127.0.0.1:5056/$source';
+      final imageId = 'sha256:${'a' * 64}';
+      addImage(
+        bridge,
+        source,
+        project: 'myapp',
+        sizeBytes: 4096,
+        imageId: imageId,
+      );
+      cli.onRun = (args) async {
+        if (args case ['image', 'tag', _, target]) {
+          addImage(bridge, target, project: 'myapp', imageId: imageId);
+        }
+        return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+      };
       final push = FakeProjectCliProcess();
       cli.onStart = (args) {
         expect(args, <String>[
@@ -1083,10 +1105,42 @@ void main() {
       expect(result.pushed.single.sizeBytes, 4096);
       expect(progress, ['pushed']);
       expect(cli.runs, <List<String>>[
-        ['image', 'tag', 'myapp-go1:latest', '127.0.0.1:5056/myapp-go1:latest'],
-        ['image', 'delete', '127.0.0.1:5056/myapp-go1:latest'],
-        ['image', 'delete', 'myapp-go1:latest'],
+        ['image', 'tag', imageId, target],
       ]);
+      expect(bridge.deletedImages, [target, source]);
+    },
+  );
+
+  test(
+    'archive reports a Docker delete failure after a successful push',
+    () async {
+      const source = 'myapp-go1:latest';
+      const target = '$localRegistryPrefix/$source';
+      final imageId = 'sha256:${'a' * 64}';
+      addImage(bridge, source, project: 'myapp', imageId: imageId);
+      cli.onRun = (_) async {
+        addImage(bridge, target, project: 'myapp', imageId: imageId);
+        bridge.imageDeleteFailures[target] = 'permission denied';
+        return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+      };
+      final push = FakeProjectCliProcess();
+      cli.onStart = (_) => push;
+      unawaited(push.finish(0));
+      await expectLater(
+        service.publishProject(
+          project: 'myapp',
+          name: 'go1',
+          deleteLocal: true,
+        ),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.permissionDenied,
+          ),
+        ),
+      );
+      expect(bridge.deletedImages, isEmpty);
     },
   );
 
@@ -1139,14 +1193,147 @@ void main() {
   });
 
   test(
+    'publish failure retains a temporary tag that an existing keep covers',
+    () async {
+      const source = 'myapp-go1:latest';
+      const target = '127.0.0.1:5056/myapp-go1:latest';
+      final imageId = 'sha256:${'e' * 64}';
+      addImage(bridge, source, project: 'myapp', imageId: imageId);
+      await service.recordProjectResource(
+        project: 'myapp',
+        kind: 'image',
+        reference: source,
+        purpose: 'frozen runtime',
+        keep: true,
+      );
+      final push = FakeProjectCliProcess();
+      cli.onStart = (_) => push;
+      push.stderr.add('denied');
+      unawaited(push.finish(1));
+      await expectLater(
+        service.publishProject(project: 'myapp', name: 'go1'),
+        throwsA(isA<GcmException>()),
+      );
+      expect(bridge.deletedImages, isEmpty);
+      expect(cli.runs.single, ['image', 'tag', imageId, target]);
+    },
+  );
+
+  test('publish deleteLocal keeps protected tags and reports why', () async {
+    const source = 'myapp-go1:latest';
+    const target = '127.0.0.1:5056/myapp-go1:latest';
+    final imageId = 'sha256:${'d' * 64}';
+    addImage(bridge, source, project: 'myapp', imageId: imageId);
+    cli.onRun = (_) async {
+      addImage(bridge, target, project: 'myapp', imageId: imageId);
+      return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+    };
+    await service.recordProjectResource(
+      project: 'myapp',
+      kind: 'image',
+      reference: source,
+      purpose: 'frozen runtime',
+      keep: true,
+    );
+    final push = FakeProjectCliProcess();
+    cli.onStart = (_) => push;
+    unawaited(push.finish(0));
+    final result = await service.publishProject(
+      project: 'myapp',
+      name: 'go1',
+      deleteLocal: true,
+      expectedImageId: imageId,
+    );
+    expect(result.pushed.single.target, target);
+    expect(result.retainedLocal.map((image) => image.reference), [
+      target,
+      source,
+    ]);
+    expect(result.retainedLocal.map((image) => image.reason), ['keep', 'keep']);
+    expect(bridge.deletedImages, isEmpty);
+  });
+
+  test('reclaim refuses an image whose ID changed after the preview', () async {
+    const reference = 'myapp-old:latest';
+    addImage(
+      bridge,
+      reference,
+      project: 'myapp',
+      imageId: 'sha256:${'1' * 64}',
+    );
+    cli.onRun = (_) async => diskUsageResult(100);
+    final preview = await service.reclaimProject(
+      project: 'myapp',
+      dryRun: true,
+    );
+    expect(preview.imageCandidates[reference], 'sha256:${'1' * 64}');
+    bridge.images.single['digest'] = 'sha256:${'2' * 64}';
+    bridge.imageInspectResponses[reference] = {
+      ...bridge.imageInspectResponses[reference]!,
+      'digest': 'sha256:${'2' * 64}',
+    };
+    final report = await service.reclaimProject(
+      project: 'myapp',
+      approvedImages: preview.imageCandidates,
+    );
+    expect(report.deletedImages, isEmpty);
+    expect(report.retainedImages.single.reason, 'identityChanged');
+    expect(bridge.deletedImages, isEmpty);
+    expect(cli.runs.every((args) => args.first == 'system'), isTrue);
+  });
+
+  test('reclaim puts Docker delete failures in errors', () async {
+    const reference = 'myapp-old:latest';
+    addImage(bridge, reference, project: 'myapp');
+    cli.onRun = (_) async => diskUsageResult(100);
+    bridge.imageDeleteFailures[reference] = 'permission denied';
+    final result = await service.reclaimProject(project: 'myapp');
+    expect(result.deletedImages, isEmpty);
+    expect(result.retainedImages, isEmpty);
+    expect(result.errors.single, contains('PERMISSION_DENIED'));
+  });
+
+  test('project reclaim protects a project image kept by an alias', () async {
+    const source = 'myapp-go1:latest';
+    const alias = 'myapp-go1:frozen';
+    final imageId = 'sha256:${'f' * 64}';
+    addImage(bridge, source, project: 'myapp', imageId: imageId);
+    addImage(bridge, alias, project: 'myapp', imageId: imageId);
+    await service.recordProjectResource(
+      project: 'myapp',
+      kind: 'image',
+      reference: alias,
+      purpose: 'frozen runtime',
+      keep: true,
+    );
+    cli.onRun = (_) async => diskUsageResult(100);
+    final preview = await service.reclaimProject(
+      project: 'myapp',
+      dryRun: true,
+    );
+    final report = await service.reclaimProject(project: 'myapp');
+    for (final result in [preview, report]) {
+      expect(result.deletedImages, isEmpty);
+      expect(result.retainedImages.map((row) => row.reference), {
+        source,
+        alias,
+      });
+      expect(result.retainedImages.map((row) => row.reason).toSet(), {'keep'});
+    }
+    expect(bridge.deletedImages, isEmpty);
+    expect(cli.runs.every((args) => args.first == 'system'), isTrue);
+  });
+
+  test(
     'publish push failure cleans only the target tag and preserves the error',
     () async {
-      addImage(bridge, 'myapp-go1:latest', project: 'myapp');
+      const source = 'myapp-go1:latest';
       const target = '127.0.0.1:5056/myapp-go1:latest';
-      final cleanup = Completer<BridgeCommandResult>();
+      final imageId = 'sha256:${'a' * 64}';
+      addImage(bridge, source, project: 'myapp', imageId: imageId);
       cli.onRun = (args) async {
-        if (args case ['image', 'delete', target]) {
-          return cleanup.future;
+        if (args case ['image', 'tag', _, target]) {
+          addImage(bridge, target, project: 'myapp', imageId: imageId);
         }
         return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
       };
@@ -1167,12 +1354,9 @@ void main() {
         ),
       );
       expect(cli.runs, <List<String>>[
-        ['image', 'tag', 'myapp-go1:latest', target],
-        ['image', 'delete', target],
+        ['image', 'tag', imageId, target],
       ]);
-
-      cleanup.completeError(StateError('cleanup failed'));
-      await Future<void>.delayed(Duration.zero);
+      expect(bridge.deletedImages, [target]);
     },
   );
 
@@ -1336,6 +1520,7 @@ void main() {
       'images',
       'disk',
       'errors',
+      'imageCandidates',
     });
   });
 

@@ -11,7 +11,7 @@ import 'package:ghost_container_manager/services/image_service.dart';
 import 'container_service_test.dart' show snapshotPayload;
 
 /// Service-layer evidence for issue #20 acceptance 3/5: addressing
-/// validation (digest rejected with hint), dangling detection, the delete
+/// validation, dangling detection, the delete
 /// in-use pre-check (clear CONFLICT naming the referencing containers),
 /// and pull progress/cancel mapping — all against the fake bridge.
 void main() {
@@ -75,6 +75,17 @@ void main() {
     test('accepts immutable name@digest references', () {
       final ref = 'alpine@sha256:${'a' * 64}';
       expect(validateImageReference(ref).reference, ref);
+    });
+    test('accepts digest references from an IPv6 registry', () {
+      final ref = '[::1]:5056/gcm-review/image@sha256:${'a' * 64}';
+      expect(validateImageReference(ref), (
+        reference: ref,
+        defaultedTag: false,
+      ));
+    });
+    test('rejects a leading hyphen on digest references', () {
+      final ref = '-registry/image@sha256:${'a' * 64}';
+      expect(() => validateImageReference(ref), throwsA(isA<GcmException>()));
     });
     test('accepts image IDs', () {
       final ref = 'sha256:${'a' * 64}';
@@ -181,9 +192,18 @@ void main() {
   });
 
   group('delete', () {
+    void addDeletableImage(String reference) {
+      final digest = 'sha256:${'c' * 64}';
+      bridge.images = [description(reference, digest: digest)];
+      bridge.imageInspectResponses[reference] = description(
+        reference,
+        digest: digest,
+      );
+    }
+
     test('deletes an unreferenced image', () async {
       const ref = 'docker.io/library/alpine:3.19';
-      bridge.images = [description(ref)];
+      addDeletableImage(ref);
       await service.delete(ref);
       expect(bridge.deletedImages, [ref]);
       expect(bridge.images, isEmpty);
@@ -191,6 +211,7 @@ void main() {
 
     test('refuses images referenced by containers with a clear CONFLICT', () {
       const ref = 'docker.io/library/nginx:latest';
+      addDeletableImage(ref);
       bridge.containers = [
         snapshotPayload(id: 'web'),
         snapshotPayload(id: 'db'),
@@ -210,7 +231,7 @@ void main() {
       'allows deleting when referencing containers use another tag',
       () async {
         const ref = 'docker.io/library/nginx:1.27';
-        bridge.images = [description(ref)];
+        addDeletableImage(ref);
         bridge.containers = [snapshotPayload(id: 'web')]; // nginx:latest
         await service.delete(ref);
         expect(bridge.deletedImages, [ref]);
@@ -219,6 +240,7 @@ void main() {
 
     test('maps upstream in-use refusals to CONFLICT', () {
       const ref = 'docker.io/library/alpine:3.19';
+      addDeletableImage(ref);
       bridge.imageDeleteFailures[ref] = 'image is in use by container x';
       expect(
         () => service.delete(ref),

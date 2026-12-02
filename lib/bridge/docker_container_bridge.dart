@@ -607,7 +607,7 @@ class DockerContainerBridge
 
   @override
   Future<void> imageDelete(String reference) =>
-      _write(['image', 'rm', reference]);
+      _write(['image', 'rm', '--no-prune', reference]);
   @override
   Future<Map<String, Object?>> imagePull({
     required String pullId,

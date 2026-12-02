@@ -32,6 +32,50 @@ void main() {
     await temp.delete(recursive: true);
   });
 
+  test(
+    'image deletion fails closed when the retention store is a file',
+    () async {
+      final store = File('${temp.path}/project-resources');
+      await store.writeAsString('invalid store');
+      const reference = 'demo-image:latest';
+      addImage(bridge, reference);
+      final images = ImageService(bridge: bridge, containerService: containers);
+      ProjectCleanup(
+        directory: store.path,
+        containers: containers,
+        images: images,
+      );
+
+      await expectLater(
+        images.delete(reference),
+        throwsA(
+          isA<GcmException>().having(
+            (error) => error.code,
+            'code',
+            GcmErrorCode.internal,
+          ),
+        ),
+      );
+      expect(bridge.calls, isNot(contains('imageDelete:$reference')));
+    },
+  );
+
+  test('image deletion allows an initially absent retention store', () async {
+    final store = Directory('${temp.path}/project-resources');
+    const reference = 'demo-image:latest';
+    addImage(bridge, reference);
+    final images = ImageService(bridge: bridge, containerService: containers);
+    ProjectCleanup(
+      directory: store.path,
+      containers: containers,
+      images: images,
+    );
+
+    await images.delete(reference);
+    expect(bridge.deletedImages, [reference]);
+    expect(await store.exists(), isFalse);
+  });
+
   Future<String> recordImage(
     String reference, {
     List<String> supersedes = const [],
@@ -165,7 +209,9 @@ void main() {
       final old = await recordImage('demo-old:latest');
       await recordImage('demo-new:latest', supersedes: [old]);
       final plan = await cleanup.plan('demo');
-      bridge.images.first['digest'] = 'sha256:other';
+      final inspected = bridge.imageInspectResponses['demo-old:latest']!;
+      final originalId = inspected['digest'];
+      inspected['digest'] = 'sha256:${'f' * 64}';
       final report = await cleanup.execute(
         project: 'demo',
         planId: plan['planId'] as String,
@@ -173,8 +219,7 @@ void main() {
       );
       expect(report['deleted'], isEmpty);
       expect((report['skipped'] as List).single['reason'], 'identityChanged');
-      bridge.images.first['digest'] =
-          'sha256:${'demo-old:latest'.hashCode.abs()}';
+      inspected['digest'] = originalId;
       bridge.containers.add(
         snapshotPayload(
           id: 'external',
@@ -206,6 +251,84 @@ void main() {
     expect(report['deleted'], isEmpty);
     expect((report['skipped'] as List).single['reason'], 'dependency');
   });
+
+  test('approved image delete reports runtime failure separately', () async {
+    const reference = 'demo-old:latest';
+    final old = await recordImage(reference);
+    await recordImage('demo-new:latest', supersedes: [old]);
+    final plan = await cleanup.plan('demo');
+    bridge.imageDeleteFailures[reference] = 'permission denied';
+    final report = await cleanup.execute(
+      project: 'demo',
+      planId: plan['planId'] as String,
+      approved: [old],
+    );
+    expect(report['deleted'], isEmpty);
+    expect(report['skipped'], isEmpty);
+    expect((report['failed'] as List).single, containsPair('id', old));
+    expect(
+      (report['failed'] as List).single['error'],
+      contains('PERMISSION_DENIED'),
+    );
+  });
+
+  test(
+    'late cross-project keep protects all aliases of an approved image',
+    () async {
+      const firstTag = 'frozen/runtime:22';
+      const secondTag = 'scratch/runtime:22';
+      final imageId = 'sha256:${'a' * 64}';
+      final digest = 'frozen/runtime@sha256:${'b' * 64}';
+      final images = ImageService(bridge: bridge, containerService: containers);
+      cleanup = ProjectCleanup(containers: containers, images: images);
+      for (final reference in [firstTag, secondTag]) {
+        bridge.images.add({'reference': reference, 'digest': imageId});
+      }
+      for (final reference in [firstTag, secondTag, digest, imageId]) {
+        bridge.imageInspectResponses[reference] = {
+          'reference': reference,
+          'digest': imageId,
+        };
+      }
+      final candidate = await cleanup.record(
+        project: 'scratch',
+        kind: 'image',
+        reference: secondTag,
+        purpose: 'temporary build',
+        temporary: true,
+        resultsCollected: true,
+      );
+      final plan = await cleanup.plan('scratch');
+      expect((plan['candidates'] as List).single['id'], candidate['id']);
+      await cleanup.record(
+        project: 'frozen',
+        kind: 'image',
+        reference: firstTag,
+        purpose: 'frozen runtime',
+        keep: true,
+      );
+      final report = await cleanup.execute(
+        project: 'scratch',
+        planId: plan['planId'] as String,
+        approved: [candidate['id'] as String],
+      );
+      expect(report['deleted'], isEmpty);
+      expect((report['skipped'] as List).single['reason'], 'keep');
+      for (final reference in [firstTag, secondTag, digest, imageId]) {
+        await expectLater(
+          images.delete(reference),
+          throwsA(
+            isA<GcmException>().having(
+              (error) => error.code,
+              'code',
+              GcmErrorCode.conflict,
+            ),
+          ),
+        );
+      }
+      expect(bridge.deletedImages, isEmpty);
+    },
+  );
 
   test(
     'unknown approvals and wrong project are rejected before deletion',
@@ -374,6 +497,97 @@ void main() {
         (row['usesImage'] as Map)['digest'],
         bridge.images.single['digest'],
       );
+    },
+  );
+  test(
+    'omitting keep preserves it and release targets the record id',
+    () async {
+      const tag = 'bench/runtime:22';
+      const rebound = 'bench/runtime:23';
+      final images = ImageService(bridge: bridge, containerService: containers);
+      cleanup = ProjectCleanup(containers: containers, images: images);
+      addImage(bridge, tag);
+      final first = await cleanup.record(
+        project: 'zx-bench',
+        kind: 'image',
+        reference: tag,
+        purpose: 'frozen runtime',
+        keep: true,
+      );
+      final updated = await cleanup.record(
+        project: 'zx-bench',
+        kind: 'image',
+        reference: tag,
+        purpose: 'frozen runtime, rerun harness',
+      );
+      expect(updated['id'], first['id']);
+      expect(updated['keep'], isTrue);
+      await expectLater(
+        images.checkDeletion(tag),
+        throwsA(
+          isA<ImageDeletionBlocked>().having((e) => e.reason, 'reason', 'keep'),
+        ),
+      );
+      final imageId = bridge.images.single['digest'];
+      addImage(bridge, rebound);
+      bridge.images.last['digest'] = imageId;
+      final released = await cleanup.releaseKeep(
+        project: 'zx-bench',
+        recordId: first['id'] as String,
+      );
+      expect(released['keep'], isFalse);
+      expect(released['reference'], tag);
+      await images.delete(tag);
+      expect(bridge.deletedImages, [tag]);
+    },
+  );
+
+  test(
+    'unverifiable identity and changed ownership retain the image',
+    () async {
+      const tag = 'bench/runtime:22';
+      final images = ImageService(bridge: bridge, containerService: containers);
+      cleanup = ProjectCleanup(containers: containers, images: images);
+      addImage(bridge, tag);
+      await cleanup.record(
+        project: 'zx-bench',
+        kind: 'image',
+        reference: tag,
+        purpose: 'frozen runtime',
+        keep: true,
+      );
+      bridge.imageInspectResponses[tag] = {
+        'reference': tag,
+        'digest': 'sha256:short',
+      };
+      await expectLater(
+        images.delete(tag),
+        throwsA(
+          isA<ImageDeletionBlocked>().having(
+            (e) => e.reason,
+            'reason',
+            'identityUnknown',
+          ),
+        ),
+      );
+      bridge.imageInspectResponses[tag] = {
+        'reference': tag,
+        'digest': bridge.images.single['digest'],
+        'config': {
+          'labels': {'com.ghost233.project': 'other'},
+        },
+      };
+      await expectLater(
+        images.delete(tag, expectedProject: 'zx-bench'),
+        throwsA(
+          isA<ImageDeletionBlocked>().having(
+            (e) => e.reason,
+            'reason',
+            'ownerChanged',
+          ),
+        ),
+      );
+      expect(bridge.deletedImages, isEmpty);
     },
   );
 }

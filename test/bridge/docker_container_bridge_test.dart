@@ -8,6 +8,21 @@ import 'package:ghost_container_manager/services/container_models.dart';
 import 'package:ghost_container_manager/services/image_models.dart';
 
 void main() {
+  test(
+    'image deletion leaves untagged parents to their own retention checks',
+    () async {
+      late List<String> seen;
+      final bridge = DockerContainerBridge(
+        runner: (args, _) async {
+          seen = args;
+          return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+        },
+      );
+      await bridge.imageDelete('isolated/image:child');
+      expect(seen, ['image', 'rm', '--no-prune', 'isolated/image:child']);
+    },
+  );
+
   test('Docker inspect maps identity, references, named volumes, ports and stopped state', () {
     final snapshot = ContainerSnapshotInfo.fromMap(
       DockerContainerBridge.normalizeContainer({
