@@ -148,6 +148,7 @@ void main() {
     const readTitles = <String, String>{
       'container_list': 'List Containers',
       'container_inspect': 'Inspect Container',
+      'container_logs': 'Read Container Logs',
       'container_stats': 'Container Stats',
     };
     for (final entry in readTitles.entries) {
@@ -159,8 +160,6 @@ void main() {
         reason: entry.key,
       );
     }
-    expect(byName, isNot(contains('container_logs'))); // #13: UI 专属
-
     const writeTitles = <String, String>{
       'container_create': 'Create Container',
       'container_start': 'Start Container',
@@ -206,6 +205,135 @@ void main() {
     final content = result['content'] as List;
     expect((content.first as Map)['text'], contains('共 3 个容器'));
   });
+
+  for (final tool in ['inspect', 'exec', 'logs', 'stop']) {
+    test(
+      'container_$tool accepts the 66-character reference from list',
+      () async {
+        final name = 'gcm-issue-76-${'a' * 53}';
+        const timestamp = '2026-12-02T13:00:00.123456789Z';
+        bridge.containers = [snapshotPayload(id: name)];
+        bridge.execResult = const BridgeExecResult(
+          exitCode: 23,
+          stdout: 'exec marker',
+          stderr: '',
+        );
+        bridge.logReadResult = const BridgeExecResult(
+          exitCode: 0,
+          stdout: '$timestamp log marker\n',
+          stderr: '$timestamp stderr marker\n',
+        );
+        await initialize();
+        final listed = await callTool('container_list', {});
+        final item =
+            ((listed['structuredContent'] as Map)['containers'] as List).single
+                as Map;
+        final id = item['id'] as String;
+        expect(id, name);
+        expect(id, hasLength(66));
+        final result = await callTool('container_$tool', {
+          'id': id,
+          if (tool == 'exec') 'command': ['printf', 'exec marker'],
+          if (tool == 'logs') ...{'tail': 2, 'since': timestamp},
+        });
+        expect(result['isError'], isNot(true), reason: '$result');
+        final data = result['structuredContent'] as Map;
+        switch (tool) {
+          case 'inspect':
+            expect(bridge.calls, contains('containerInspect:$id'));
+            expect((data['container'] as Map)['id'], id);
+          case 'exec':
+            expect(bridge.execRequests.single['id'], id);
+            expect(data['exitCode'], 23);
+            expect(data['stdout'], 'exec marker');
+          case 'logs':
+            expect(bridge.logReadRequests.single, (
+              id: id,
+              tail: 2,
+              since: timestamp,
+            ));
+            expect(data, {
+              'id': id,
+              'stdout': '$timestamp log marker\n',
+              'stderr': '$timestamp stderr marker\n',
+              'truncated': false,
+            });
+          case 'stop':
+            expect(bridge.calls, contains('containerStop:$id timeout=5'));
+            expect(data['id'], id);
+            expect(data['status'], 'stopped');
+        }
+      },
+    );
+  }
+
+  test('container_create still rejects a 66-character name', () async {
+    await initialize();
+    final result = await callTool('container_create', {
+      'name': 'gcm-issue-76-${'a' * 53}',
+      'image': 'test:latest',
+    });
+    expect(result['isError'], isTrue);
+    expect(
+      ((result['structuredContent'] as Map)['error'] as Map)['code'],
+      'INVALID_ARGUMENT',
+    );
+    expect(bridge.createRequests, isEmpty);
+  });
+
+  test(
+    'container_logs caps both streams and retains a complete timestamp',
+    () async {
+      const timestamp = '2026-12-02T13:00:00.123456789Z';
+      final prefix = '$timestamp ';
+      bridge.logReadResult = BridgeExecResult(
+        exitCode: 0,
+        stdout: '$prefix${'a' * (65535 - prefix.length)}界',
+        stderr: 'b' * 65537,
+      );
+      await initialize();
+      final result = await callTool('container_logs', {'id': 'web'});
+      expect(result['isError'], isNot(true));
+      final data = result['structuredContent'] as Map;
+      expect(bridge.logReadRequests.single, (
+        id: 'web',
+        tail: 100,
+        since: null,
+      ));
+      expect(data['stdout'], '$prefix${'a' * (65535 - prefix.length)}');
+      expect(data['stderr'], 'b' * 65536);
+      expect(data['truncated'], isTrue);
+    },
+  );
+
+  test('container_logs maps a missing target to NOT_FOUND', () async {
+    bridge.logReadResult = const BridgeExecResult(
+      exitCode: 1,
+      stdout: '',
+      stderr: 'Error: No such container: ghost',
+    );
+    await initialize();
+    final result = await callTool('container_logs', {'id': 'ghost', 'tail': 0});
+    expect(result['isError'], isTrue);
+    expect(
+      ((result['structuredContent'] as Map)['error'] as Map)['code'],
+      'NOT_FOUND',
+    );
+    expect(bridge.logReadRequests.single.tail, 0);
+  });
+
+  for (final id in ['abc123def456', 'a' * 64]) {
+    test('container_exec preserves the existing ID $id', () async {
+      bridge.containers = [snapshotPayload(id: id)];
+      await initialize();
+      final result = await callTool('container_exec', {
+        'id': id,
+        'command': ['true'],
+      });
+      expect(result['isError'], isNot(true));
+      expect(bridge.execRequests.single['id'], id);
+    });
+  }
 
   test('container_list label 精确过滤', () async {
     await initialize();

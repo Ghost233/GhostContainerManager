@@ -206,6 +206,7 @@ void main() {
         'system_stop',
         'container_list',
         'container_inspect',
+        'container_logs',
         'container_stats',
         'container_create',
         'container_start',

@@ -348,7 +348,7 @@ class ContainerService {
     String? user,
     int timeoutSeconds = 60,
   }) {
-    final containerId = _validId(id);
+    final containerId = _validReference(id);
     if (command.isEmpty || command.first.trim().isEmpty) {
       return Future<ContainerExecResult>.error(
         const GcmException(
@@ -448,7 +448,7 @@ class ContainerService {
     Map<String, String> labels = const {},
     bool start = false,
   }) {
-    final containerId = id == null ? _generatedContainerId() : _validId(id);
+    final containerId = id == null ? _generatedContainerId() : _validName(id);
     final reference = image.trim();
     if (reference.isEmpty) {
       return Future<String>.error(
@@ -599,7 +599,7 @@ class ContainerService {
   }
 
   Future<void> start(String id) {
-    final containerId = _validId(id);
+    final containerId = _validReference(id);
     return _enqueue<void>(
       id: containerId,
       kind: _ContainerWriteKind.start,
@@ -612,7 +612,7 @@ class ContainerService {
   }
 
   Future<bool> stop(String id, {int timeoutSeconds = 5}) {
-    final containerId = _validId(id);
+    final containerId = _validReference(id);
     final timeout = _validTimeout(timeoutSeconds);
     return _enqueue<bool>(
       id: containerId,
@@ -633,7 +633,7 @@ class ContainerService {
   /// Composite stop (five-second grace, then native SIGKILL) followed by
   /// start. It is intentionally not atomic and runs under one resource lock.
   Future<void> restart(String id, {int timeoutSeconds = 5}) {
-    final containerId = _validId(id);
+    final containerId = _validReference(id);
     final timeout = _validTimeout(timeoutSeconds);
     return _enqueue<void>(
       id: containerId,
@@ -650,7 +650,7 @@ class ContainerService {
   }
 
   Future<void> delete(String id, {bool force = false}) {
-    final containerId = _validId(id);
+    final containerId = _validReference(id);
     return _enqueue<void>(
       id: containerId,
       kind: _ContainerWriteKind.delete,
@@ -695,7 +695,7 @@ class ContainerService {
   }
 
   Future<String> kill(String id, {String signal = 'KILL'}) {
-    final containerId = _validId(id);
+    final containerId = _validReference(id);
     final normalizedSignal = _validSignal(signal);
     return _enqueue<String>(
       id: containerId,
@@ -887,16 +887,25 @@ class ContainerService {
     if (!_snapshots.isClosed) _snapshots.add(currentContainers);
   }
 
-  static String _validId(String id) {
+  static String _validReference(String id) {
     final value = id.trim();
-    if (value.isEmpty ||
-        value.length > 63 ||
-        !RegExp(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$').hasMatch(value)) {
+    if (!RegExp(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$').hasMatch(value)) {
       throw GcmException(
         GcmErrorCode.invalidArgument,
-        'Container id must be 1-63 characters, start with an alphanumeric '
+        'Container reference must start with an alphanumeric '
         'character, and contain only letters, numbers, dot, underscore, or '
         'dash.',
+      );
+    }
+    return value;
+  }
+
+  static String _validName(String name) {
+    final value = _validReference(name);
+    if (value.length > 63) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Container name must be at most 63 characters.',
       );
     }
     return value;
@@ -1005,6 +1014,37 @@ class ContainerService {
     'Container "$id" is stopping.',
     hint: '请等待容器停止完成后再删除；stopping 状态下 force 也不能跳过。',
   );
+
+  /// Capture a bounded log snapshot. Docker interprets the optional cursor.
+  Future<({String stdout, String stderr, bool truncated})> readLogs(
+    String id, {
+    required int tail,
+    String? since,
+  }) async {
+    final reference = _validReference(id);
+    try {
+      final result = await _bridge.containerReadLogs(
+        reference,
+        tail: tail,
+        since: since,
+      );
+      if (result.timedOut) {
+        throw const BridgeCallException('Docker logs timed out.');
+      }
+      if (result.exitCode != 0) {
+        throw BridgeCallException(result.stderr.trim());
+      }
+      final stdout = _boundedOutput(result.stdout);
+      final stderr = _boundedOutput(result.stderr);
+      return (
+        stdout: stdout.value,
+        stderr: stderr.value,
+        truncated: result.truncated || stdout.truncated || stderr.truncated,
+      );
+    } on BridgeCallException catch (e) {
+      throw mapContainerFailure(e, operation: 'logs', id: reference);
+    }
+  }
 
   /// Decoded log stream for [id] (stdio + boot sources, UTF-8 safe).
   Stream<ContainerLogEvent> logs(String id) =>

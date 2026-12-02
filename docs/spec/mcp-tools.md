@@ -5,7 +5,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | 领域 | 业务工具 |
 |---|---|
 | system | `system_status`, `system_start`, `system_stop` |
-| container | `container_list`, `container_inspect`, `container_stats`, `container_create`, `container_start`, `container_stop`, `container_restart`, `container_kill`, `container_delete`, `container_exec` |
+| container | `container_list`, `container_inspect`, `container_stats`, `container_logs`, `container_create`, `container_start`, `container_stop`, `container_restart`, `container_kill`, `container_delete`, `container_exec` |
 | image | `image_list`, `image_inspect`, `image_delete`, `image_delete_audit`, `image_pull`, `image_save`, `image_load` |
 | mount | `mount_list`, `mount_inspect` |
 | network | `network_list`, `network_get` |
@@ -16,6 +16,10 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 ## Docker 行为
 
 容器、镜像、网络、构建和编排使用标准 Docker CLI，沿用现有 context 和端点。Compose 使用标准 Docker Compose，项目与服务标签为 `com.docker.compose.project`、`com.docker.compose.service`。项目维护 Compose 固定运行参数；直接入口的实际参数须一致。
+
+`container_list` 返回的 `id` 可直接用于 `container_inspect`、`container_exec`、`container_logs` 和 `container_stop`。创建容器时，名称仍限 63 字符。
+
+`container_logs` 一次性读取容器日志。`tail` 默认 100 行，`since` 接受 Docker 支持的时间戳、Unix 时间或相对时长。`stdout` 和 `stderr` 各最多 64 KiB，保留 Docker 原始时间戳。任一输出超限时，`truncated` 为 `true`。可将时间戳原样传回 `since` 续读。
 
 镜像接受 name:tag、name@sha256:digest 与镜像 ID。Dockerfile 大小不设固定上限。挂载聚合支持 bind、volume、tmpfs，卷由引擎管理，不能把远程引擎路径当宿主路径。
 

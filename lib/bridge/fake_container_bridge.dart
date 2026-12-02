@@ -118,6 +118,13 @@ class FakeContainerBridge implements ContainerBridge {
   final Map<String, List<BridgeLogEvent>> logResponses =
       <String, List<BridgeLogEvent>>{};
 
+  final List<({String id, int tail, String? since})> logReadRequests = [];
+  BridgeExecResult logReadResult = const BridgeExecResult(
+    exitCode: 0,
+    stdout: '',
+    stderr: '',
+  );
+
   @override
   Future<List<Map<String, Object?>>> containerList() async {
     calls.add('containerList');
@@ -169,6 +176,16 @@ class FakeContainerBridge implements ContainerBridge {
     calls.add('containerLogs:$id');
     final events = logResponses[id] ?? const <BridgeLogEvent>[];
     return Stream.fromIterable(events);
+  }
+
+  @override
+  Future<BridgeExecResult> containerReadLogs(
+    String id, {
+    required int tail,
+    String? since,
+  }) async {
+    logReadRequests.add((id: id, tail: tail, since: since));
+    return logReadResult;
   }
 
   /// Scripted write failures keyed as `operation:id` (for example

@@ -1,7 +1,7 @@
 /// MCP 业务工具声明式注册表（单一事实来源，ADR-0001 / issue #29）。
 ///
 /// 精简注册模式（2026-10-26 用户拍板）：MCP 只对外注册 `gcm_help` 与
-/// `gcm_call` 两个工具，38 个业务工具不再逐个出现在 tools/list，改由本
+/// `gcm_call` 两个工具，业务工具不再逐个出现在 tools/list，改由本
 /// 注册表描述、`gcm_call` 按名分发。每个工具的名称、域、title、
 /// description、inputSchema、outputSchema、五字段注解与 meta 全部在
 /// 条目里声明；gcm_help 渲染、gcm_call 分发前校验（ADR-0002）、各域
@@ -16,6 +16,7 @@ import 'package:mcp_dart/mcp_dart.dart';
 import 'tool_registrar.dart';
 
 const String _prefixPattern = r'^[a-z0-9][a-z0-9.-]{0,126}$';
+const int containerLogsDefaultTail = 100;
 
 /// 单个业务工具的注册表条目（gcm_help 输出、gcm_call 分发与校验、
 /// register*Tools 注册的共同来源）。
@@ -268,8 +269,7 @@ const List<String> _listPageRequired = <String>[
   'nextOffset',
 ];
 
-/// v1 业务工具注册表（38 个，与 docs/spec/mcp-tools.md §3 一一对应；
-/// 域顺序即 gcm_help 目录顺序）。
+/// 业务工具注册表，域顺序即 gcm_help 目录顺序。
 final List<ToolCatalogEntry> kToolCatalog = [
   // ---- system（3）----
   ToolCatalogEntry(
@@ -342,7 +342,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
       idempotent: true,
     ),
   ),
-  // ---- container（10）----
+  // ---- container ----
   ToolCatalogEntry(
     name: 'container_list',
     domain: 'container',
@@ -406,6 +406,42 @@ final List<ToolCatalogEntry> kToolCatalog = [
       required: ['container'],
     ),
     annotations: _readOnly('Inspect Container'),
+  ),
+  ToolCatalogEntry(
+    name: 'container_logs',
+    domain: 'container',
+    title: 'Read Container Logs',
+    description:
+        '一次性读取容器日志，保留 Docker 的原始时间戳。'
+        '可将已读时间戳作为 since 续读；边界匹配遵循 Docker 语义。'
+        'stdout/stderr 各最多 64 KiB，超限时返回截断标记。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(description: '容器列表返回的 id，或已有的容器名称或 ID'),
+        'tail': JsonInteger(
+          description: '至多读取最近的行数',
+          minimum: 0,
+          defaultValue: containerLogsDefaultTail,
+        ),
+        'since': JsonString(
+          description: 'Docker --since 使用的时间戳、Unix 时间或相对时长',
+          minLength: 1,
+        ),
+      },
+      required: ['id'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(),
+        'stdout': JsonString(),
+        'stderr': JsonString(),
+        'truncated': JsonBoolean(),
+      },
+      required: ['id', 'stdout', 'stderr', 'truncated'],
+      additionalProperties: false,
+    ),
+    annotations: _readOnly('Read Container Logs'),
   ),
   ToolCatalogEntry(
     name: 'container_stats',

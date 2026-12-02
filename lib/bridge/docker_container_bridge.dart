@@ -373,7 +373,28 @@ class DockerContainerBridge
       id,
       ...command,
     ];
+    return _runBoundedContainerCommand(
+      arguments,
+      timeoutSeconds: timeoutSeconds,
+    );
+  }
+
+  Future<BridgeExecResult> _runBoundedContainerCommand(
+    List<String> arguments, {
+    required int timeoutSeconds,
+  }) async {
     const cap = 65536;
+    String decode(List<int> bytes) {
+      var end = bytes.length;
+      if (end > cap) {
+        end = cap;
+        while (end > 0 && (bytes[end] & 0xc0) == 0x80) {
+          end--;
+        }
+      }
+      return utf8.decode(bytes.take(end).toList(), allowMalformed: true);
+    }
+
     if (_runner != null) {
       final result = await cliRun(
         arguments,
@@ -382,8 +403,8 @@ class DockerContainerBridge
       final out = utf8.encode(result.stdout), err = utf8.encode(result.stderr);
       return BridgeExecResult(
         exitCode: result.exitCode,
-        stdout: utf8.decode(out.take(cap).toList(), allowMalformed: true),
-        stderr: utf8.decode(err.take(cap).toList(), allowMalformed: true),
+        stdout: decode(out),
+        stderr: decode(err),
         stdoutTruncated: out.length > cap,
         stderrTruncated: err.length > cap,
         timedOut: result.timedOut,
@@ -397,15 +418,13 @@ class DockerContainerBridge
     }
     await process.stdin.close();
     final out = <int>[], err = <int>[];
-    var outSize = 0, errSize = 0;
     var timedOut = false;
+    // Retain one extra byte to detect a code point crossing the output cap.
     final a = process.stdout.listen((bytes) {
-      outSize += bytes.length;
-      out.addAll(bytes.take(cap - out.length));
+      out.addAll(bytes.take(cap + 1 - out.length));
     });
     final b = process.stderr.listen((bytes) {
-      errSize += bytes.length;
-      err.addAll(bytes.take(cap - err.length));
+      err.addAll(bytes.take(cap + 1 - err.length));
     });
     final drained = Future.wait([a.asFuture<void>(), b.asFuture<void>()]);
     Timer? force;
@@ -422,10 +441,10 @@ class DockerContainerBridge
       await drained;
       return BridgeExecResult(
         exitCode: code,
-        stdout: utf8.decode(out, allowMalformed: true),
-        stderr: utf8.decode(err, allowMalformed: true),
-        stdoutTruncated: outSize > cap,
-        stderrTruncated: errSize > cap,
+        stdout: decode(out),
+        stderr: decode(err),
+        stdoutTruncated: out.length > cap,
+        stderrTruncated: err.length > cap,
         timedOut: timedOut,
       );
     } finally {
@@ -435,6 +454,21 @@ class DockerContainerBridge
       await b.cancel();
     }
   }
+
+  @override
+  Future<BridgeExecResult> containerReadLogs(
+    String id, {
+    required int tail,
+    String? since,
+  }) => _runBoundedContainerCommand([
+    'container',
+    'logs',
+    '--timestamps',
+    '--tail',
+    '$tail',
+    if (since != null) ...['--since', since],
+    id,
+  ], timeoutSeconds: 60);
 
   @override
   Stream<BridgeLogEvent> containerLogs(String id) async* {

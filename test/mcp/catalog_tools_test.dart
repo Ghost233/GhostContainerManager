@@ -53,8 +53,8 @@ void main() {
   });
 
   group('tool catalog', () {
-    test('43 entries across eight domains, matching the v1 spec', () {
-      expect(kToolCatalog, hasLength(43));
+    test('44 entries across eight domains', () {
+      expect(kToolCatalog, hasLength(44));
       final byDomain = catalogByDomain();
       expect(byDomain.keys, <String>[
         'system',
@@ -67,7 +67,7 @@ void main() {
         'registry',
       ]);
       expect(byDomain['system'], hasLength(3));
-      expect(byDomain['container'], hasLength(10));
+      expect(byDomain['container'], hasLength(11));
       expect(byDomain['image'], hasLength(7));
       expect(byDomain['mount'], hasLength(2));
       expect(byDomain['network'], hasLength(2));
@@ -169,7 +169,7 @@ void main() {
       }
     });
 
-    test('idempotentHint 与生命周期并发契约逐一核对（issue #32，穷举 39 条）', () {
+    test('idempotentHint 与生命周期并发契约逐一核对', () {
       // 对照 docs/spec/container-lifecycle.md §3 并发契约核对：
       // start/stop/kill 幂等（重试无额外效果）；delete 对 notFound 视为
       // 成功（幂等）；create 重名报 CONFLICT（非幂等）；restart 每次执行
@@ -182,6 +182,7 @@ void main() {
         'system_stop': true,
         'container_list': true,
         'container_inspect': true,
+        'container_logs': true,
         'container_stats': true,
         'container_create': false,
         'container_start': true,
@@ -254,7 +255,7 @@ void main() {
           'container_exec',
         ]),
       );
-      expect(registry.callbacks, hasLength(13));
+      expect(registry.callbacks, hasLength(14));
       expect(registry.callbacks.containsKey('image_list'), isFalse);
     });
   });
@@ -266,7 +267,7 @@ void main() {
         systemService: SystemService(bridge: bridge),
         containerService: ContainerService(bridge: bridge),
       );
-      expect(registry.tools, hasLength(13));
+      expect(registry.tools, hasLength(14));
       for (final snapshot in registry.tools.values) {
         final entry = catalogEntryByName(snapshot.name);
         expect(entry, isNotNull, reason: snapshot.name);
@@ -405,11 +406,11 @@ void main() {
       return body['result'] as Map<String, dynamic>;
     }
 
-    test('gcm_help 只列出已接线的 13 个工具，未接线域不出现', () async {
+    test('gcm_help 只列出已接线的 14 个工具，未接线域不出现', () async {
       await initialize();
       final result = await callTool('gcm_help', <String, dynamic>{});
       final structured = result['structuredContent'] as Map<String, dynamic>;
-      expect(structured['totalTools'], 13);
+      expect(structured['totalTools'], 14);
       expect((structured['domains'] as Map<String, dynamic>).keys, <String>[
         'system',
         'container',

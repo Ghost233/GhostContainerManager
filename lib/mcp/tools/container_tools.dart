@@ -35,9 +35,7 @@ Map<String, Object?> _containerSummaryJson(ContainerSnapshotInfo c) {
   };
 }
 
-/// Registers the container read tools on [service].
-///
-/// Logs stay UI-only (#13 decision): no `container_logs` tool here.
+/// Registers the container tools on [service].
 void registerContainerTools(
   ToolRegistrar service,
   ContainerService containerService,
@@ -112,6 +110,30 @@ void registerContainerTools(
         summary:
             '容器 ${c.id}：镜像 ${c.image}，状态 ${c.state.wireName}，'
             '网络 ${c.networks.map((n) => '${n.network}/${n.address}').join('、')}',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'container_logs',
+    callback: (args, extra) => guardToolCall(() async {
+      final id = args['id'] as String;
+      final result = await containerService.readLogs(
+        id,
+        tail: args['tail'] as int? ?? containerLogsDefaultTail,
+        since: args['since'] as String?,
+      );
+      return (
+        data: <String, Object?>{
+          'id': id,
+          'stdout': result.stdout,
+          'stderr': result.stderr,
+          'truncated': result.truncated,
+        },
+        summary:
+            '已读取容器 $id 的日志'
+            '${result.truncated ? '；输出已达 64 KiB 上限并截断' : ''}',
       );
     }),
   );

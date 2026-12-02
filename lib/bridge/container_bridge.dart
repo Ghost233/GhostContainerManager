@@ -52,7 +52,7 @@ abstract class BridgeCliProcess {
   Future<void> terminate();
 }
 
-/// Result of a one-shot, non-TTY process in a running container.
+/// Result of a bounded, one-shot container command with separate streams.
 class BridgeExecResult {
   const BridgeExecResult({
     required this.exitCode,
@@ -258,6 +258,13 @@ abstract interface class ContainerBridge {
   });
 
   Stream<BridgeLogEvent> containerLogs(String id);
+
+  /// Read bounded, timestamped stdout and stderr without following the logs.
+  Future<BridgeExecResult> containerReadLogs(
+    String id, {
+    required int tail,
+    String? since,
+  });
 
   // -- network domain (T6, read-only) ---------------------------------------
 

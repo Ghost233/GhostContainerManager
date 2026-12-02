@@ -222,6 +222,47 @@ void main() {
     expect(result.stdoutTruncated, isTrue);
     expect(result.exitCode, 0);
   });
+  test(
+    'reads bounded, timestamped logs with Docker cursor arguments',
+    () async {
+      const timestamp = '2026-12-02T13:00:00.123456789Z';
+      final prefix = '$timestamp ${'a' * (65534 - timestamp.length)}';
+      final commands = <List<String>>[];
+      final bridge = DockerContainerBridge(
+        processStarter: (args) {
+          commands.add(args);
+          return Process.start('/bin/sh', [
+            '-c',
+            r'printf "%s" "$1"; printf "%s" "$2" >&2',
+            'fixture',
+            '$prefix界',
+            '$timestamp stderr\n',
+          ]);
+        },
+      );
+      final result = await bridge.containerReadLogs(
+        'fixture',
+        tail: 9,
+        since: timestamp,
+      );
+      expect(commands.single, [
+        'container',
+        'logs',
+        '--timestamps',
+        '--tail',
+        '9',
+        '--since',
+        timestamp,
+        'fixture',
+      ]);
+      expect(result.exitCode, 0);
+      expect(result.stdout, prefix);
+      expect(result.stdoutTruncated, isTrue);
+      expect(result.stderr, '$timestamp stderr\n');
+      expect(result.stderrTruncated, isFalse);
+    },
+  );
+
   test('exec timeout remains failure and terminates its client', () async {
     final bridge = DockerContainerBridge(
       processStarter: (_) => Process.start('/bin/sleep', ['10']),
