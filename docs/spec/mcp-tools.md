@@ -9,7 +9,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | image | `image_list`, `image_inspect`, `image_delete`, `image_delete_audit`, `image_pull`, `image_save`, `image_load` |
 | mount | `mount_list`, `mount_inspect` |
 | network | `network_list`, `network_get` |
-| compose | `compose_list`, `compose_events`, `compose_config`, `compose_up`, `compose_run`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
+| compose | `compose_list`, `compose_events`, `compose_config`, `compose_up`, `compose_run`, `compose_task_status`, `compose_task_wait`, `compose_task_cancel`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
 | project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute` |
 | registry | `registry_status`, `registry_start`, `registry_stop` |
 
@@ -44,6 +44,10 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 `compose_run` 使用相同的管理目录、项目和服务输入，沿用服务网络、挂载和环境。`entrypoint` 和 `command` 可分别覆盖入口点与 argv。`stdin` 一次性传入 UTF-8 文本后关闭，任务始终以非 TTY 执行。`volumes` 逐项传给原生 `--volume`。`noDeps: true` 跳过依赖启动。
 
 任务正常退出后，`compose_run` 返回完整 Docker `containerId`、经运行时核验的 `exitCode`、`stdout`、`stderr` 和 `truncated`。非零退出也返回上述结果。两路输出各最多 64 KiB，并保留 Compose 的诊断。默认取得退出证据后按完整 ID 回收任务容器，`removed` 表示回收是否确认。`rm: false` 按管理目录登记退出的容器，可用 `compose_list` 查询 ID，并从指定的原生挂载获取产物。回收或登记未确认时，`resourceWarning` 与任务结果一同返回。
+
+传入 `background: true` 提交后台任务，立即返回 `taskId` 和 `state: "starting"`。用 `compose_task_status` 查询，Docker 容器身份核实后会返回完整 `containerId`。`compose_task_wait` 等待实际退出，返回退出码、日志及回收结果。任务记录保存在当前 GCM 进程内。
+
+`compose_task_cancel` 按 `taskId` 核对容器身份后调用 Docker 停止，返回已验证的退出结果。`stopStatus` 为 `stopConfirmed` 时表示 Docker 已确认停止请求，为 `alreadyExited` 时表示目标已有退出证据，为 `exitConfirmed` 时表示已观察到退出但停止请求未获确认。
 
 `compose_exec` 接收 `command` 参数数组。默认副本由 Compose 选择，也可指定 `index`。返回 `exitCode`、`stdout`、`stderr` 和 `truncated`。
 

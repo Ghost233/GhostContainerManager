@@ -152,6 +152,20 @@ void registerComposeTools(
     service,
     'compose_run',
     callback: (args, extra) => guardToolCall(() async {
+      if (args['background'] == true) {
+        final data = composeService.submitTask(
+          composeProjectInputFromArgs(args),
+          path: args['path'] as String,
+          service: args['service'] as String,
+          command: (args['command'] as List?)?.cast<String>() ?? const [],
+          entrypoint: args['entrypoint'] as String?,
+          stdin: args['stdin'] as String?,
+          volumes: (args['volumes'] as List?)?.cast<String>() ?? const [],
+          noDeps: args['noDeps'] == true,
+          rm: args['rm'] != false,
+        );
+        return (data: data, summary: '已提交后台 Compose 任务。');
+      }
       final result = await composeService.runService(
         composeProjectInputFromArgs(args),
         path: args['path'] as String,
@@ -174,6 +188,21 @@ void registerComposeTools(
       );
     }),
   );
+
+  for (final (name, operation) in [
+    ('compose_task_status', composeService.taskStatus),
+    ('compose_task_wait', composeService.waitTask),
+    ('compose_task_cancel', composeService.cancelTask),
+  ]) {
+    registerCatalogTool(
+      service,
+      name,
+      callback: (args, extra) => guardToolCall(() async {
+        final data = await operation(args['taskId'] as String);
+        return (data: data, summary: 'Compose 任务状态为 ${data['state']}。');
+      }),
+    );
+  }
 
   registerCatalogTool(
     service,

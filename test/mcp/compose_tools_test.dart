@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -20,6 +21,7 @@ void main() {
   late String baseUrl;
   String? sessionId;
   String? protocolVersion;
+  var nextRequestId = 3;
   DirectoryRegistry? directoryRegistry;
 
   setUp(() async {
@@ -119,7 +121,7 @@ void main() {
   ) async {
     final body = await rpc({
       'jsonrpc': '2.0',
-      'id': 3,
+      'id': nextRequestId++,
       'method': 'tools/call',
       'params': {'name': name, 'arguments': arguments},
     });
@@ -140,6 +142,101 @@ void main() {
     expect(
       result['structuredContent'],
       containsPair('error', containsPair('code', 'INVALID_ARGUMENT')),
+    );
+  });
+
+  test(
+    'background Compose operations are exposed through both MCP tools',
+    () async {
+      await listTools();
+      final operationNames = [
+        'compose_task_status',
+        'compose_task_wait',
+        'compose_task_cancel',
+      ];
+      final results = <Map<String, dynamic>>[
+        await callTool('gcm_help', {'tool': 'compose_run'}),
+        for (final name in operationNames)
+          await callTool('gcm_call', {
+            'tool': name,
+            'arguments': {'taskId': 'missing'},
+          }),
+      ];
+      expect(
+        (results.first['structuredContent']['tool']['inputSchema']
+            as Map)['properties'],
+        contains('background'),
+      );
+      for (final result in results.skip(1)) {
+        expect(
+          result['structuredContent'],
+          containsPair('error', containsPair('code', 'NOT_FOUND')),
+        );
+      }
+    },
+  );
+
+  test('background Compose reports an unverified launch without stopping any container', () async {
+    final stage = await Directory.systemTemp.createTemp(
+      'gcm-compose82-failure-',
+    );
+    addTearDown(() => stage.delete(recursive: true));
+    final path = await stage.resolveSymbolicLinks();
+    directoryRegistry = DirectoryRegistry(File('$path/registry.json'));
+    bridge = DockerContainerBridge(
+      runner: (arguments, timeout) async {
+        if (arguments.contains('run')) {
+          throw StateError('Compose failed to start');
+        }
+        return switch (arguments) {
+          ['compose', '--help'] => const BridgeCommandResult(
+            exitCode: 0,
+            stdout: 'up down',
+            stderr: '',
+          ),
+          ['compose', ..., 'config', '--no-consistency', '--format', 'json'] =>
+            const BridgeCommandResult(
+              exitCode: 0,
+              stdout: '{"name":"probe"}',
+              stderr: '',
+            ),
+          ['container', 'ls', ...] => const BridgeCommandResult(
+            exitCode: 0,
+            stdout: '',
+            stderr: '',
+          ),
+          ['container', 'inspect', ...] => const BridgeCommandResult(
+            exitCode: 1,
+            stdout: '',
+            stderr: 'No such container',
+          ),
+          _ => fail('Unexpected Docker command: $arguments'),
+        };
+      },
+    );
+    await listTools();
+    final submission = await callTool('gcm_call', {
+      'tool': 'compose_run',
+      'arguments': {
+        'path': path,
+        'file': '$path/compose.yaml',
+        'service': 'task',
+        'background': true,
+      },
+    });
+    final accepted = submission['structuredContent'] as Map;
+    expect(accepted['state'], 'starting');
+    final task = {'taskId': accepted['taskId']};
+    Future<Map<String, dynamic>> operation(String name) =>
+        callTool('gcm_call', {'tool': 'compose_task_$name', 'arguments': task});
+    final waited = await operation('wait');
+    expect(waited['isError'], isTrue);
+    final status = (await operation('status'))['structuredContent'] as Map;
+    expect(status['state'], 'failed');
+    expect(status, isNot(contains('containerId')));
+    expect(
+      (await operation('cancel'))['structuredContent'],
+      waited['structuredContent'],
     );
   });
 
@@ -401,6 +498,229 @@ services:
     },
     skip: docker81 == null
         ? 'Set GCM_COMPOSE_81_TEST_BINARY for Docker'
+        : false,
+  );
+
+  final docker82 = Platform.environment['GCM_COMPOSE_82_TEST_BINARY'];
+
+  test(
+    'background Compose waits and stops only the verified Docker task',
+    () async {
+      final stage = await Directory.systemTemp.createTemp('gcm-compose82-');
+      addTearDown(() => stage.delete(recursive: true));
+      final dir = await stage.resolveSymbolicLinks();
+      final project = dir.split('/').last.toLowerCase();
+      directoryRegistry = DirectoryRegistry(File('$dir/registry.json'));
+      final allowCreation = Completer<bool>();
+      final allowEarlyCreation = Completer<bool>();
+      final stopTargets = <String>[];
+      bridge = DockerContainerBridge(
+        executable: docker82,
+        processStarter: (arguments) async {
+          if (arguments.take(2).join(' ') == 'container stop') {
+            stopTargets.add(arguments.last);
+          }
+          if (arguments.first == 'compose' && arguments.contains('run')) {
+            if (arguments.last.endsWith('# early-cancel') &&
+                !await allowEarlyCreation.future) {
+              throw StateError('Test exited before early-cancel creation');
+            }
+            if (!await allowCreation.future) {
+              throw StateError('Test exited before creation');
+            }
+          }
+          return Process.start(docker82!, arguments);
+        },
+      );
+      final file = await File('$dir/compose.yaml').writeAsString('''
+name: $project
+services:
+  task:
+    image: python:3.12-alpine
+    pull_policy: never
+    command: [sleep, '90']
+    stop_grace_period: 1s
+''');
+      final cli = ['compose', '--file', file.path];
+
+      Future<String> native(List<String> arguments) async {
+        final result = await Process.run(docker82!, arguments);
+        stdout.writeln(
+          'docker ${jsonEncode(arguments)} => ${result.exitCode} '
+          'stdout=${jsonEncode(result.stdout)} stderr=${jsonEncode(result.stderr)}',
+        );
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return (result.stdout as String).trim();
+      }
+
+      Future<List<String>> inventory() async => (await native([
+        'container',
+        'ls',
+        '--all',
+        '--quiet',
+        '--no-trunc',
+        '--filter',
+        'label=com.docker.compose.project=$project',
+      ])).split(RegExp(r'\s+')).where((id) => id.isNotEmpty).toList();
+      expect(await inventory(), isEmpty);
+      addTearDown(() async {
+        if (!allowCreation.isCompleted) allowCreation.complete(false);
+        if (!allowEarlyCreation.isCompleted) allowEarlyCreation.complete(false);
+        final ids = await inventory();
+        if (ids.isNotEmpty) {
+          await native(['container', 'rm', '--force', '--volumes', ...ids]);
+        }
+        await native([...cli, 'down', '--volumes']);
+        expect(await inventory(), isEmpty);
+      });
+
+      await listTools();
+      Future<Map> call(String tool, Map<String, Object?> arguments) async {
+        final response = await callTool('gcm_call', {
+          'tool': tool,
+          'arguments': arguments,
+        });
+        final data = response['structuredContent'] as Map;
+        stdout.writeln('$tool ${jsonEncode(data)}');
+        expect(response['isError'], isNot(true), reason: '$response');
+        return data;
+      }
+
+      final target = {'path': dir, 'file': file.path};
+      await call('compose_up', target);
+      final serviceId = await native([...cli, 'ps', '--quiet', 'task']);
+      final base = {
+        ...target,
+        'service': 'task',
+        'background': true,
+        'noDeps': true,
+      };
+      Future<Map<String, Object?>> submit(
+        String script, {
+        bool retain = false,
+      }) async {
+        final accepted = await call('compose_run', {
+          ...base,
+          'rm': !retain,
+          'stdin': 'provided input\n',
+          'command': ['python', '-u', '-c', script],
+        });
+        expect(accepted['state'], 'starting');
+        expect(accepted, isNot(contains('containerId')));
+        return {'taskId': accepted['taskId']};
+      }
+
+      Future<String> running(Map<String, Object?> task) async {
+        final deadline = DateTime.now().add(const Duration(seconds: 20));
+        while (DateTime.now().isBefore(deadline)) {
+          final status = await call('compose_task_status', task);
+          expect(status['state'], isIn(['starting', 'running']));
+          if (status['state'] == 'running') {
+            final id = status['containerId'] as String;
+            expect(id, matches(r'^[0-9a-f]{64}$'));
+            if ((await native(['container', 'logs', id]))
+                .contains('provided input')) {
+              return id;
+            }
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+        }
+        fail(
+          'Compose task did not reach the running state with stdin captured',
+        );
+      }
+
+      const cancelledScript = '''
+import signal, sys, time
+def stop(*_):
+    print("stopped by signal", file=sys.stderr)
+    sys.exit(42)
+signal.signal(signal.SIGTERM, stop)
+print(sys.stdin.read().strip())
+time.sleep(90)
+''';
+      const naturalScript = '''
+import pathlib, sys, time
+print(sys.stdin.read().strip())
+print("natural stderr", file=sys.stderr)
+while not pathlib.Path("/tmp/release").exists():
+    time.sleep(0.05)
+sys.exit(37)
+''';
+
+      final targetTask = await submit(cancelledScript, retain: true);
+      final before = await call('compose_task_status', targetTask);
+      expect(before['state'], 'starting');
+      expect(before, isNot(contains('containerId')));
+      allowCreation.complete(true);
+      final id = await running(targetTask);
+      final otherTask = await submit(naturalScript);
+      final otherId = await running(otherTask);
+      expect({id, otherId, serviceId}, hasLength(3));
+      final waiting = call('compose_task_wait', targetTask);
+      final (cancelled, repeated, waited) = await (
+        call('compose_task_cancel', targetTask),
+        call('compose_task_cancel', targetTask),
+        waiting,
+      ).wait;
+      expect(cancelled['state'], 'exited');
+      expect(cancelled['stopStatus'], 'stopConfirmed');
+      expect(repeated['stopStatus'], anyOf('stopConfirmed', 'alreadyExited'));
+      expect(cancelled['exitCode'], 42);
+      expect(cancelled['stdout'], 'provided input\n');
+      expect((cancelled['stderr'] as String).trimRight(), 'stopped by signal');
+      expect(cancelled['removed'], isFalse);
+      expect(waited, {...cancelled}..remove('stopStatus'));
+      expect(
+        await native([
+          'inspect',
+          '--format',
+          '{{.State.Status}} {{.State.ExitCode}}',
+          id,
+        ]),
+        'exited 42',
+      );
+      expect(
+        await native([
+          'inspect',
+          '--format',
+          '{{.State.Status}}',
+          otherId,
+          serviceId,
+        ]),
+        'running\nrunning',
+      );
+      expect(await directoryRegistry!.containerOwners(), containsPair(id, dir));
+      await native(['exec', otherId, 'touch', '/tmp/release']);
+      final natural = await call('compose_task_wait', otherTask);
+      expect(natural['exitCode'], 37);
+      expect(natural['stdout'], 'provided input\n');
+      expect((natural['stderr'] as String).trimRight(), 'natural stderr');
+      expect(natural['removed'], isTrue);
+      expect(await call('compose_task_cancel', otherTask), {
+        ...natural,
+        'stopStatus': 'alreadyExited',
+      });
+      expect(await call('compose_task_status', otherTask), natural);
+      expect(await inventory(), unorderedEquals([id, serviceId]));
+      expect(stopTargets, [id]);
+
+      final early = await submit("import time; time.sleep(90) # early-cancel");
+      final earlyCancel = call('compose_task_cancel', early);
+      final initial = await call('compose_task_status', early);
+      expect(initial['state'], 'starting');
+      expect(initial, isNot(contains('containerId')));
+      allowEarlyCreation.complete(true);
+      final earlyExit = await earlyCancel;
+      expect(earlyExit['state'], 'exited');
+      expect(earlyExit['stopStatus'], 'stopConfirmed');
+      expect(earlyExit['exitCode'], anyOf(137, 143));
+      expect(earlyExit['removed'], isTrue);
+      expect(stopTargets, [id, earlyExit['containerId']]);
+      expect(await inventory(), unorderedEquals([id, serviceId]));
+    },
+    skip: docker82 == null
+        ? 'Set GCM_COMPOSE_82_TEST_BINARY for Docker'
         : false,
   );
 

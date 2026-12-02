@@ -3,6 +3,7 @@ library;
 // Private fields assigned from named parameters (T1b precedent).
 // ignore_for_file: prefer_initializing_formals
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -15,6 +16,8 @@ import 'container_models.dart';
 import 'container_service.dart';
 import 'directory_registry.dart';
 import 'errors.dart';
+
+part 'compose_tasks.dart';
 
 /// Result of the `docker compose --help` plugin-presence probe.
 class ComposePluginStatus {
@@ -114,6 +117,7 @@ class ComposeService {
   final ContainerBridge _bridge;
   final ContainerService _containerService;
   final DirectoryRegistry? _directoryRegistry;
+  final _tasks = <String, _ComposeTask>{};
 
   /// Same 64 KiB cap as container_exec (#19 shell/pty analogy).
   static const int defaultMaxOutputBytes = 64 * 1024;
@@ -427,6 +431,83 @@ class ComposeService {
     bool noDeps = false,
     bool rm = true,
   }) {
+    final name = _newTaskName();
+    final arguments = _taskArguments(
+      name,
+      service,
+      command,
+      entrypoint,
+      stdin,
+      volumes,
+      noDeps,
+    );
+    return _withManagedProject(input, path, (scope) async {
+      final captured = await _captureTask(scope, arguments, stdin);
+      final exit = await _verifyTaskExit(scope, service, name, captured);
+      return _collectTask(scope, exit.id, captured, rm: rm);
+    });
+  }
+
+  /// Starts an attached one-off owned by this service instance.
+  Map<String, Object?> submitTask(
+    ComposeProjectInput input, {
+    required String path,
+    required String service,
+    List<String> command = const [],
+    String? entrypoint,
+    String? stdin,
+    List<String> volumes = const [],
+    bool noDeps = false,
+    bool rm = true,
+  }) {
+    final name = _newTaskName();
+    final arguments = _taskArguments(
+      name,
+      service,
+      command,
+      entrypoint,
+      stdin,
+      volumes,
+      noDeps,
+    );
+    final task = _tasks[name] = _ComposeTask(name, service, this);
+    unawaited(task.run(input, path, arguments, stdin, rm));
+    return task._view('starting');
+  }
+
+  Future<Map<String, Object?>> taskStatus(String taskId) =>
+      _task(taskId).status();
+
+  Future<Map<String, Object?>> waitTask(String taskId) => _task(taskId).wait();
+
+  Future<Map<String, Object?>> cancelTask(String taskId) =>
+      _task(taskId).cancel();
+
+  _ComposeTask _task(String id) =>
+      _tasks[id] ??
+      (throw GcmException(
+        GcmErrorCode.notFound,
+        'Unknown Compose task "$id".',
+      ));
+
+  static String _newTaskName() {
+    final random = Random.secure();
+    final suffix = List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    return 'gcm-task-$suffix';
+  }
+
+  static List<String> _taskArguments(
+    String name,
+    String service,
+    List<String> command,
+    String? entrypoint,
+    String? stdin,
+    List<String> volumes,
+    bool noDeps,
+  ) {
     _validateService(service);
     if ([
           ...command,
@@ -439,121 +520,156 @@ class ComposeService {
         'Compose run requires valid arguments, entrypoint and volume mappings.',
       );
     }
-    return _withManagedProject(input, path, (scope) async {
-      final random = Random.secure();
-      final suffix = List.generate(
-        16,
-        (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-      ).join();
-      final name = 'gcm-task-$suffix';
-      // Native --rm removes the container before its identity can be inspected.
-      final result = await _bridge.composeCapture(
-        [
-          ...scope.arguments,
-          '--progress',
-          'quiet',
-          'run',
-          '--no-tty',
-          '--interactive=${stdin != null}',
-          '--name',
-          name,
-          '--label',
-          '$_taskLabel=$name',
-          if (noDeps) '--no-deps',
-          if (entrypoint != null) '--entrypoint=$entrypoint',
-          for (final volume in volumes) '--volume=$volume',
-          service,
-          ...command,
-        ],
-        stdin: stdin,
-        timeoutSeconds: null,
-      );
-      if (result.timedOut) {
-        throw GcmException(
-          GcmErrorCode.timeout,
-          'compose run timed out before its output and exit could be verified.',
-          hint: 'Check Docker for the one-off container $name.',
-          source: 'cli',
-        );
-      }
-      final id = await _verifyTaskExit(scope, service, name, result);
-      final output = ContainerExecResult(
-        exitCode: result.exitCode,
-        stdout: result.stdout,
-        stderr: result.stderr,
-        stdoutTruncated: result.stdoutTruncated,
-        stderrTruncated: result.stderrTruncated,
-      );
-      var removed = false;
-      String? resourceWarning;
-      try {
-        if (rm) {
-          final removal = await _bridge.cliRun([
-            'container',
-            'rm',
-            '--volumes',
-            id,
-          ]);
-          removed = removal.ok;
-          if (!removed) {
-            resourceWarning =
-                'Docker did not confirm removal of container $id '
-                '(exit ${removal.exitCode}).';
-          }
-        } else {
-          await _registry.registerContainer(scope.directory, id);
-        }
-      } catch (_) {
-        resourceWarning = rm
-            ? 'Docker did not confirm removal of container $id.'
-            : 'Could not record retained container $id in the management directory.';
-      }
-      return (
-        containerId: id,
-        output: output,
-        removed: removed,
-        resourceWarning: resourceWarning,
-      );
-    });
+    // Native --rm removes the container before its identity can be inspected.
+    return [
+      '--progress',
+      'quiet',
+      'run',
+      '--no-tty',
+      '--interactive=${stdin != null}',
+      '--name',
+      name,
+      '--label',
+      '$_taskLabel=$name',
+      if (noDeps) '--no-deps',
+      if (entrypoint != null) '--entrypoint=$entrypoint',
+      for (final volume in volumes) '--volume=$volume',
+      service,
+      ...command,
+    ];
   }
 
-  Future<String> _verifyTaskExit(
+  Future<BridgeExecResult> _captureTask(
+    _ManagedComposeProject scope,
+    List<String> arguments,
+    String? stdin,
+  ) => _bridge.composeCapture(
+    [...scope.arguments, ...arguments],
+    stdin: stdin,
+    timeoutSeconds: null,
+  );
+
+  Future<_ComposeTaskResult> _collectTask(
+    _ManagedComposeProject scope,
+    String id,
+    BridgeExecResult result, {
+    required bool rm,
+  }) async {
+    final output = ContainerExecResult(
+      exitCode: result.exitCode,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      stdoutTruncated: result.stdoutTruncated,
+      stderrTruncated: result.stderrTruncated,
+    );
+    var removed = false;
+    String? resourceWarning;
+    try {
+      if (rm) {
+        final removal = await _bridge.cliRun([
+          'container',
+          'rm',
+          '--volumes',
+          id,
+        ]);
+        removed = removal.ok;
+        if (!removed) {
+          resourceWarning =
+              'Docker did not confirm removal of container $id '
+              '(exit ${removal.exitCode}).';
+        }
+      } else {
+        await _registry.registerContainer(scope.directory, id);
+      }
+    } catch (_) {
+      resourceWarning = rm
+          ? 'Docker did not confirm removal of container $id.'
+          : 'Could not record retained container $id in the management directory.';
+    }
+    return (
+      containerId: id,
+      output: output,
+      removed: removed,
+      resourceWarning: resourceWarning,
+    );
+  }
+
+  Future<_ComposeTaskContainer> _verifyTaskExit(
     _ManagedComposeProject scope,
     String service,
     String name,
-    BridgeExecResult captured,
-  ) async {
+    BridgeExecResult result, {
+    String? containerId,
+  }) async {
+    if (result.timedOut) {
+      throw GcmException(
+        GcmErrorCode.timeout,
+        'compose run timed out before its output and exit could be verified.',
+        hint: 'Check Docker for the one-off container $name.',
+        source: 'cli',
+      );
+    }
+    final inspection = await _inspectTask(
+      scope.project,
+      service,
+      name,
+      id: containerId,
+    );
+    final container = inspection.container;
+    if (container != null &&
+        !scope.containers.containsKey(container.id) &&
+        container.status == 'exited' &&
+        container.exitCode == result.exitCode) {
+      return container;
+    }
+    throw GcmException(
+      inspection.timedOut ? GcmErrorCode.timeout : GcmErrorCode.internal,
+      'compose run exited ${result.exitCode} without verified container exit evidence.',
+      hint: 'Check Docker for one-off container $name. ${result.stderr}'
+          .trimRight(),
+      source: 'cli',
+    );
+  }
+
+  Future<({_ComposeTaskContainer? container, bool timedOut})> _inspectTask(
+    String project,
+    String service,
+    String name, {
+    String? id,
+  }) async {
     final inspected = await _bridge.cliRun([
       'container',
       'inspect',
       '--format',
       '[{{json .Id}},{{json .Config.Labels}},{{json .State}}]',
-      name,
+      id ?? name,
     ]);
     if (inspected.ok && !inspected.outputMayBeIncomplete) {
       try {
-        if (jsonDecode(inspected.stdout) case [String id, Map labels, Map state]
-            when RegExp(r'^[0-9a-f]{64}$').hasMatch(id) &&
-                !scope.containers.containsKey(id) &&
+        if (jsonDecode(inspected.stdout)
+            case [String fullId, Map labels, Map state]
+            when RegExp(r'^[0-9a-f]{64}$').hasMatch(fullId) &&
+                (id == null || fullId == id) &&
                 labels[_taskLabel] == name &&
-                labels[projectLabel] == scope.project &&
+                labels[projectLabel] == project &&
                 labels[serviceLabel] == service &&
-                state['Status'] == 'exited' &&
+                state['Status'] is String &&
                 state['Error'] == '' &&
-                state['ExitCode'] == captured.exitCode) {
-          return id;
+                state['ExitCode'] is int) {
+          return (
+            container: (
+              id: fullId,
+              status: state['Status'] as String,
+              exitCode: state['ExitCode'] as int,
+            ),
+            timedOut: false,
+          );
         }
       } on FormatException {
         // Treat malformed inspect data as missing runtime evidence.
       }
     }
-    throw GcmException(
-      inspected.timedOut ? GcmErrorCode.timeout : GcmErrorCode.internal,
-      'compose run exited ${captured.exitCode} without verified container exit evidence.',
-      hint: 'Check Docker for one-off container $name. ${captured.stderr}'
-          .trimRight(),
-      source: 'cli',
-    );
+    return (container: null, timedOut: inspected.timedOut);
   }
 
   Future<ContainerExecResult> execService(

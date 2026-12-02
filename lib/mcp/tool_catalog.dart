@@ -54,6 +54,40 @@ const _capturedOutputProperties = <String, JsonSchema>{
   'truncated': JsonBoolean(),
 };
 
+const _composeTaskOutputProperties = <String, JsonSchema>{
+  'taskId': JsonString(description: '当前 GCM 实例分配的任务 ID'),
+  'state': JsonString(
+    description: 'starting、running、paused、restarting、finalizing、unverified、exited 或 failed',
+  ),
+  'containerId': JsonString(description: '可核实后返回完整 Docker 容器 ID'),
+  'exitCode': JsonInteger(),
+  ..._capturedOutputProperties,
+  'removed': JsonBoolean(),
+  'resourceWarning': JsonString(description: '回收或登记未确认时的警告'),
+  'error': JsonObject(
+    properties: {
+      'code': JsonString(),
+      'message': JsonString(),
+      'hint': JsonString(),
+      'source': JsonString(),
+    },
+  ),
+};
+
+const _composeTaskInput = JsonObject(
+  properties: <String, JsonSchema>{
+    'taskId': JsonString(description: '后台 compose_run 返回的任务 ID', minLength: 1),
+  },
+  required: ['taskId'],
+  additionalProperties: false,
+);
+
+const _composeTaskOutput = JsonObject(
+  properties: _composeTaskOutputProperties,
+  required: ['taskId', 'state'],
+  additionalProperties: false,
+);
+
 /// 单个业务工具的注册表条目（gcm_help 输出、gcm_call 分发与校验、
 /// register*Tools 注册的共同来源）。
 class ToolCatalogEntry {
@@ -1299,9 +1333,10 @@ final List<ToolCatalogEntry> kToolCatalog = [
     domain: 'compose',
     title: 'Run One-off Compose Task',
     description:
-        '从管理目录选定服务运行前台一次性任务，沿用服务网络、挂载与环境。'
+        '从管理目录选定服务运行一次性任务，沿用服务网络、挂载与环境。'
         '以非 TTY 运行，返回完整 Docker 容器 ID、经运行时核验的退出码及两路输出（各最多 64 KiB）。'
-        '非零退出作为执行结果返回。默认核验退出后回收任务容器；rm=false 时按管理目录登记。',
+        '非零退出作为执行结果返回。默认核验退出后回收任务容器；rm=false 时按管理目录登记。'
+        'background=true 时立即返回任务 ID 和 starting 状态，可在同一 GCM 实例查询、等待或取消。',
     inputSchema: const JsonObject(
       properties: <String, JsonSchema>{
         ..._composeServiceInputProperties,
@@ -1316,30 +1351,72 @@ final List<ToolCatalogEntry> kToolCatalog = [
           description: '不启动依赖服务（--no-deps）',
           defaultValue: false,
         ),
+        'background': JsonBoolean(description: '显式提交后台任务', defaultValue: false),
         'rm': JsonBoolean(description: '获取退出结果后回收任务容器', defaultValue: true),
       },
       required: ['path', 'service'],
       additionalProperties: false,
     ),
     outputSchema: const JsonObject(
-      properties: <String, JsonSchema>{
-        'containerId': JsonString(),
-        'exitCode': JsonInteger(),
-        ..._capturedOutputProperties,
-        'removed': JsonBoolean(),
-        'resourceWarning': JsonString(description: '回收或登记未确认时的警告'),
-      },
-      required: [
-        'containerId',
-        'exitCode',
-        'stdout',
-        'stderr',
-        'truncated',
-        'removed',
-      ],
+      properties: _composeTaskOutputProperties,
       additionalProperties: false,
+      extra: {
+        'oneOf': [
+          {
+            'required': [
+              'containerId',
+              'exitCode',
+              'stdout',
+              'stderr',
+              'truncated',
+              'removed',
+            ],
+          },
+          {
+            'required': ['taskId', 'state'],
+          },
+        ],
+      },
     ),
     annotations: _annotations('Run One-off Compose Task'),
+  ),
+  ToolCatalogEntry(
+    name: 'compose_task_status',
+    domain: 'compose',
+    title: 'Read Compose Task Status',
+    description: '查询本实例提交的后台任务，容器身份可核实后返回完整 ID；终态包含退出码及两路输出。',
+    inputSchema: _composeTaskInput,
+    outputSchema: _composeTaskOutput,
+    annotations: _readOnly('Read Compose Task Status'),
+  ),
+  ToolCatalogEntry(
+    name: 'compose_task_wait',
+    domain: 'compose',
+    title: 'Wait for Compose Task',
+    description: '等待 Docker 核实任务退出并保存两路输出，返回实际退出码和回收结果。',
+    inputSchema: _composeTaskInput,
+    outputSchema: _composeTaskOutput,
+    annotations: _readOnly('Wait for Compose Task'),
+  ),
+  ToolCatalogEntry(
+    name: 'compose_task_cancel',
+    domain: 'compose',
+    title: 'Cancel Compose Task',
+    description:
+        '等待任务容器身份可核实，仅对该容器的完整 ID 执行 Docker stop，返回核实的退出结果；已经退出的任务返回原结果。',
+    inputSchema: _composeTaskInput,
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        ..._composeTaskOutputProperties,
+        'stopStatus': JsonString(
+          description:
+              'alreadyExited、stopConfirmed 或 exitConfirmed（stop 未确认但已观测到退出）',
+        ),
+      },
+      required: ['taskId', 'state', 'stopStatus'],
+      additionalProperties: false,
+    ),
+    annotations: _annotations('Cancel Compose Task', idempotent: true),
   ),
   ToolCatalogEntry(
     name: 'compose_exec',

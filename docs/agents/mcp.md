@@ -37,7 +37,7 @@ server 采用精简注册：`tools/list` 只返回 `gcm_help` 与 `gcm_call` 两
 **默认模式** `gcm_help({})` — 返回全部工具，按 8 个领域分组：
 
 ```json
-{"usage": "...", "totalTools": 49, "domains": {
+{"usage": "...", "totalTools": 52, "domains": {
   "system":    ["system_status", "system_start", "system_stop"],
   "container": ["container_list", "container_inspect", "container_stats",
                 "container_logs", "container_create", "container_start", "container_stop",
@@ -48,6 +48,7 @@ server 采用精简注册：`tools/list` 只返回 `gcm_help` 与 `gcm_call` 两
   "mount":     ["mount_list", "mount_inspect"],
   "network":   ["network_list", "network_get"],
   "compose":   ["compose_list", "compose_events", "compose_config", "compose_up", "compose_run",
+                "compose_task_status", "compose_task_wait", "compose_task_cancel",
                 "compose_exec", "compose_logs", "compose_stop", "compose_down"],
   "project":   ["project_list", "project_get", "project_init", "project_build",
                 "project_test", "project_reclaim", "project_publish",
