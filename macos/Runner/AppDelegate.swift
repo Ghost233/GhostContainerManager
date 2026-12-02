@@ -3,6 +3,33 @@ import FlutterMacOS
 
 @main
 class AppDelegate: FlutterAppDelegate {
+  private static var instanceLock: Int32 = -1
+  private var reopenSource: DispatchSourceFileSystemObject?
+
+  static func main() {
+    do {
+      guard let bundleIdentifier = Bundle.main.bundleIdentifier else {
+        throw CocoaError(.executableLoad)
+      }
+      guard let lock = try ApplicationInstance.claim(bundleIdentifier: bundleIdentifier) else {
+        return
+      }
+      instanceLock = lock
+      defer { close(lock) }
+      _ = NSApplicationMain(CommandLine.argc, CommandLine.unsafeArgv)
+    } catch {
+      NSLog("Ghost Container Manager could not start: %@", error.localizedDescription)
+      exit(EXIT_FAILURE)
+    }
+  }
+
+  override func applicationDidFinishLaunching(_ notification: Notification) {
+    super.applicationDidFinishLaunching(notification)
+    reopenSource = ApplicationInstance.observeReopen(lock: Self.instanceLock) { [weak self] in
+      (self?.mainFlutterWindow as? MainFlutterWindow)?.showMainWindow()
+    }
+  }
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     // The status item remains available when the main window is closed.
     return false
