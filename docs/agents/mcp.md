@@ -14,6 +14,54 @@ Ghost Container Manager（GCM）内嵌一个 MCP server，把容器
 应用设置中的 MCP 端口默认为 `35731`（`lib/features/settings/`），
 stdio 代理用 `--port` 指向同一端口。代理本身无状态，可按需启停。
 
+## 项目脚本接入
+
+用仓库的 Dart 运行 `scripts/gcm_mcp.dart`，并显式传入当前 GCM 设置中的
+本机 Streamable HTTP 地址 `http://127.0.0.1:<端口>/mcp`。每次启动进行一次
+MCP 握手和一次工具请求。`help` 请求 `gcm_help`，可传 `{}`、`{"domain":"compose"}`
+或 `{"tool":"compose_run"}`。`call TOOL` 通过 `gcm_call` 传递唯一工具名和业务参数。
+业务参数依照当前目录返回的 schema 填写。目录级工具通常要求显式传入管理目录的绝对 `path`。
+
+标准输入接收一个 UTF-8 JSON 对象 `{"arguments":{...}}`，写完后关闭。标准输出
+返回一行 UTF-8 JSON。Node 可从任意工作目录用绝对路径启动入口，无需 `dart run` 或
+安装 Node 依赖。
+
+```js
+import { spawnSync } from "node:child_process";
+
+const dart = process.env.GCM_DART;
+const script = process.env.GCM_MCP_SCRIPT; // Absolute path to scripts/gcm_mcp.dart
+const endpoint = process.env.GCM_MCP_ENDPOINT; // http://127.0.0.1:35731/mcp
+
+function gcm(operation, args = {}) {
+  const child = spawnSync(dart, [script, "--endpoint", endpoint, ...operation], {
+    input: JSON.stringify({ arguments: args }),
+    encoding: "utf8",
+  });
+  if (child.error) throw child.error;
+  if (child.signal) throw new Error(`GCM client interrupted by ${child.signal}`);
+  return { status: child.status, ...JSON.parse(child.stdout) };
+}
+
+const catalog = gcm(["help"], { tool: "compose_run" });
+const status = gcm(["call", "system_status"]);
+```
+
+| `outcome` | 进程退出码 | JSON 字段 |
+| --- | --- | --- |
+| `success` | `0` | `result` 含完整 MCP 工具结果。有业务退出码时也返回 `businessExitCode`。 |
+| `business_exit` | 原始业务退出码（`1` 到 `255`），其他值用 `1` | `result` 和原始整数 `businessExitCode`。 |
+| `tool_error` | `65` | `result` 保留 `isError`、文本及结构化错误。 |
+| `transport_error` | `69` | `error` 含连接或 HTTP 失败信息。 |
+| `protocol_error` | `70` | `error` 保留 JSON-RPC 错误对象（如服务端已发送），或说明响应格式错误。 |
+| `input_error` | `64` | `error` 说明参数或标准输入格式错误。 |
+
+在 Node 中先用 `outcome` 判断结果类别。同一数字可能既是业务退出码，也用于表示
+客户端错误。`result.structuredContent` 保留业务字段，例如退出码、两路输出和容器 ID。
+`project_cleanup_plan` 返回的 `planId`、`expiresAt`、`requiresApproval`、候选及保留条目
+也通过原结果返回。需要执行清理时，调用方先取得明确审批，再按目录定义用该计划 ID
+和获批资源 ID 发起单独的 `project_cleanup_execute` 请求。
+
 ## 项目容器运行规则
 
 当前执行约定统一使用 Docker 兼容接口与标准 `docker compose`，底层引擎由现有 context 或端点决定。项目 Compose 可使用标准 Docker Compose 能力，配置由标准 Compose 解析。先用 `docker compose config` 核验配置与目标端点。
