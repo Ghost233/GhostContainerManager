@@ -436,6 +436,18 @@ class FakeContainerBridge implements ContainerBridge {
     return composeRunScript.first;
   }
 
+  BridgeExecResult composeCaptureResult = const BridgeExecResult(
+    exitCode: 0,
+    stdout: '',
+    stderr: '',
+  );
+
+  @override
+  Future<BridgeExecResult> composeCapture(List<String> arguments) async {
+    calls.add('composeCapture ${arguments.join(' ')}');
+    return composeCaptureResult;
+  }
+
   // -- image domain (T5) -----------------------------------------------------
 
   /// Current image set as ImageDescription maps (mutate between refreshes

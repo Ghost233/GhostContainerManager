@@ -90,6 +90,14 @@ class ComposeProject {
   };
 }
 
+typedef _ManagedComposeProject = ({
+  String project,
+  String directory,
+  String workingDirectory,
+  List<String> arguments,
+  Map<String, ContainerSnapshotInfo> containers,
+});
+
 class ComposeService {
   ComposeService({
     required ContainerBridge bridge,
@@ -135,7 +143,7 @@ class ComposeService {
     );
   }
 
-  /// Throws when the plugin is absent — call before every up/down run.
+  /// Throws when the Compose plugin is absent.
   Future<void> _requirePlugin() async {
     final status = await detect();
     if (!status.installed) {
@@ -295,16 +303,8 @@ class ComposeService {
         'Compose build and noBuild are mutually exclusive.',
       );
     }
-    if (services.any(
-      (service) =>
-          service.trim().isEmpty ||
-          service.startsWith('-') ||
-          service.contains('\x00'),
-    )) {
-      throw const GcmException(
-        GcmErrorCode.invalidArgument,
-        'Compose services must be non-empty names.',
-      );
+    for (final service in services) {
+      _validateService(service);
     }
     final command = <String>[
       if (dryRun) '--dry-run',
@@ -320,6 +320,130 @@ class ComposeService {
     ];
     if (path == null) return _run([...input.arguments, ...command], 'up');
     return _upInDirectory(input, path, command, dryRun: dryRun);
+  }
+
+  Future<ContainerExecResult> execService(
+    ComposeProjectInput input, {
+    required String path,
+    required String service,
+    required List<String> command,
+    int? index,
+  }) async {
+    _validateService(service, index: index);
+    if (command.isEmpty ||
+        command.first.isEmpty ||
+        command.any((argument) => argument.contains('\x00'))) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Compose exec requires a command with valid arguments.',
+      );
+    }
+    final result = await _captureService(input, path, 'exec', [
+      '--no-tty',
+      if (index != null) ...['--index', '$index'],
+      service,
+      ...command,
+    ]);
+    return ContainerExecResult(
+      exitCode: result.exitCode,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      stdoutTruncated: result.stdoutTruncated,
+      stderrTruncated: result.stderrTruncated,
+    );
+  }
+
+  Future<({String stdout, String stderr, bool truncated})> readServiceLogs(
+    ComposeProjectInput input, {
+    required String path,
+    required String service,
+    required int tail,
+    int? index,
+    String? since,
+  }) async {
+    _validateService(service, index: index);
+    if (tail < 0 || since == '' || (since?.contains('\x00') ?? false)) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Compose logs requires a non-negative tail and a valid since cursor.',
+      );
+    }
+    final result = await _captureService(input, path, 'logs', [
+      '--no-color',
+      '--timestamps',
+      '--tail',
+      '$tail',
+      if (index != null) ...['--index', '$index'],
+      if (since != null) ...['--since', since],
+      service,
+    ]);
+    if (result.exitCode != 0) {
+      throw GcmException(
+        GcmErrorCode.internal,
+        'compose logs failed (exit ${result.exitCode}).',
+        hint: result.stderr.isEmpty ? result.stdout : result.stderr,
+        source: 'cli',
+      );
+    }
+    return (
+      stdout: result.stdout,
+      stderr: result.stderr,
+      truncated: result.truncated,
+    );
+  }
+
+  Future<ComposeRunResult> stopService(
+    ComposeProjectInput input, {
+    required String path,
+    required String service,
+  }) {
+    _validateService(service);
+    return _withManagedProject(input, path, (scope) async {
+      final result = await _bridge.composeRun([
+        ...scope.arguments,
+        'stop',
+        service,
+      ]);
+      return _runResult(result, 'stop');
+    });
+  }
+
+  Future<BridgeExecResult> _captureService(
+    ComposeProjectInput input,
+    String path,
+    String operation,
+    List<String> arguments,
+  ) => _withManagedProject(input, path, (scope) async {
+    final result = await _bridge.composeCapture([
+      ...scope.arguments,
+      operation,
+      ...arguments,
+    ]);
+    if (result.timedOut) {
+      throw GcmException(
+        GcmErrorCode.timeout,
+        'compose $operation timed out.',
+        source: 'cli',
+      );
+    }
+    return result;
+  });
+
+  static void _validateService(String service, {int? index}) {
+    if (service.trim().isEmpty ||
+        service.startsWith('-') ||
+        service.contains('\x00')) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Compose services must be non-empty names.',
+      );
+    }
+    if (index != null && index < 1) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Compose replica index must be positive.',
+      );
+    }
   }
 
   DirectoryRegistry get _registry =>
@@ -351,7 +475,43 @@ class ComposeService {
     String path,
     List<String> command, {
     required bool dryRun,
-  }) async {
+  }) => _withManagedProject(input, path, (scope) async {
+    final result = await _bridge.composeRun([...scope.arguments, ...command]);
+    if (!dryRun) {
+      try {
+        final project = scope.project;
+        final created = <String>[];
+        for (final entry in (await _projectContainers(project)).entries) {
+          if (!scope.containers.containsKey(entry.key) &&
+              await _matchesWorkingDirectory(
+                entry.value,
+                scope.workingDirectory,
+              )) {
+            created.add(entry.key);
+          }
+        }
+        if (created.isNotEmpty) {
+          await _registry.registerContainers(scope.directory, created);
+        }
+      } catch (error) {
+        final hint = _truncate(_combine(result)).value;
+        throw GcmException(
+          result.timedOut ? GcmErrorCode.timeout : GcmErrorCode.internal,
+          'compose up exited ${result.exitCode}, but directory registration could not be verified.',
+          hint: hint.isEmpty ? null : hint,
+          source: result.ok ? 'registry' : 'cli',
+          cause: error,
+        );
+      }
+    }
+    return _runResult(result, 'up');
+  });
+
+  Future<T> _withManagedProject<T>(
+    ComposeProjectInput input,
+    String path,
+    Future<T> Function(_ManagedComposeProject) action,
+  ) async {
     final directory = await _canonicalDirectory(path);
     final workingDirectory = await _canonicalDirectory(
       File(input.files.first).parent.path,
@@ -390,35 +550,16 @@ class ComposeService {
           );
         }
       }
-      final result = await _bridge.composeRun([
-        ...input.arguments,
-        if (input.projectName == null) ...['--project-name', project],
-        ...command,
-      ]);
-      if (!dryRun) {
-        try {
-          final created = <String>[];
-          for (final entry in (await _projectContainers(project)).entries) {
-            if (!before.containsKey(entry.key) &&
-                await _matchesWorkingDirectory(entry.value, workingDirectory)) {
-              created.add(entry.key);
-            }
-          }
-          if (created.isNotEmpty) {
-            await _registry.registerContainers(directory, created);
-          }
-        } catch (error) {
-          final hint = _truncate(_combine(result)).value;
-          throw GcmException(
-            result.timedOut ? GcmErrorCode.timeout : GcmErrorCode.internal,
-            'compose up exited ${result.exitCode}, but directory registration could not be verified.',
-            hint: hint.isEmpty ? null : hint,
-            source: result.ok ? 'registry' : 'cli',
-            cause: error,
-          );
-        }
-      }
-      return _runResult(result, 'up');
+      return action((
+        project: project,
+        directory: directory,
+        workingDirectory: workingDirectory,
+        arguments: [
+          ...input.arguments,
+          if (input.projectName == null) ...['--project-name', project],
+        ],
+        containers: before,
+      ));
     });
   }
 

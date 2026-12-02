@@ -9,7 +9,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | image | `image_list`, `image_inspect`, `image_delete`, `image_delete_audit`, `image_pull`, `image_save`, `image_load` |
 | mount | `mount_list`, `mount_inspect` |
 | network | `network_list`, `network_get` |
-| compose | `compose_list`, `compose_config`, `compose_up`, `compose_down` |
+| compose | `compose_list`, `compose_config`, `compose_up`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
 | project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute` |
 | registry | `registry_status`, `registry_start`, `registry_stop` |
 
@@ -34,6 +34,14 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 传入绝对管理目录 `path` 后，GCM 核对实际 Compose 项目和目录归属，并登记此次创建的完整容器 ID。`wait` 失败也会登记已创建且归属可核实的容器。目录模式省略 `pull` 时采用 Compose 配置的拉取策略。省略 `path` 的调用继续使用 `missing` 作为默认拉取策略。
 
 `compose_list` 可按 `path`、`projectName` 和 `service` 过滤。返回容器 ID、运行状态及 Docker 原生 `health`。容器没有健康检查时，`health` 为 `null`。
+
+`compose_exec`、`compose_logs` 和 `compose_stop` 使用相同的 Compose 输入，并核对管理目录 `path` 与项目归属。三者均要求 `service`。
+
+`compose_exec` 接收 `command` 参数数组。默认副本由 Compose 选择，也可指定 `index`。返回 `exitCode`、`stdout`、`stderr` 和 `truncated`。
+
+`compose_logs` 默认聚合服务的副本日志，可用 `index` 指定副本。`tail` 默认每容器 100 行，`since` 可传回原始时间戳续读。日志保留 Compose 的容器前缀和时间戳。服务执行与日志的 stdout、stderr 各最多 64 KiB。
+
+`compose_stop` 按 Compose 原生服务范围停止容器，保留这些容器供后续检查和读日志。
 
 `compose_down` 使用标准 down，removeOrphans 删除孤立容器，不表示保留网络。默认不删除持久卷。
 

@@ -117,6 +117,66 @@ void registerComposeTools(
 
   registerCatalogTool(
     service,
+    'compose_exec',
+    callback: (args, extra) => guardToolCall(() async {
+      final result = await composeService.execService(
+        composeProjectInputFromArgs(args),
+        path: args['path'] as String,
+        service: args['service'] as String,
+        command: (args['command'] as List).cast<String>(),
+        index: args['index'] as int?,
+      );
+      return (
+        data: result.toJson(),
+        summary: 'compose exec 完成（exit ${result.exitCode}）。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'compose_logs',
+    callback: (args, extra) => guardToolCall(() async {
+      final name = args['service'] as String;
+      final result = await composeService.readServiceLogs(
+        composeProjectInputFromArgs(args),
+        path: args['path'] as String,
+        service: name,
+        index: args['index'] as int?,
+        tail: args['tail'] as int? ?? containerLogsDefaultTail,
+        since: args['since'] as String?,
+      );
+      return (
+        data: <String, Object?>{
+          'stdout': result.stdout,
+          'stderr': result.stderr,
+          'truncated': result.truncated,
+        },
+        summary:
+            '已读取 Compose 服务 $name 的日志'
+            '${result.truncated ? '；输出已截断' : ''}。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'compose_stop',
+    callback: (args, extra) => guardToolCall(() async {
+      final result = await composeService.stopService(
+        composeProjectInputFromArgs(args),
+        path: args['path'] as String,
+        service: args['service'] as String,
+      );
+      return (
+        data: result.toWire(),
+        summary: 'compose stop 完成（exit ${result.exitCode}）。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
     'compose_down',
     callback: (args, extra) => guardToolCall(() async {
       final result = await composeService.down(

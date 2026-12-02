@@ -380,13 +380,10 @@ class DockerContainerBridge
       id,
       ...command,
     ];
-    return _runBoundedContainerCommand(
-      arguments,
-      timeoutSeconds: timeoutSeconds,
-    );
+    return _runBoundedCommand(arguments, timeoutSeconds: timeoutSeconds);
   }
 
-  Future<BridgeExecResult> _runBoundedContainerCommand(
+  Future<BridgeExecResult> _runBoundedCommand(
     List<String> arguments, {
     required int timeoutSeconds,
   }) async {
@@ -467,7 +464,7 @@ class DockerContainerBridge
     String id, {
     required int tail,
     String? since,
-  }) => _runBoundedContainerCommand([
+  }) => _runBoundedCommand([
     'container',
     'logs',
     '--timestamps',
@@ -593,6 +590,11 @@ class DockerContainerBridge
     'compose',
     ...arguments,
   ], timeout: timeout ?? const Duration(minutes: 10));
+
+  @override
+  Future<BridgeExecResult> composeCapture(List<String> arguments) =>
+      _runBoundedCommand(['compose', ...arguments], timeoutSeconds: 60);
+
   @override
   Future<List<Map<String, Object?>>> imageList() async {
     final result = await cliRun([

@@ -34,6 +34,26 @@ const composeProjectInputProperties = <String, JsonSchema>{
   'projectName': JsonString(description: 'Compose 项目名，省略时由 Compose 推断'),
 };
 
+const _composeServiceInputProperties = <String, JsonSchema>{
+  ...composeProjectInputProperties,
+  'path': JsonString(
+    description: '已存在的绝对管理目录，须提供 file 或 files 定位 Compose 项目',
+    minLength: 1,
+  ),
+  'service': JsonString(description: 'Compose 原生服务名', minLength: 1),
+};
+
+const _composeReplicaIndex = JsonInteger(
+  description: 'Compose 原生副本序号（--index）',
+  minimum: 1,
+);
+
+const _capturedOutputProperties = <String, JsonSchema>{
+  'stdout': JsonString(),
+  'stderr': JsonString(),
+  'truncated': JsonBoolean(),
+};
+
 /// 单个业务工具的注册表条目（gcm_help 输出、gcm_call 分发与校验、
 /// register*Tools 注册的共同来源）。
 class ToolCatalogEntry {
@@ -1118,7 +1138,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
     ),
     annotations: _readOnly('Get Network'),
   ),
-  // ---- compose（3）----
+  // ---- compose ----
   ToolCatalogEntry(
     name: 'compose_list',
     domain: 'compose',
@@ -1222,6 +1242,81 @@ final List<ToolCatalogEntry> kToolCatalog = [
     ),
     outputSchema: _composeRunOutput(),
     annotations: _annotations('Compose Up', idempotent: true),
+  ),
+  ToolCatalogEntry(
+    name: 'compose_exec',
+    domain: 'compose',
+    title: 'Execute in Compose Service',
+    description:
+        '在指定管理目录的 Compose 服务中非交互执行命令，使用原生默认副本或显式 index。'
+        '返回真实退出码及分开的 stdout/stderr（各最多 64 KiB）。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        ..._composeServiceInputProperties,
+        'index': _composeReplicaIndex,
+        'command': JsonArray(
+          description: '命令和参数按原顺序传递',
+          items: JsonString(),
+          minItems: 1,
+        ),
+      },
+      required: ['path', 'service', 'command'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'exitCode': JsonInteger(),
+        ..._capturedOutputProperties,
+      },
+      required: ['exitCode', 'stdout', 'stderr', 'truncated'],
+      additionalProperties: false,
+    ),
+    annotations: _annotations('Execute in Compose Service'),
+  ),
+  ToolCatalogEntry(
+    name: 'compose_logs',
+    domain: 'compose',
+    title: 'Read Compose Service Logs',
+    description:
+        '一次性读取指定管理目录的 Compose 服务日志，保留原生容器前缀和时间戳。'
+        '省略 index 时按 Compose 聚合；可用 since 传回原始时间戳续读。'
+        'stdout/stderr 各最多 64 KiB。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        ..._composeServiceInputProperties,
+        'index': _composeReplicaIndex,
+        'tail': JsonInteger(
+          description: '每个容器至多读取最近的行数',
+          minimum: 0,
+          defaultValue: containerLogsDefaultTail,
+        ),
+        'since': JsonString(
+          description: 'Compose --since 使用的时间戳或相对时长',
+          minLength: 1,
+        ),
+      },
+      required: ['path', 'service'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: _capturedOutputProperties,
+      required: ['stdout', 'stderr', 'truncated'],
+      additionalProperties: false,
+    ),
+    annotations: _readOnly('Read Compose Service Logs'),
+  ),
+  ToolCatalogEntry(
+    name: 'compose_stop',
+    domain: 'compose',
+    title: 'Stop Compose Service',
+    description: '按原生 docker compose stop 停止指定管理目录中服务的容器，保留容器及其他服务状态。',
+    inputSchema: const JsonObject(
+      properties: _composeServiceInputProperties,
+      required: ['path', 'service'],
+      additionalProperties: false,
+    ),
+    outputSchema: _composeRunOutput(),
+    annotations: _annotations('Stop Compose Service', idempotent: true),
   ),
   ToolCatalogEntry(
     name: 'compose_down',

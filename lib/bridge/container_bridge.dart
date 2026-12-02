@@ -52,7 +52,7 @@ abstract class BridgeCliProcess {
   Future<void> terminate();
 }
 
-/// Result of a bounded, one-shot container command with separate streams.
+/// Result of a bounded, one-shot command with separate streams.
 class BridgeExecResult {
   const BridgeExecResult({
     required this.exitCode,
@@ -290,6 +290,9 @@ abstract interface class ContainerBridge {
     List<String> arguments, {
     Duration? timeout,
   });
+
+  /// Runs Compose without stdin, preserving stdout and stderr as bounded text.
+  Future<BridgeExecResult> composeCapture(List<String> arguments);
 
   Future<List<Map<String, Object?>>> imageList();
 

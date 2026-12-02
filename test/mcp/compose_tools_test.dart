@@ -386,6 +386,330 @@ services:
         : false,
   );
 
+  test('managed Compose service operations are exposed through MCP', () async {
+    final catalog = await listTools();
+    for (final tool in ['compose_exec', 'compose_logs', 'compose_stop']) {
+      final help = await callTool('gcm_help', {'tool': tool});
+      final result = await callTool('gcm_call', {
+        'tool': tool,
+        'arguments': {},
+      });
+      stdout.writeln('$tool help: ${help['structuredContent']}');
+      stdout.writeln('$tool call: ${result['structuredContent']}');
+      expect(catalog, contains(tool));
+      expect(help['structuredContent'], contains('tool'));
+      expect(
+        result['structuredContent'],
+        containsPair('error', containsPair('code', 'INVALID_ARGUMENT')),
+      );
+    }
+  });
+
+  final docker79 = Platform.environment['GCM_COMPOSE_79_TEST_BINARY'];
+  test(
+    'managed Compose operations match native replica and service scope',
+    () async {
+      bridge = DockerContainerBridge(executable: docker79);
+      final stage = await Directory.systemTemp.createTemp('gcm-compose79-');
+      addTearDown(() => stage.delete(recursive: true));
+      final dir = await stage.resolveSymbolicLinks();
+      final other = await Directory('$dir/other').create();
+      final alias = await Link('$dir-alias').create(dir);
+      addTearDown(alias.delete);
+      directoryRegistry = DirectoryRegistry(File('$dir/registry.json'));
+      final project = dir.split('/').last.toLowerCase();
+      final otherProject = '$project-other';
+      const image = 'python:3.12-alpine';
+      final base = await File('$dir/compose.yaml').writeAsString('''
+name: $project
+services:
+  worker:
+    image: $image
+    scale: 2
+    network_mode: none
+    stop_grace_period: 1s
+    command:
+      - python
+      - -u
+      - -c
+      - |
+        import os, socket, time
+        host = socket.gethostname()
+        print('early-' + host)
+        while not os.path.exists('/tmp/gcm-next-log'):
+            time.sleep(0.02)
+        print('late-' + host)
+        time.sleep(300)
+  peer:
+    image: $image
+    network_mode: none
+    stop_grace_period: 1s
+    command: [sleep, '300']
+''');
+      final otherFile = await base.copy('${other.path}/compose.yaml');
+      final cli = ['compose', '--file', base.path];
+      final otherCli = [
+        'compose',
+        '--file',
+        otherFile.path,
+        '-p',
+        otherProject,
+      ];
+      Future<ProcessResult> native(
+        List<String> args, {
+        int exitCode = 0,
+      }) async {
+        final result = await Process.run(docker79!, args);
+        stdout.writeln(
+          'docker ${jsonEncode(args)} => ${result.exitCode} '
+          'stdout=${jsonEncode(result.stdout)} stderr=${jsonEncode(result.stderr)}',
+        );
+        expect(result.exitCode, exitCode, reason: '${result.stderr}');
+        return result;
+      }
+
+      Future<String> inventory(String name, String resource) async =>
+          (await native([
+                resource,
+                'ls',
+                if (resource == 'container') '--all',
+                '--quiet',
+                '--no-trunc',
+                '--filter',
+                'label=com.docker.compose.project=$name',
+              ])).stdout
+              as String;
+      await native(['image', 'inspect', image, '--format', '{{.Id}}']);
+      for (final name in [project, otherProject]) {
+        expect(await inventory(name, 'container'), isEmpty);
+        expect(await inventory(name, 'network'), isEmpty);
+      }
+      addTearDown(() async {
+        await native([...cli, 'down']);
+        await native([...otherCli, 'down']);
+        for (final name in [project, otherProject]) {
+          expect(await inventory(name, 'container'), isEmpty);
+          expect(await inventory(name, 'network'), isEmpty);
+        }
+      });
+
+      await listTools();
+      final target = {'path': alias.path, 'file': base.path};
+      final foreign = {
+        'path': other.path,
+        'file': otherFile.path,
+        'projectName': otherProject,
+      };
+      const worker = {'service': 'worker'};
+      Future<Map> call(
+        String tool,
+        Map<String, Object?> args, {
+        bool conflict = false,
+      }) async {
+        final response = await callTool('gcm_call', {
+          'tool': tool,
+          'arguments': args,
+        });
+        final data = response['structuredContent'] as Map;
+        final evidence = Map.of(data);
+        for (final stream in ['stdout', 'stderr']) {
+          final value = data[stream];
+          if (value is String && value.length > 4096) {
+            evidence[stream] = {'bytes': utf8.encode(value).length};
+          }
+        }
+        stdout.writeln(
+          '$tool ${jsonEncode(args)} isError=${response['isError']} ${jsonEncode(evidence)}',
+        );
+        if (conflict) {
+          expect(response['isError'], isTrue);
+          expect(data['error'], containsPair('code', 'CONFLICT'));
+        } else {
+          expect(response['isError'], isNot(true), reason: '$response');
+        }
+        return data;
+      }
+
+      Future<List<Map>> listed(Map<String, Object?> input, String name) async {
+        final data = await call('compose_list', {
+          'path': input['path'],
+          'projectName': name,
+        });
+        final value = (data['projects'] as List).single as Map;
+        return (value['services'] as List).cast<Map>();
+      }
+
+      await call('compose_up', {...target, 'pull': 'never'});
+      await call('compose_up', {
+        ...foreign,
+        'pull': 'never',
+        'services': ['worker'],
+      });
+      final before = await listed(target, project);
+      final foreignBefore = await listed(foreign, otherProject);
+      expect(before.where((row) => row['service'] == 'worker'), hasLength(2));
+      expect(before.where((row) => row['service'] == 'peer'), hasLength(1));
+      expect(foreignBefore, hasLength(2));
+      expect(before, everyElement(containsPair('state', 'running')));
+      expect(foreignBefore, everyElement(containsPair('state', 'running')));
+
+      const command = [
+        'sh',
+        '-c',
+        r'printf "%s" "$HOSTNAME"; printf worker-stderr >&2; exit 37',
+      ];
+      final hostnames = <String>[];
+      for (final index in [null, 2]) {
+        final nativeExec = await native([
+          ...cli,
+          'exec',
+          '-T',
+          if (index != null) ...['--index', '$index'],
+          'worker',
+          ...command,
+        ], exitCode: 37);
+        final result = await call('compose_exec', {
+          ...target,
+          ...worker,
+          'index': ?index,
+          'command': command,
+        });
+        expect(result, {
+          'exitCode': 37,
+          'stdout': nativeExec.stdout,
+          'stderr': 'worker-stderr',
+          'truncated': false,
+        });
+        hostnames.add(result['stdout'] as String);
+      }
+      expect(
+        hostnames,
+        unorderedEquals(
+          before
+              .where((row) => row['service'] == 'worker')
+              .map((row) => (row['containerId'] as String).substring(0, 12)),
+        ),
+      );
+      for (final operation in [
+        'compose_exec',
+        'compose_logs',
+        'compose_stop',
+      ]) {
+        await call(operation, {
+          'path': other.path,
+          'file': otherFile.path,
+          ...worker,
+          if (operation == 'compose_exec') 'command': command,
+        }, conflict: true);
+      }
+
+      Future<String> logs({int? index, int? tail, String? since}) async {
+        final result = await call('compose_logs', {
+          ...target,
+          ...worker,
+          'index': ?index,
+          'tail': ?tail,
+          'since': ?since,
+        });
+        expect(result['truncated'], false);
+        return result['stdout'] as String;
+      }
+
+      final aggregate = await logs();
+      for (final host in hostnames) {
+        expect(aggregate, contains('early-$host'));
+      }
+      final second = await logs(index: 2, tail: 1);
+      expect(second, contains('early-${hostnames.last}'));
+      expect(second, isNot(contains('early-${hostnames.first}')));
+      expect(await logs(tail: 0), isEmpty);
+      final stamp = RegExp(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z');
+      expect(stamp.firstMatch(second), isNotNull);
+      final firstStamp = stamp.firstMatch(second)!.group(0)!;
+      await call('compose_exec', {
+        ...target,
+        ...worker,
+        'index': 2,
+        'command': ['touch', '/tmp/gcm-next-log'],
+      });
+      String late = '';
+      for (var attempt = 0; attempt < 20; attempt++) {
+        late = await logs(index: 2, tail: 1);
+        if (late.contains('late-${hostnames.last}')) break;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(late, contains('late-${hostnames.last}'));
+      final latest = stamp.firstMatch(late)!.group(0)!;
+      expect(latest, isNot(firstStamp));
+      final nativeLogs = await native([
+        ...cli,
+        'logs',
+        '--no-color',
+        '--timestamps',
+        '--tail',
+        '100',
+        '--index',
+        '2',
+        '--since',
+        latest,
+        'worker',
+      ]);
+      expect(await logs(index: 2, since: latest), nativeLogs.stdout);
+      expect(nativeLogs.stdout, isNot(contains('early-${hostnames.last}')));
+
+      final oversized = await call('compose_exec', {
+        ...target,
+        ...worker,
+        'index': 1,
+        'command': [
+          'python',
+          '-c',
+          'import sys; print("界" * 23000); print("x" * 70000, file=sys.stderr); '
+              'open("/proc/1/fd/1", "wb").write((b"log-" + b"x" * 1000 + b"\\n") * 100)',
+        ],
+      });
+      expect(oversized['exitCode'], 0);
+      expect(oversized['truncated'], true);
+      expect(utf8.encode(oversized['stdout'] as String), hasLength(65535));
+      expect(utf8.encode(oversized['stderr'] as String), hasLength(65536));
+      final boundedLogs = await call('compose_logs', {
+        ...target,
+        ...worker,
+        'index': 1,
+      });
+      expect(boundedLogs['truncated'], true);
+      expect(utf8.encode(boundedLogs['stdout'] as String), hasLength(65536));
+      expect(stamp.hasMatch(boundedLogs['stdout'] as String), isTrue);
+
+      expect(
+        await call('compose_stop', {...target, ...worker}),
+        containsPair('exitCode', 0),
+      );
+      final after = await listed(target, project);
+      expect(
+        after.map((row) => row['containerId']),
+        unorderedEquals(before.map((row) => row['containerId'])),
+      );
+      expect(
+        after.where((row) => row['service'] == 'worker'),
+        everyElement(containsPair('state', 'stopped')),
+      );
+      expect(
+        after.singleWhere((row) => row['service'] == 'peer'),
+        before.singleWhere((row) => row['service'] == 'peer'),
+      );
+      expect(
+        await listed(foreign, otherProject),
+        unorderedEquals(foreignBefore),
+      );
+      expect(await logs(index: 2), contains('late-${hostnames.last}'));
+    },
+    skip: docker79 == null
+        ? 'Set GCM_COMPOSE_79_TEST_BINARY for isolated Docker acceptance.'
+        : false,
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
   final docker78 = Platform.environment['GCM_COMPOSE_78_TEST_BINARY'];
   test(
     'managed Compose up and list preserve directory and service scope',
