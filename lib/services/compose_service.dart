@@ -127,7 +127,6 @@ class ComposeService {
   static const String serviceLabel = 'com.docker.compose.service';
   static const String _workingDirectoryLabel =
       'com.docker.compose.project.working_dir';
-  static const String _taskLabel = 'io.ghostcontainermanager.compose.task';
 
   static const String installHint =
       'Install standard Docker Compose and verify docker compose version.';
@@ -444,7 +443,7 @@ class ComposeService {
     return _withManagedProject(input, path, (scope) async {
       final captured = await _captureTask(scope, arguments, stdin);
       final exit = await _verifyTaskExit(scope, service, name, captured);
-      return _collectTask(scope, exit.id, captured, rm: rm);
+      return _collectTask(scope, exit.id, name, captured, rm: rm);
     });
   }
 
@@ -530,7 +529,7 @@ class ComposeService {
       '--name',
       name,
       '--label',
-      '$_taskLabel=$name',
+      '$composeTaskLabel=$name',
       if (noDeps) '--no-deps',
       if (entrypoint != null) '--entrypoint=$entrypoint',
       for (final volume in volumes) '--volume=$volume',
@@ -552,6 +551,7 @@ class ComposeService {
   Future<_ComposeTaskResult> _collectTask(
     _ManagedComposeProject scope,
     String id,
+    String name,
     BridgeExecResult result, {
     required bool rm,
   }) async {
@@ -579,7 +579,7 @@ class ComposeService {
               '(exit ${removal.exitCode}).';
         }
       } else {
-        await _registry.registerContainer(scope.directory, id);
+        await _registry.registerRetainedContainer(scope.directory, id, name);
       }
     } catch (_) {
       resourceWarning = rm
@@ -650,7 +650,7 @@ class ComposeService {
             case [String fullId, Map labels, Map state]
             when RegExp(r'^[0-9a-f]{64}$').hasMatch(fullId) &&
                 (id == null || fullId == id) &&
-                labels[_taskLabel] == name &&
+                labels[composeTaskLabel] == name &&
                 labels[projectLabel] == project &&
                 labels[serviceLabel] == service &&
                 state['Status'] is String &&

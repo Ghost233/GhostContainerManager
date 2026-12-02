@@ -11,6 +11,7 @@ import 'dart:math';
 
 import 'container_models.dart';
 import 'container_service.dart';
+import 'directory_registry.dart';
 import 'errors.dart';
 import 'image_deletion_audit.dart';
 import 'image_models.dart';
@@ -30,8 +31,9 @@ class _Resource {
 }
 
 class _CleanupPlan {
-  _CleanupPlan(this.project, this.expiresAt, this.candidates);
-  final String project;
+  _CleanupPlan(this.project, this.path, this.expiresAt, this.candidates);
+  final String? project;
+  final String? path;
   final DateTime expiresAt;
   final Map<String, _Resource> candidates;
 }
@@ -435,33 +437,234 @@ class ProjectCleanup {
     return null;
   }
 
-  Future<Map<String, Object?>> plan(String project) => _serial(() async {
-    _project(project);
+  static _Resource _directoryResource(String path, RetainedContainer row) =>
+      _Resource({
+        ...row.toJson(),
+        'resultsCollected': row.collectedExit != null,
+        'id': row.id,
+        'identity': row.id,
+        'kind': 'container',
+        'path': path,
+        'reference': row.name,
+        'taskId': row.name,
+        'temporary': true,
+      });
+
+  Future<ContainerSnapshotInfo?> _inspectContainer(String ref) async {
+    try {
+      return await _containers.inspect(ref);
+    } on GcmException catch (error) {
+      if (error.code != GcmErrorCode.notFound) rethrow;
+      return null;
+    }
+  }
+
+  Future<String?> _directoryRetention(
+    RetainedContainer row,
+    Iterable<RetainedContainer> retained,
+    List<_Resource> legacy,
+  ) async {
+    final live = await _inspectContainer(row.id);
+    if (live == null) {
+      return await _inspectContainer(row.name) == null
+          ? 'missing'
+          : 'identityChanged';
+    }
+    if (!_matchesRetained(live, row)) return 'identityChanged';
+    final exit = _stoppedExit(live);
+    if (exit == null) {
+      return live.state == ContainerState.stopped
+          ? 'notExited'
+          : live.state.wireName;
+    }
+    if (row.keep) return 'keep';
+    if (exit != row.collectedExit) return 'resultsPending';
+    if (retained.any((other) => other.dependsOn.contains(row.id))) {
+      return 'dependency';
+    }
+    if (legacy.any(
+      (record) =>
+          record.kind == 'container' &&
+          (record.reference == row.id ||
+              (record.reference == row.name &&
+                  record.identity ==
+                      live.createdAt?.toUtc().toIso8601String())),
+    )) {
+      return 'projectReference';
+    }
+    return null;
+  }
+
+  static bool _matchesRetained(
+    ContainerSnapshotInfo live,
+    RetainedContainer row,
+  ) {
+    final raw = live.rawConfiguration['docker'];
+    return raw is Map &&
+        raw['Id'] == row.id &&
+        live.id == row.name &&
+        live.labels[composeTaskLabel] == row.name;
+  }
+
+  static String? _stoppedExit(ContainerSnapshotInfo live) {
+    final raw = live.rawConfiguration['docker'];
+    final state = raw is Map ? raw['State'] : null;
+    if (state
+        case {
+          'Status': 'exited',
+          'Running': false,
+          'FinishedAt': final String exit,
+        }
+        when DateTime.tryParse(exit) != null) {
+      return exit;
+    }
+    return null;
+  }
+
+  Future<Map<String, Object?>?> recordRetainedContainer({
+    required DirectoryRegistry registry,
+    required String path,
+    required String id,
+    required String purpose,
+    required List<String> dependsOn,
+    required List<String> supersedes,
+    required bool resultsCollected,
+    required bool? keep,
+  }) => _serial(() async {
+    if (RegExp(r'^[0-9a-f]{64}$').hasMatch(id) &&
+        (await registry.unclassifiedContainers(path)).contains(id)) {
+      await _restoreRetainedRegistration(registry, path, id);
+    }
+    final updated = await registry.updateRetainedContainer(path, id, (
+      row,
+      owned,
+    ) async {
+      bool reaches(String later, Set<String> visited) {
+        if (later == id) return true;
+        if (!visited.add(later)) return false;
+        return owned[later]?.dependsOn.any((next) => reaches(next, visited)) ??
+            false;
+      }
+
+      if (purpose.trim().isEmpty ||
+          supersedes.isNotEmpty ||
+          dependsOn.any(
+            (reference) =>
+                !owned.containsKey(reference) || reaches(reference, {}),
+          )) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          '留存容器需要非空用途和同目录无环依赖，依赖使用完整容器 ID，替代关系仅适用于项目资源。',
+        );
+      }
+      String? exit;
+      if (resultsCollected) {
+        final live = await _inspectContainer(id);
+        if (live != null && _matchesRetained(live, row)) {
+          exit = _stoppedExit(live);
+        }
+        if (exit == null) {
+          throw const GcmException(
+            GcmErrorCode.conflict,
+            '仅可确认实际身份匹配且已退出的留存容器产物。',
+          );
+        }
+      }
+      return RetainedContainer(
+        id: row.id,
+        name: row.name,
+        purpose: purpose,
+        collectedExit: exit,
+        keep: keep ?? row.keep,
+        dependsOn: dependsOn.toSet().toList(),
+      );
+    });
+    return updated == null ? null : _directoryResource(path, updated).data;
+  });
+
+  Future<void> _restoreRetainedRegistration(
+    DirectoryRegistry registry,
+    String path,
+    String id,
+  ) async {
+    final live = await _inspectContainer(id);
+    final raw = live?.rawConfiguration['docker'];
+    final name = live?.labels[composeTaskLabel];
+    if (raw is Map &&
+        raw['Id'] == id &&
+        name != null &&
+        name == live?.id &&
+        RegExp(r'^gcm-task-[0-9a-f]{32}$').hasMatch(name) &&
+        live?.labels['com.docker.compose.oneoff']?.toLowerCase() == 'true') {
+      await registry.registerRetainedContainer(path, id, name);
+    }
+  }
+
+  Future<List<RetainedContainer>> _retainedIn(
+    DirectoryRegistry registry,
+    String path,
+  ) async {
+    for (final id in await registry.unclassifiedContainers(path)) {
+      await _restoreRetainedRegistration(registry, path, id);
+    }
+    return registry.retainedContainers(path);
+  }
+
+  Future<Map<String, Object?>> plan(
+    String? project, {
+    String? path,
+    DirectoryRegistry? registry,
+  }) => _serial(() async {
+    if (project != null) _project(project);
     final all = await _all();
+    final directoryRows = path == null
+        ? const <RetainedContainer>[]
+        : await _retainedIn(registry!, path);
+    // Preserve the project selector contract when there are no directory records.
+    final approvalPath = project != null && directoryRows.isEmpty ? null : path;
+    final rows = [
+      if (project != null) ...all.where((row) => row.project == project),
+      if (path != null)
+        for (final row in directoryRows) _directoryResource(path, row),
+    ];
     final candidates = <Map<String, Object?>>[];
     final retained = <Map<String, Object?>>[];
-    for (final row in all.where((r) => r.project == project)) {
-      final reason = await _retention(row, all);
+    for (final row in rows) {
+      final reason = row.data.containsKey('path')
+          ? await _directoryRetention(
+              directoryRows.firstWhere((item) => item.id == row.id),
+              directoryRows,
+              all,
+            )
+          : await _retention(row, all);
       final item = <String, Object?>{
         ...row.data,
+        if (row.data.containsKey('path') && reason == 'resultsPending')
+          'resultsCollected': false,
         'reason': reason ?? 'eligible',
         'dataEffect': row.kind == 'container'
-            ? '删除容器可写层；宿主挂载数据保留'
+            ? row.data.containsKey('path')
+                  ? '删除容器可写层；卷和宿主挂载数据保留'
+                  : '删除容器可写层；宿主挂载数据保留'
             : '删除此镜像引用，共享层可能保留',
       };
       (reason == null ? candidates : retained).add(item);
     }
     _plans.removeWhere((_, p) => !_clock().isBefore(p.expiresAt));
-    // At most one outstanding plan per project; a fresh plan replaces old intent.
-    _plans.removeWhere((_, p) => p.project == project);
+    _plans.removeWhere(
+      (_, p) => approvalPath == null
+          ? p.project == project && p.path == null
+          : p.path == approvalPath,
+    );
     final planId = _token();
     final expires = _clock().add(const Duration(minutes: 30));
-    _plans[planId] = _CleanupPlan(project, expires, {
+    _plans[planId] = _CleanupPlan(project, approvalPath, expires, {
       for (final row in candidates)
-        row['id'] as String: all.singleWhere((r) => r.id == row['id']),
+        row['id'] as String: rows.singleWhere((r) => r.id == row['id']),
     });
     return {
-      'project': project,
+      'project': ?project,
+      'path': ?approvalPath,
       'planId': planId,
       'expiresAt': expires.toUtc().toIso8601String(),
       'requiresApproval': true,
@@ -471,18 +674,21 @@ class ProjectCleanup {
   });
 
   Future<Map<String, Object?>> execute({
-    required String project,
+    required String? project,
+    String? path,
+    DirectoryRegistry? registry,
     required String planId,
     required List<String> approved,
   }) => _serial(() async {
-    _project(project);
+    if (project != null) _project(project);
     final plan = _plans[planId];
     if (plan == null ||
         plan.project != project ||
+        (plan.path != null && plan.path != path) ||
         !_clock().isBefore(plan.expiresAt)) {
       throw const GcmException(
         GcmErrorCode.conflict,
-        '清理计划不存在、已过期或不属于本项目，请重新获取',
+        '清理计划不存在、已过期或不属于所选范围，请重新获取',
       );
     }
     if (approved.isEmpty ||
@@ -528,6 +734,29 @@ class ProjectCleanup {
       }
 
       try {
+        if (path != null && candidate.data.containsKey('path')) {
+          final reason = await registry!.reclaimRetainedContainer(path, id, (
+            row,
+            retained,
+          ) async {
+            if (jsonEncode(_directoryResource(path, row).data) !=
+                jsonEncode(candidate.data)) {
+              return 'recordChanged';
+            }
+            final all = await _all();
+            return _containers.deleteStoppedDockerContainer(
+              id,
+              name: row.name,
+              recheck: () => _directoryRetention(row, retained, all),
+            );
+          });
+          if (reason == null) {
+            deleted.add(id);
+          } else {
+            skipped.add({'id': id, 'reason': reason});
+          }
+          continue;
+        }
         final all = await _all();
         final row = all
             .where((r) => r.id == id && r.project == project)
@@ -556,9 +785,9 @@ class ProjectCleanup {
           reportAudit(status?.name);
         }
         // Persist before reporting success. Disk errors are returned explicitly.
-        final remaining = await _read(project);
+        final remaining = await _read(row.project);
         remaining.removeWhere((r) => r.id == id);
-        await _write(project, remaining);
+        await _write(row.project, remaining);
         deleted.add(id);
       } on ImageDeletionBlocked catch (error) {
         if (reachedDelete) {
@@ -582,7 +811,8 @@ class ProjectCleanup {
       }
     }
     return {
-      'project': project,
+      'project': ?project,
+      'path': ?plan.path,
       'planId': planId,
       'deleted': deleted,
       'skipped': skipped,

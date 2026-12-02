@@ -1703,7 +1703,8 @@ final List<ToolCatalogEntry> kToolCatalog = [
         '登记或更新资源用途、任务、依赖与替代关系；显式登记可接管无标签资源。'
         '依赖使用资源 ID，替代对象仅限本项目同类资源。完整更新元数据，缺省标志为 false，'
         '但省略 keep 沿用原保留状态；解除保留使用 project_resource_release_keep。'
-        '资源清单由 project_get.resources 读取。',
+        '资源清单由 project_get.resources 读取。使用 path 与留存 Compose 容器的完整 ID 更新产物收集状态；'
+        'resultsCollected=true 表示调用方已收集产物，同目录留存容器的依赖使用完整 ID。',
     inputSchema: _selectorInput(
       properties: <String, JsonSchema>{
         'kind': const JsonString(enumValues: ['image', 'container']),
@@ -1729,11 +1730,14 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'project_cleanup_plan',
     domain: 'project',
     title: 'Plan Project Cleanup',
-    description: '仅生成清理候选与保留原因，不删除资源。返回计划 ID、资源身份、用途、依赖和数据影响，交给 agent 决定；计划有效 30 分钟，新的同项目计划替换旧计划，应用重启后失效。',
+    description:
+        '预览管理目录或项目的清理候选及保留原因。path 可用于预览明确留存的 Compose 容器，'
+        '返回完整 ID、产物收集状态、依赖及数据影响。计划有效 30 分钟，新的同范围计划替换旧计划，应用重启后失效。',
     inputSchema: _selectorInput(),
     outputSchema: const JsonObject(
       properties: {
         'project': JsonString(),
+        'path': JsonString(),
         'planId': JsonString(),
         'expiresAt': JsonString(),
         'requiresApproval': JsonBoolean(),
@@ -1741,7 +1745,6 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'retained': JsonArray(items: JsonObject()),
       },
       required: [
-        'project',
         'planId',
         'expiresAt',
         'requiresApproval',
@@ -1773,7 +1776,9 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'project_cleanup_execute',
     domain: 'project',
     title: 'Execute Approved Cleanup',
-    description: '仅执行 agent 明确批准的计划候选 ID；未批准不删除，不停止或强制删除运行中容器。执行前重查身份、状态和全局引用，变化项跳过。计划一次性消费，失败需重新生成计划。不会删除宿主挂载数据。',
+    description:
+        '仅执行 agent 明确批准的计划候选 ID。使用同一管理目录或项目，执行前重查归属、'
+        '身份、状态及引用，保留变化项。计划一次性消费。留存容器按完整 ID 非强制删除，保留卷和宿主挂载数据。',
     inputSchema: _selectorInput(
       properties: <String, JsonSchema>{
         'planId': const JsonString(),
@@ -1787,13 +1792,14 @@ final List<ToolCatalogEntry> kToolCatalog = [
     outputSchema: const JsonObject(
       properties: {
         'project': JsonString(),
+        'path': JsonString(),
         'planId': JsonString(),
         'deleted': JsonArray(items: JsonString()),
         'skipped': JsonArray(items: JsonObject()),
         'failed': JsonArray(items: JsonObject()),
         'imageDeletionAudit': _imageDeletionAuditReceipts,
       },
-      required: ['project', 'planId', 'deleted', 'skipped', 'failed'],
+      required: ['planId', 'deleted', 'skipped', 'failed'],
     ),
     annotations: _annotations('Execute Approved Cleanup', destructive: true),
   ),

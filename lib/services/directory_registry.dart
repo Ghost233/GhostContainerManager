@@ -206,15 +206,70 @@ String? _resourceContainerId(String resource) {
   return _validId(id) ? id : null;
 }
 
+/// An explicitly retained Compose one-off and its cleanup requirements.
+class RetainedContainer {
+  const RetainedContainer({
+    required this.id,
+    required this.name,
+    this.purpose = 'Compose one-off task',
+    this.collectedExit,
+    this.keep = false,
+    this.dependsOn = const [],
+  });
+
+  final String id;
+  final String name;
+  final String purpose;
+  final String? collectedExit;
+  final bool keep;
+  final List<String> dependsOn;
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'purpose': purpose,
+    'collectedExit': ?collectedExit,
+    'keep': keep,
+    'dependsOn': dependsOn,
+  };
+
+  static RetainedContainer fromJson(String id, Object? data) {
+    if (!_validId(id) ||
+        data is! Map<String, dynamic> ||
+        data['name'] is! String ||
+        !_taskNamePattern.hasMatch(data['name'] as String) ||
+        data['purpose'] is! String ||
+        (data['collectedExit'] != null && data['collectedExit'] is! String) ||
+        data['keep'] is! bool ||
+        data['dependsOn'] is! List ||
+        (data['dependsOn'] as List).any((id) => id is! String)) {
+      throw const FormatException('Invalid retained container');
+    }
+    return RetainedContainer(
+      id: id,
+      name: data['name'] as String,
+      purpose: data['purpose'] as String,
+      collectedExit: data['collectedExit'] as String?,
+      keep: data['keep'] as bool,
+      dependsOn: List.unmodifiable((data['dependsOn'] as List).cast<String>()),
+    );
+  }
+}
+
+final _taskNamePattern = RegExp(r'^gcm-task-[0-9a-f]{32}$');
+const composeTaskLabel = 'io.ghostcontainermanager.compose.task';
+
 class _RegistryData {
-  _RegistryData(this.entries, this.intents);
+  _RegistryData(this.entries, this.intents, this.retained);
   final Map<String, List<String>> entries;
   final Map<String, CreationIntent> intents;
+  final Map<String, RetainedContainer> retained;
 
   Map<String, Object> toJson() => {
-    'version': 1,
+    'version': retained.isEmpty ? 1 : 2,
     'entries': entries,
     'intents': intents.map((key, value) => MapEntry(key, value.toJson())),
+    if (retained.isNotEmpty)
+      'retained': retained.map((key, value) => MapEntry(key, value.toJson())),
   };
 }
 
@@ -284,7 +339,7 @@ class DirectoryRegistry {
       if (error.osError?.errorCode == 2 &&
           await FileSystemEntity.type(storage.path, followLinks: false) ==
               FileSystemEntityType.notFound) {
-        return _RegistryData({}, {});
+        return _RegistryData({}, {}, {});
       }
       rethrow;
     }
@@ -295,18 +350,25 @@ class DirectoryRegistry {
     }
     final Map<String, dynamic> rawEntries;
     final Map<String, dynamic> rawIntents;
+    final Map<String, dynamic> rawRetained;
     if (data.containsKey('version')) {
-      if (data.length != 3 ||
-          data['version'] != 1 ||
+      final version = data['version'];
+      if ((version != 1 && version != 2) ||
+          data.length != (version == 2 ? 4 : 3) ||
+          (version == 2 && data['retained'] is! Map<String, dynamic>) ||
           data['entries'] is! Map<String, dynamic> ||
           data['intents'] is! Map<String, dynamic>) {
         throw const FormatException('Invalid registry version');
       }
       rawEntries = data['entries'] as Map<String, dynamic>;
       rawIntents = data['intents'] as Map<String, dynamic>;
+      rawRetained = version == 2
+          ? data['retained'] as Map<String, dynamic>
+          : {};
     } else {
       rawEntries = data;
       rawIntents = {};
+      rawRetained = {};
     }
     final entries = rawEntries.map((key, value) {
       if (!key.startsWith('/') ||
@@ -342,7 +404,14 @@ class DirectoryRegistry {
         throw const FormatException('Missing registered container');
       }
     }
-    return _RegistryData(entries, intents);
+    final intentIds = {for (final intent in intents.values) intent.containerId};
+    final retained = rawRetained.map((id, value) {
+      if (!owners.containsKey(id) || intentIds.contains(id)) {
+        throw const FormatException('Invalid retained container ownership');
+      }
+      return MapEntry(id, RetainedContainer.fromJson(id, value));
+    });
+    return _RegistryData(entries, intents, retained);
   }
 
   Future<T> _locked<T>(String suffix, Future<T> Function() action) async {
@@ -409,6 +478,112 @@ class DirectoryRegistry {
   /// Registers a full Docker container ID using the ownership-aware encoding.
   Future<void> registerContainer(String path, String containerId) {
     return registerContainers(path, [containerId]);
+  }
+
+  /// Commits directory ownership and explicit one-off retention together.
+  Future<void> registerRetainedContainer(
+    String path,
+    String id,
+    String name,
+  ) async {
+    if (!_validId(id) || !_taskNamePattern.hasMatch(name)) {
+      throw ArgumentError('Invalid retained Compose container identity');
+    }
+    final directory = await canonicalPath(path);
+    await _locked('.lock', () async {
+      final data = await _read();
+      final existing = data.retained[id];
+      if ((existing != null && existing.name != name) ||
+          data.intents.values.any((intent) => intent.containerId == id)) {
+        throw StateError('Container already has a different registration');
+      }
+      _register(data, directory, 'container:$id');
+      data.retained.putIfAbsent(
+        id,
+        () => RetainedContainer(id: id, name: name),
+      );
+      await _write(data);
+    });
+  }
+
+  Future<List<RetainedContainer>> retainedContainers(String path) async {
+    final directory = await canonicalPath(path);
+    final data = await _read();
+    return [
+      for (final id
+          in (data.entries[directory] ?? []).map(_resourceContainerId).toSet())
+        ?data.retained[id],
+    ];
+  }
+
+  /// IDs written by earlier versions without explicit one-off metadata.
+  Future<List<String>> unclassifiedContainers(String path) async {
+    final directory = await canonicalPath(path);
+    final data = await _read();
+    final claimed = {
+      ...data.retained.keys,
+      for (final intent in data.intents.values) intent.containerId,
+    };
+    return [
+      for (final id
+          in (data.entries[directory] ?? []).map(_resourceContainerId).toSet())
+        if (id != null && !claimed.contains(id)) id,
+    ];
+  }
+
+  Future<RetainedContainer?> updateRetainedContainer(
+    String path,
+    String id,
+    Future<RetainedContainer> Function(
+      RetainedContainer,
+      Map<String, RetainedContainer>,
+    )
+    update,
+  ) async {
+    final directory = await canonicalPath(path);
+    return _locked('.lock', () async {
+      final data = await _read();
+      final owned = (data.entries[directory] ?? [])
+          .map(_resourceContainerId)
+          .toSet();
+      final row = data.retained[id];
+      if (!owned.contains(id) || row == null) return null;
+      final updated = await update(row, {
+        for (final id in owned.whereType<String>()) id: ?data.retained[id],
+      });
+      data.retained[id] = updated;
+      await _write(data);
+      return updated;
+    });
+  }
+
+  /// Holds the ownership and metadata lock through runtime recheck and removal.
+  Future<String?> reclaimRetainedContainer(
+    String path,
+    String id,
+    Future<String?> Function(RetainedContainer, Iterable<RetainedContainer>)
+    reclaim,
+  ) async {
+    final directory = await canonicalPath(path);
+    return _locked('.lock', () async {
+      if (directory != path || await canonicalPath(path) != path) {
+        return 'ownerChanged';
+      }
+      final data = await _read();
+      final resources = data.entries[directory];
+      final row = data.retained[id];
+      if (row == null ||
+          resources == null ||
+          !resources.any((item) => _resourceContainerId(item) == id)) {
+        return 'recordChanged';
+      }
+      final reason = await reclaim(row, data.retained.values);
+      if (reason != null) return reason;
+      resources.removeWhere((item) => _resourceContainerId(item) == id);
+      data.retained.remove(id);
+      await _write(data);
+      return null;
+    });
   }
 
   /// Records resources from a single Compose operation together.

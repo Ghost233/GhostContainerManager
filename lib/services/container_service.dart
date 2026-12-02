@@ -703,6 +703,34 @@ class ContainerService {
     );
   }
 
+  /// Removes the exact Docker identity without force or volume removal.
+  Future<String?> deleteStoppedDockerContainer(
+    String id, {
+    required String name,
+    required Future<String?> Function() recheck,
+  }) => _enqueue<String?>(
+    id: name,
+    kind: _ContainerWriteKind.delete,
+    activity: ContainerActivity.deleting,
+    action: () async {
+      final reason = await recheck();
+      if (reason != null) return reason;
+      try {
+        await _bridge.containerDelete(id);
+      } on BridgeCallException catch (error) {
+        final mapped = mapContainerFailure(error, operation: 'delete', id: id);
+        if (mapped.code == GcmErrorCode.conflict ||
+            mapped.code == GcmErrorCode.notFound) {
+          final changed = await recheck();
+          if (changed != null) return changed;
+        }
+        throw mapped;
+      }
+      _removeContainer(name);
+      return null;
+    },
+  );
+
   Future<String> kill(String id, {String signal = 'KILL'}) {
     final containerId = _validReference(id);
     final normalizedSignal = _validSignal(signal);

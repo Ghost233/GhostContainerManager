@@ -197,6 +197,7 @@ class _ComposeTask {
           result = await owner._collectTask(
             launch.scope,
             exit.id,
+            name,
             output,
             rm: rm,
           );

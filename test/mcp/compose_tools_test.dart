@@ -6,12 +6,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/docker_container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
+import 'package:ghost_container_manager/bridge/project_cli_adapter.dart';
 import 'package:ghost_container_manager/mcp/tools/compose_tools.dart';
+import 'package:ghost_container_manager/mcp/tools/project_tools.dart';
 import 'package:ghost_container_manager/mcp/tool_registrar.dart';
 import 'package:ghost_container_manager/mcp/tools/catalog_tools.dart';
 import 'package:ghost_container_manager/services/compose_service.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/image_service.dart';
+import 'package:ghost_container_manager/services/project_service.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 
 void main() {
@@ -41,6 +45,23 @@ void main() {
         );
         final registry = ToolCallbackRegistry();
         registerComposeTools(registry, composeService);
+        if (directoryRegistry case final directories?) {
+          final containers = ContainerService(bridge: bridge);
+          registerProjectTools(
+            registry,
+            ProjectService(
+              cli: BridgeProjectCli(bridge),
+              containerService: containers,
+              imageService: ImageService(
+                bridge: bridge,
+                containerService: containers,
+              ),
+              directoryRegistry: directories,
+              resourceDirectory:
+                  '${directories.storage.parent.path}/project-resources',
+            ),
+          );
+        }
         registerCatalogTools(server, registry);
         return server;
       },
@@ -498,6 +519,301 @@ services:
     },
     skip: docker81 == null
         ? 'Set GCM_COMPOSE_81_TEST_BINARY for Docker'
+        : false,
+  );
+
+  final docker83 = Platform.environment['GCM_COMPOSE_83_TEST_BINARY'];
+
+  test(
+    'approved cleanup reclaims only selected retained Compose containers',
+    () async {
+      final stage = await Directory.systemTemp.createTemp('gcm-compose83-');
+      addTearDown(() => stage.delete(recursive: true));
+      final root = await stage.resolveSymbolicLinks();
+      final path = (await Directory('$root/managed').create()).path;
+      final alias = (await Link('$root/alias').create(path)).path;
+      final project = root.split('/').last.toLowerCase();
+      directoryRegistry = DirectoryRegistry(File('$root/registry.json'));
+      bridge = DockerContainerBridge(executable: docker83);
+      await File('$path/artifact').writeAsString('host artifact');
+
+      Future<String> native(List<String> args) async {
+        final result = await Process.run(docker83!, args);
+        stdout.writeln(
+          'docker ${jsonEncode(args)} => ${result.exitCode}: ${result.stdout} ${result.stderr}',
+        );
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return (result.stdout as String).trim();
+      }
+
+      Future<String> fixture(String suffix) async {
+        final name = '$project-$suffix';
+        final file = await File('$path/$suffix.yaml').writeAsString('''
+name: $name
+services:
+  task:
+    image: python:3.12-alpine
+    pull_policy: never
+    command: [sleep, '60']
+    network_mode: none
+    volumes:
+      - data:/data
+      - ./artifact:/artifact:ro
+volumes:
+  data:
+''');
+        Future<List<String>> inventory() async => (await native([
+          'container',
+          'ls',
+          '-aq',
+          '--no-trunc',
+          '--filter',
+          'label=com.docker.compose.project=$name',
+        ])).split(RegExp(r'\s+')).where((id) => id.isNotEmpty).toList();
+        expect(await inventory(), isEmpty);
+        addTearDown(() async {
+          final ids = await inventory();
+          if (ids.isNotEmpty) {
+            await native(['container', 'rm', '-f', '-v', ...ids]);
+          }
+          await native(['compose', '-f', file.path, 'down', '--volumes']);
+          expect(await inventory(), isEmpty);
+        });
+        return file.path;
+      }
+
+      final fileA = await fixture('a');
+      final fileB = await fixture('b');
+      expect(await listTools(), contains('project_cleanup_plan'));
+      final help = await callTool('gcm_help', {'tool': 'project_cleanup_plan'});
+      expect(help['structuredContent'], contains('tool'));
+      Future<Map<String, dynamic>> call(
+        String tool,
+        Map<String, Object?> arguments, {
+        bool error = false,
+      }) async {
+        final response = await callTool('gcm_call', {
+          'tool': tool,
+          'arguments': arguments,
+        });
+        final data = response['structuredContent'] as Map<String, dynamic>;
+        stdout.writeln('$tool ${jsonEncode(data)}');
+        expect(response['isError'] == true, error, reason: '$response');
+        return data;
+      }
+
+      Map<String, Object?> input(String file) => {'path': path, 'file': file};
+      Future<String> task(String file, {bool background = false}) async {
+        var result = await call('compose_run', {
+          ...input(file),
+          'service': 'task',
+          'rm': false,
+          'noDeps': true,
+          'background': background,
+          'command': [
+            'sh',
+            '-c',
+            'if test -f /tmp/ran; then exec sleep 60; fi; touch /tmp/ran; printf evidence > /data/proof; cat /artifact',
+          ],
+        });
+        if (background) {
+          result = await call('compose_task_wait', {
+            'taskId': result['taskId'],
+          });
+        }
+        expect(result['resourceWarning'], isNull);
+        expect(result['stdout'], 'host artifact');
+        return result['containerId'] as String;
+      }
+
+      Future<Map<String, dynamic>> plan([String? selector]) =>
+          call('project_cleanup_plan', {'path': selector ?? path});
+      Future<void> collected(
+        String id, {
+        List<String> dependsOn = const [],
+      }) async {
+        await call('project_resource_record', {
+          'path': alias,
+          'kind': 'container',
+          'reference': id,
+          'purpose': 'test',
+          'temporary': true,
+          'resultsCollected': true,
+          'dependsOn': dependsOn,
+        });
+      }
+
+      Future<Map<String, dynamic>> execute(
+        Map snapshot,
+        List<String> approved, {
+        String? selector,
+        bool error = false,
+      }) => call('project_cleanup_execute', {
+        'path': selector ?? alias,
+        'planId': snapshot['planId'],
+        'approved': approved,
+      }, error: error);
+      Future<String> inspectId(String id) =>
+          native(['container', 'inspect', '--format', '{{.Id}}', id]);
+
+      await call('compose_up', input(fileB));
+      final serviceB = await native([
+        'compose',
+        '-f',
+        fileB,
+        'ps',
+        '-q',
+        'task',
+      ]);
+      final idA = await task(fileA);
+      final idB = await task(fileB, background: true);
+      final pending = await plan(alias);
+      expect(pending['path'], path);
+      expect(pending['candidates'], isEmpty);
+      expect(
+        pending['retained'],
+        unorderedEquals([
+          containsPair('identity', idA),
+          containsPair('identity', idB),
+        ]),
+      );
+      expect(
+        pending['retained'],
+        everyElement(containsPair('reason', 'resultsPending')),
+      );
+      await execute(pending, [idA], error: true);
+      await collected(idA);
+      await collected(idB);
+      final beforeDependency = await plan();
+      await collected(idB, dependsOn: [idA]);
+      expect((await execute(beforeDependency, [idA]))['skipped'], [
+        containsPair('reason', 'dependency'),
+      ]);
+      await collected(idB);
+      final approved = await plan();
+      expect(
+        (approved['candidates'] as List).map((row) => row['id']),
+        unorderedEquals([idA, idB]),
+      );
+      final other = (await Directory('$root/other').create()).path;
+      expect((await plan(other))['candidates'], isEmpty);
+      await execute(approved, [idA], selector: other, error: true);
+      expect((await execute(approved, [idA]))['deleted'], [idA]);
+      await execute(approved, [idB], error: true);
+      expect(await inspectId(idB), idB);
+      expect(await inspectId(serviceB), serviceB);
+      final remainingA = await native(['compose', '-f', fileA, 'ps', '-aq']);
+      expect(remainingA, isEmpty);
+      expect(
+        await native([
+          'volume',
+          'inspect',
+          '--format',
+          '{{.Name}}',
+          '$project-a_data',
+        ]),
+        '$project-a_data',
+      );
+      expect(
+        await native([
+          'compose',
+          '-f',
+          fileA,
+          'run',
+          '--rm',
+          '--no-deps',
+          'task',
+          'cat',
+          '/data/proof',
+        ]),
+        'evidence',
+      );
+      expect(await File('$path/artifact').readAsString(), 'host artifact');
+
+      final changed = await plan();
+      await native(['container', 'start', idB]);
+      expect((await execute(changed, [idB]))['skipped'], [
+        containsPair('reason', 'running'),
+      ]);
+      expect((await plan())['retained'], [containsPair('reason', 'running')]);
+      await native(['container', 'stop', '-t', '1', idB]);
+      expect((await plan())['retained'], [
+        containsPair('reason', 'resultsPending'),
+      ]);
+      await collected(idB);
+      final prefix = '$project-legacy';
+      await File('$path/ghostcontainer.toml')
+          .writeAsString('prefix = "$prefix"\n');
+      final legacy = await call('project_resource_record', {
+        'path': path,
+        'kind': 'container',
+        'reference': '$project-b-task-1',
+        'purpose': 'legacy',
+      });
+      expect(legacy['project'], prefix);
+      final replacementPlan = await plan();
+      expect(replacementPlan['project'], prefix);
+      expect(replacementPlan['retained'], [containsPair('id', legacy['id'])]);
+      final name = (await native([
+        'container',
+        'inspect',
+        '--format',
+        '{{.Name}}',
+        idB,
+      ])).substring(1);
+      await native(['container', 'rm', idB]);
+      final replacement = await native([
+        'compose',
+        '-f',
+        fileB,
+        'run',
+        '--detach',
+        '--no-deps',
+        '--name',
+        name,
+        'task',
+      ]);
+      expect(replacement, isNot(idB));
+      expect((await execute(replacementPlan, [idB]))['skipped'], [
+        containsPair('reason', 'identityChanged'),
+      ]);
+      expect(await inspectId(replacement), replacement);
+      expect((await plan())['retained'], [
+        containsPair('id', legacy['id']),
+        containsPair('reason', 'identityChanged'),
+      ]);
+
+      final oldName =
+          'gcm-task-${project.hashCode.toRadixString(16).padLeft(32, '0')}';
+      await native([
+        'compose',
+        '-f',
+        fileA,
+        'run',
+        '--no-deps',
+        '--name',
+        oldName,
+        '--label',
+        '$composeTaskLabel=$oldName',
+        'task',
+        'true',
+      ]);
+      final oldId = await inspectId(oldName);
+      await directoryRegistry!.registerContainer(path, oldId);
+      expect(
+        (await plan())['retained'],
+        contains(
+          allOf(
+            containsPair('id', oldId),
+            containsPair('reason', 'resultsPending'),
+          ),
+        ),
+      );
+      await collected(oldId);
+      expect((await execute(await plan(), [oldId]))['deleted'], [oldId]);
+    },
+    skip: docker83 == null
+        ? 'Set GCM_COMPOSE_83_TEST_BINARY for Docker'
         : false,
   );
 

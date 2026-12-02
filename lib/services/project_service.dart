@@ -769,6 +769,20 @@ class ProjectService {
     bool resultsCollected = false,
     bool? keep,
   }) async {
+    if (project == null && path != null && kind == 'container') {
+      final canonical = await _cleanupDirectory(path);
+      final retained = await _cleanup.recordRetainedContainer(
+        registry: directoryRegistry,
+        path: canonical,
+        id: reference,
+        purpose: purpose,
+        dependsOn: dependsOn,
+        supersedes: supersedes,
+        resultsCollected: resultsCollected,
+        keep: keep,
+      );
+      if (retained != null) return retained;
+    }
     final resolved = await _resolveProject(project: project, path: path);
     return _withProjectLock(
       resolved.project,
@@ -791,6 +805,17 @@ class ProjectService {
     String? project,
     String? path,
   }) async {
+    if (project == null && path != null) {
+      final scope = await _cleanupScope(path);
+      Future<Map<String, Object?>> plan() => _cleanup.plan(
+        scope.project,
+        path: scope.path,
+        registry: directoryRegistry,
+      );
+      return scope.project == null
+          ? plan()
+          : _withProjectLock(scope.project!, plan);
+    }
     final resolved = await _resolveProject(project: project, path: path);
     return _withProjectLock(
       resolved.project,
@@ -816,6 +841,19 @@ class ProjectService {
     required String planId,
     required List<String> approved,
   }) async {
+    if (project == null && path != null) {
+      final scope = await _cleanupScope(path);
+      Future<Map<String, Object?>> execute() => _cleanup.execute(
+        project: scope.project,
+        path: scope.path,
+        registry: directoryRegistry,
+        planId: planId,
+        approved: approved,
+      );
+      return scope.project == null
+          ? execute()
+          : _withProjectLock(scope.project!, execute);
+    }
     final resolved = await _resolveProject(project: project, path: path);
     return _withProjectLock(
       resolved.project,
@@ -825,6 +863,25 @@ class ProjectService {
         approved: approved,
       ),
     );
+  }
+
+  Future<String> _cleanupDirectory(String path) async {
+    try {
+      return await directoryRegistry.canonicalPath(path);
+    } on ArgumentError catch (error) {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        '请指定存在的绝对管理目录。',
+        cause: error,
+      );
+    }
+  }
+
+  Future<({String? project, String path})> _cleanupScope(String path) async {
+    final canonical = await _cleanupDirectory(path);
+    final config = File(_join(canonical, 'ghostcontainer.toml'));
+    final project = await config.exists() ? await _readPrefix(canonical) : null;
+    return (project: project, path: canonical);
   }
 
   Future<Map<String, Object?>> _trackBuiltImage(
