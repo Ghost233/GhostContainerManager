@@ -291,8 +291,13 @@ abstract interface class ContainerBridge {
     Duration? timeout,
   });
 
-  /// Runs Compose without stdin, preserving stdout and stderr as bounded text.
-  Future<BridgeExecResult> composeCapture(List<String> arguments);
+  /// Runs Compose with optional UTF-8 stdin and separately bounded output.
+  /// A null timeout lets the native command wait until completion.
+  Future<BridgeExecResult> composeCapture(
+    List<String> arguments, {
+    String? stdin,
+    int? timeoutSeconds = 60,
+  });
 
   Future<List<Map<String, Object?>>> imageList();
 

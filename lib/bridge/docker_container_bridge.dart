@@ -13,7 +13,7 @@ import 'container_bridge.dart';
 
 typedef DockerCommandRunner = Future<BridgeCommandResult> Function(
   List<String> arguments,
-  Duration timeout,
+  Duration? timeout,
 );
 
 class DockerContainerBridge
@@ -385,7 +385,8 @@ class DockerContainerBridge
 
   Future<BridgeExecResult> _runBoundedCommand(
     List<String> arguments, {
-    required int timeoutSeconds,
+    required int? timeoutSeconds,
+    String? stdin,
   }) async {
     const cap = 65536;
     String decode(List<int> bytes) {
@@ -400,9 +401,14 @@ class DockerContainerBridge
     }
 
     if (_runner != null) {
-      final result = await cliRun(
+      if (stdin != null) {
+        throw BridgeCallException(
+          'The injected command runner does not accept stdin.',
+        );
+      }
+      final result = await _runner(
         arguments,
-        timeout: Duration(seconds: timeoutSeconds),
+        timeoutSeconds == null ? null : Duration(seconds: timeoutSeconds),
       );
       final out = utf8.encode(result.stdout), err = utf8.encode(result.stderr);
       return BridgeExecResult(
@@ -420,7 +426,6 @@ class DockerContainerBridge
     } catch (e) {
       throw BridgeCallException('$e');
     }
-    await process.stdin.close();
     final out = <int>[], err = <int>[];
     var timedOut = false;
     // Retain one extra byte to detect a code point crossing the output cap.
@@ -432,17 +437,21 @@ class DockerContainerBridge
     });
     final drained = Future.wait([a.asFuture<void>(), b.asFuture<void>()]);
     Timer? force;
-    final timer = Timer(Duration(seconds: timeoutSeconds), () {
+    void terminate() {
       timedOut = true;
       process.kill();
       force = Timer(
         const Duration(seconds: 2),
         () => process.kill(ProcessSignal.sigkill),
       );
-    });
+    }
+
+    final timer = timeoutSeconds == null
+        ? null
+        : Timer(Duration(seconds: timeoutSeconds), terminate);
     try {
-      final code = await process.exitCode;
-      await drained;
+      final input = _writeBoundedCommandInput(process, stdin);
+      final (code, _, _) = await (process.exitCode, drained, input).wait;
       return BridgeExecResult(
         exitCode: code,
         stdout: decode(out),
@@ -452,10 +461,20 @@ class DockerContainerBridge
         timedOut: timedOut,
       );
     } finally {
-      timer.cancel();
+      timer?.cancel();
       force?.cancel();
       await a.cancel();
       await b.cancel();
+    }
+  }
+
+  Future<void> _writeBoundedCommandInput(Process process, String? input) async {
+    try {
+      if (input != null) process.stdin.add(utf8.encode(input));
+      await process.stdin.close();
+    } on SocketException catch (error) {
+      // A command can exit normally without consuming its entire input.
+      if (error.osError?.errorCode != 32) rethrow;
     }
   }
 
@@ -592,8 +611,15 @@ class DockerContainerBridge
   ], timeout: timeout ?? const Duration(minutes: 10));
 
   @override
-  Future<BridgeExecResult> composeCapture(List<String> arguments) =>
-      _runBoundedCommand(['compose', ...arguments], timeoutSeconds: 60);
+  Future<BridgeExecResult> composeCapture(
+    List<String> arguments, {
+    String? stdin,
+    int? timeoutSeconds = 60,
+  }) => _runBoundedCommand(
+    ['compose', ...arguments],
+    timeoutSeconds: timeoutSeconds,
+    stdin: stdin,
+  );
 
   @override
   Future<List<Map<String, Object?>>> imageList() async {

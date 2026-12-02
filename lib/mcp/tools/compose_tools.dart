@@ -150,6 +150,33 @@ void registerComposeTools(
 
   registerCatalogTool(
     service,
+    'compose_run',
+    callback: (args, extra) => guardToolCall(() async {
+      final result = await composeService.runService(
+        composeProjectInputFromArgs(args),
+        path: args['path'] as String,
+        service: args['service'] as String,
+        command: (args['command'] as List?)?.cast<String>() ?? const [],
+        entrypoint: args['entrypoint'] as String?,
+        stdin: args['stdin'] as String?,
+        volumes: (args['volumes'] as List?)?.cast<String>() ?? const [],
+        noDeps: args['noDeps'] == true,
+        rm: args['rm'] != false,
+      );
+      return (
+        data: <String, Object?>{
+          'containerId': result.containerId,
+          ...result.output.toJson(),
+          'removed': result.removed,
+          'resourceWarning': ?result.resourceWarning,
+        },
+        summary: 'compose run 完成（exit ${result.output.exitCode}）。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
     'compose_exec',
     callback: (args, extra) => guardToolCall(() async {
       final result = await composeService.execService(

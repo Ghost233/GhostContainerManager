@@ -230,6 +230,7 @@ void main() {
         'compose_events',
         'compose_config',
         'compose_up',
+        'compose_run',
         'compose_exec',
         'compose_logs',
         'compose_stop',

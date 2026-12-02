@@ -443,7 +443,11 @@ class FakeContainerBridge implements ContainerBridge {
   );
 
   @override
-  Future<BridgeExecResult> composeCapture(List<String> arguments) async {
+  Future<BridgeExecResult> composeCapture(
+    List<String> arguments, {
+    String? stdin,
+    int? timeoutSeconds = 60,
+  }) async {
     calls.add('composeCapture ${arguments.join(' ')}');
     return composeCaptureResult;
   }

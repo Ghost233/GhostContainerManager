@@ -129,6 +129,281 @@ void main() {
   Future<Map<String, dynamic>> callConfig(Map<String, Object?> arguments) =>
       callTool('gcm_call', {'tool': 'compose_config', 'arguments': arguments});
 
+  test('compose_run is exposed through both MCP tools', () async {
+    expect(await listTools(), contains('compose_run'));
+    final help = await callTool('gcm_help', {'tool': 'compose_run'});
+    expect(help['structuredContent'], contains('tool'));
+    final result = await callTool('gcm_call', {
+      'tool': 'compose_run',
+      'arguments': {},
+    });
+    expect(
+      result['structuredContent'],
+      containsPair('error', containsPair('code', 'INVALID_ARGUMENT')),
+    );
+  });
+
+  final docker81 = Platform.environment['GCM_COMPOSE_81_TEST_BINARY'];
+
+  test(
+    'compose_run leaves the container when exit evidence disagrees',
+    () async {
+      final stage = await Directory.systemTemp.createTemp(
+        'gcm-compose81-proof-',
+      );
+      addTearDown(() => stage.delete(recursive: true));
+      final path = await stage.resolveSymbolicLinks();
+      directoryRegistry = DirectoryRegistry(File('$path/registry.json'));
+      final id = 'a' * 64;
+      var identityMatches = true;
+      var inspectedExit = 8;
+      var removalAttempts = 0;
+      bridge = DockerContainerBridge(
+        runner: (arguments, timeout) async {
+          BridgeCommandResult result(String stdout, {int code = 0}) =>
+              BridgeCommandResult(exitCode: code, stdout: stdout, stderr: '');
+          if (arguments.contains('--help')) return result('up down');
+          if (arguments.contains('config')) return result('{"name":"probe"}');
+          if (arguments.contains('ls')) return result('');
+          if (arguments.contains('run')) {
+            expect(timeout, isNull);
+            return result('task-out', code: 7);
+          }
+          if (arguments.contains('exec') || arguments.contains('logs')) {
+            expect(timeout, const Duration(seconds: 60));
+            return result('');
+          }
+          if (arguments.contains('inspect')) {
+            return result(
+              jsonEncode([
+                id,
+                {
+                  'io.ghostcontainermanager.compose.task': identityMatches
+                      ? arguments.last
+                      : 'other',
+                  'com.docker.compose.project': 'probe',
+                  'com.docker.compose.service': 'task',
+                },
+                {'Status': 'exited', 'Error': '', 'ExitCode': inspectedExit},
+              ]),
+            );
+          }
+          expect(arguments, ['container', 'rm', '--volumes', id]);
+          removalAttempts++;
+          return result('', code: 1);
+        },
+      );
+      await listTools();
+      for (final operation in ['compose_exec', 'compose_logs']) {
+        final response = await callTool('gcm_call', {
+          'tool': operation,
+          'arguments': {
+            'path': path,
+            'file': '$path/compose.yaml',
+            'service': 'task',
+            if (operation == 'compose_exec') 'command': ['true'],
+          },
+        });
+        expect(response['isError'], isNot(true), reason: '$response');
+      }
+      Future<Map<String, dynamic>> run() => callTool('gcm_call', {
+        'tool': 'compose_run',
+        'arguments': {
+          'path': path,
+          'file': '$path/compose.yaml',
+          'service': 'task',
+        },
+      });
+      expect((await run())['isError'], isTrue);
+      inspectedExit = 7;
+      identityMatches = false;
+      expect((await run())['isError'], isTrue);
+      expect(removalAttempts, 0);
+      identityMatches = true;
+      final verified = await run();
+      expect(verified['isError'], isNot(true));
+      final data = verified['structuredContent'] as Map;
+      expect(data['containerId'], id);
+      expect(data['exitCode'], 7);
+      expect(data['stdout'], 'task-out');
+      expect(data['removed'], isFalse);
+      expect(data['resourceWarning'], contains('did not confirm removal'));
+      expect(removalAttempts, 1);
+    },
+  );
+
+  test(
+    'compose_run preserves the service definition and verifies one-off exits',
+    () async {
+      bridge = DockerContainerBridge(executable: docker81);
+      final stage = await Directory.systemTemp.createTemp('gcm-compose81-');
+      addTearDown(() => stage.delete(recursive: true));
+      final dir = await stage.resolveSymbolicLinks();
+      final project = dir.split('/').last.toLowerCase();
+      directoryRegistry = DirectoryRegistry(File('$dir/registry.json'));
+      await Directory('$dir/artifacts').create();
+      await Directory('$dir/second').create();
+      await File('$dir/input.txt').writeAsString('service-mount');
+      await File('$dir/task.env').writeAsString('TASK_VALUE=service-env\n');
+      final base = await File('$dir/compose.yaml').writeAsString('''
+name: $project
+services:
+  task:
+    image: python:3.12-alpine
+    pull_policy: never
+    profiles: [probe]
+    restart: always
+    depends_on: [dependency]
+    environment:
+      TASK_VALUE: \${TASK_VALUE}
+    volumes:
+      - ./input.txt:/input.txt:ro
+    command: [sh, -c, "printf default-out; printf default-err >&2"]
+  dependency:
+    image: python:3.12-alpine
+    pull_policy: never
+    command: [sleep, '60']
+''');
+      final cli = [
+        'compose',
+        '--file',
+        base.path,
+        '--env-file',
+        '$dir/task.env',
+        '--profile',
+        'probe',
+      ];
+      Future<ProcessResult> native(List<String> args) async {
+        final result = await Process.run(docker81!, args);
+        stdout.writeln(
+          'docker ${jsonEncode(args)} => ${result.exitCode} '
+          'stdout=${jsonEncode(result.stdout)} stderr=${jsonEncode(result.stderr)}',
+        );
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return result;
+      }
+
+      await native([
+        'image',
+        'inspect',
+        '--format',
+        '{{.Id}}',
+        'python:3.12-alpine',
+      ]);
+      Future<String> inventory() async =>
+          (await native([
+                'container',
+                'ls',
+                '--all',
+                '--quiet',
+                '--no-trunc',
+                '--filter',
+                'label=com.docker.compose.project=$project',
+              ])).stdout
+              as String;
+      expect(await inventory(), isEmpty);
+      addTearDown(() async {
+        final ids = (await inventory())
+            .split(RegExp(r'\s+'))
+            .where((id) => id.isNotEmpty);
+        if (ids.isNotEmpty) {
+          await native(['container', 'rm', '--force', '--volumes', ...ids]);
+        }
+        await native([...cli, 'down', '--volumes']);
+        expect(await inventory(), isEmpty);
+      });
+
+      expect(await listTools(), contains('compose_run'));
+      final target = {
+        'path': dir,
+        'file': base.path,
+        'envFiles': ['$dir/task.env'],
+        'profiles': ['probe'],
+        'service': 'task',
+        'noDeps': true,
+      };
+      Future<Map> call(String tool, Map<String, Object?> arguments) async {
+        final response = await callTool('gcm_call', {
+          'tool': tool,
+          'arguments': arguments,
+        });
+        final data = response['structuredContent'] as Map;
+        stdout.writeln('$tool ${jsonEncode(data)}');
+        expect(response['isError'], isNot(true), reason: '$response');
+        return data;
+      }
+
+      final success = await call('compose_run', target);
+      expect(success['exitCode'], 0);
+      expect(success['stdout'], 'default-out');
+      expect(success['stderr'], 'default-err');
+      expect(success['removed'], isTrue);
+      expect(success['resourceWarning'], isNull);
+      final firstId = success['containerId'] as String;
+      expect(firstId, matches(r'^[0-9a-f]{64}$'));
+      expect(await inventory(), isEmpty);
+
+      final failure = await call('compose_run', {
+        ...target,
+        'rm': false,
+        'entrypoint': 'sh',
+        'stdin': 'probe-stdin\n',
+        'volumes': ['$dir/artifacts:/out', '$dir/second:/second'],
+        'command': [
+          '-c',
+          r'cat /input.txt && printf "|%s|%s" "$TASK_VALUE" "$1"'
+              r' && cat > /out/result && test -d /second'
+              r' && ! test -t 0 && ! test -t 1 && printf "failed-err\n" >&2 && exit 37',
+          '_',
+          'arg with space',
+        ],
+      });
+      expect(failure['exitCode'], 37);
+      expect(failure['stdout'], 'service-mount|service-env|arg with space');
+      expect((failure['stderr'] as String).trimRight(), 'failed-err');
+      expect(failure['removed'], isFalse);
+      expect(failure['resourceWarning'], isNull);
+      final retainedId = failure['containerId'] as String;
+      expect(retainedId, matches(r'^[0-9a-f]{64}$'));
+      expect(retainedId, isNot(firstId));
+      expect((await inventory()).trim(), retainedId);
+      final retained = await native([
+        'container',
+        'inspect',
+        '--format',
+        '{{.State.ExitCode}} {{.Config.Tty}} {{json .NetworkSettings.Networks}}',
+        retainedId,
+      ]);
+      expect(retained.stdout, startsWith('37 false '));
+      expect(retained.stdout, contains('${project}_default'));
+      final owned = await call('compose_list', {
+        'path': dir,
+        'projectName': project,
+      });
+      final services =
+          ((owned['projects'] as List).single as Map)['services'] as List;
+      expect(services.single, containsPair('containerId', retainedId));
+      expect(
+        await File('$dir/artifacts/result').readAsString(),
+        'probe-stdin\n',
+      );
+
+      final cleanedFailure = await call('compose_run', {
+        ...target,
+        'rm': true,
+        'stdin': 'ignored' * 65536,
+        'command': ['sh', '-c', 'exit 19'],
+      });
+      expect(cleanedFailure['exitCode'], 19);
+      expect(cleanedFailure['removed'], isTrue);
+      expect(cleanedFailure['containerId'], isNot(retainedId));
+      expect((await inventory()).trim(), retainedId);
+    },
+    skip: docker81 == null
+        ? 'Set GCM_COMPOSE_81_TEST_BINARY for Docker'
+        : false,
+  );
+
   test(
     'compose_events exposes Docker history through the public MCP tools',
     () async {

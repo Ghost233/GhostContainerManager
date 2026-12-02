@@ -1295,6 +1295,53 @@ final List<ToolCatalogEntry> kToolCatalog = [
     annotations: _annotations('Compose Up', idempotent: true),
   ),
   ToolCatalogEntry(
+    name: 'compose_run',
+    domain: 'compose',
+    title: 'Run One-off Compose Task',
+    description:
+        '从管理目录选定服务运行前台一次性任务，沿用服务网络、挂载与环境。'
+        '以非 TTY 运行，返回完整 Docker 容器 ID、经运行时核验的退出码及两路输出（各最多 64 KiB）。'
+        '非零退出作为执行结果返回。默认核验退出后回收任务容器；rm=false 时按管理目录登记。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        ..._composeServiceInputProperties,
+        'command': JsonArray(description: '覆盖服务命令的 argv', items: JsonString()),
+        'entrypoint': JsonString(description: '原生 Compose --entrypoint 字符串'),
+        'stdin': JsonString(description: '一次性写入 UTF-8 标准输入，随后关闭输入'),
+        'volumes': JsonArray(
+          description: '逐项传递原生 --volume 挂载映射',
+          items: JsonString(),
+        ),
+        'noDeps': JsonBoolean(
+          description: '不启动依赖服务（--no-deps）',
+          defaultValue: false,
+        ),
+        'rm': JsonBoolean(description: '获取退出结果后回收任务容器', defaultValue: true),
+      },
+      required: ['path', 'service'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'containerId': JsonString(),
+        'exitCode': JsonInteger(),
+        ..._capturedOutputProperties,
+        'removed': JsonBoolean(),
+        'resourceWarning': JsonString(description: '回收或登记未确认时的警告'),
+      },
+      required: [
+        'containerId',
+        'exitCode',
+        'stdout',
+        'stderr',
+        'truncated',
+        'removed',
+      ],
+      additionalProperties: false,
+    ),
+    annotations: _annotations('Run One-off Compose Task'),
+  ),
+  ToolCatalogEntry(
     name: 'compose_exec',
     domain: 'compose',
     title: 'Execute in Compose Service',

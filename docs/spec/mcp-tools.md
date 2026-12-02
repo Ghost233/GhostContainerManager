@@ -9,7 +9,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | image | `image_list`, `image_inspect`, `image_delete`, `image_delete_audit`, `image_pull`, `image_save`, `image_load` |
 | mount | `mount_list`, `mount_inspect` |
 | network | `network_list`, `network_get` |
-| compose | `compose_list`, `compose_events`, `compose_config`, `compose_up`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
+| compose | `compose_list`, `compose_events`, `compose_config`, `compose_up`, `compose_run`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
 | project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute` |
 | registry | `registry_status`, `registry_start`, `registry_stop` |
 
@@ -40,6 +40,10 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 `since` 接受 Docker 时间戳、Unix 时间及相对时长，省略时读取全部保留历史，查询截至调用时。`events` 按 Docker 返回顺序应用 `limit` / `offset`。每条记录包含 `action`、`containerId`、Docker Unix 秒 `time` 和保留完整精度的十进制纳秒字符串 `timeNano`。名称、镜像引用、Compose 项目和服务随 Docker 提供，`die` 事件带 Docker 提供的 `exitCode` 和 `execDuration`。历史随引擎保留范围变化。
 
 `compose_exec`、`compose_logs` 和 `compose_stop` 使用相同的 Compose 输入，并核对管理目录 `path` 与项目归属。三者均要求 `service`。
+
+`compose_run` 使用相同的管理目录、项目和服务输入，沿用服务网络、挂载和环境。`entrypoint` 和 `command` 可分别覆盖入口点与 argv。`stdin` 一次性传入 UTF-8 文本后关闭，任务始终以非 TTY 执行。`volumes` 逐项传给原生 `--volume`。`noDeps: true` 跳过依赖启动。
+
+任务正常退出后，`compose_run` 返回完整 Docker `containerId`、经运行时核验的 `exitCode`、`stdout`、`stderr` 和 `truncated`。非零退出也返回上述结果。两路输出各最多 64 KiB，并保留 Compose 的诊断。默认取得退出证据后按完整 ID 回收任务容器，`removed` 表示回收是否确认。`rm: false` 按管理目录登记退出的容器，可用 `compose_list` 查询 ID，并从指定的原生挂载获取产物。回收或登记未确认时，`resourceWarning` 与任务结果一同返回。
 
 `compose_exec` 接收 `command` 参数数组。默认副本由 Compose 选择，也可指定 `index`。返回 `exitCode`、`stdout`、`stderr` 和 `truncated`。
 
