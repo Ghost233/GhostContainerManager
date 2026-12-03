@@ -5,6 +5,7 @@ import '../../services/kubernetes_service.dart';
 import '../../ui/colors.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart';
+import 'kubernetes_test_dialog.dart';
 
 class KubernetesPage extends StatefulWidget {
   const KubernetesPage({super.key, required this.service});
@@ -123,24 +124,63 @@ class _KubernetesPageState extends State<KubernetesPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text('Kubernetes 资源', style: theme.textTheme.titleLarge),
-              ),
-              if (target != null && widget.service.canStartWorkspaceServices)
-                FilledButton(
-                  onPressed: _loading
-                      ? null
-                      : () => _startWorkspaceServices(target),
-                  child: const Text('启动工作区服务'),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final compact =
+                  constraints.maxWidth <
+                  MediaQuery.textScalerOf(context).scale(310);
+              final canWrite =
+                  target != null && widget.service.canStartWorkspaceServices;
+              void openTests() => showDialog<void>(
+                context: context,
+                builder: (_) => KubernetesTestDialog(
+                  service: widget.service,
+                  target: target!,
+                  workspace: selected?.ownership.workspacePath,
+                  observedNamespaceUids: {
+                    for (final namespace in _namespaces)
+                      namespace.name: namespace.uid,
+                  },
                 ),
-              IconButton(
-                tooltip: '刷新',
-                onPressed: _loading ? null : _refresh,
-                icon: const Icon(Icons.refresh),
-              ),
-            ],
+              );
+              return Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Kubernetes 资源',
+                      style: theme.textTheme.titleLarge,
+                    ),
+                  ),
+                  if (canWrite)
+                    FilledButton(
+                      onPressed: _loading
+                          ? null
+                          : () => _startWorkspaceServices(target),
+                      child: const Text('启动工作区服务'),
+                    ),
+                  if (canWrite)
+                    if (compact)
+                      IconButton(
+                        tooltip: '运行工作区测试',
+                        onPressed: _loading ? null : openTests,
+                        icon: const Icon(Icons.science_outlined),
+                      )
+                    else
+                      Padding(
+                        padding: const EdgeInsets.only(left: 8),
+                        child: OutlinedButton(
+                          onPressed: _loading ? null : openTests,
+                          child: const Text('运行工作区测试'),
+                        ),
+                      ),
+                  IconButton(
+                    tooltip: '刷新',
+                    onPressed: _loading ? null : _refresh,
+                    icon: const Icon(Icons.refresh),
+                  ),
+                ],
+              );
+            },
           ),
           if (target != null)
             SelectableText(

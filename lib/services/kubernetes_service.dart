@@ -1,8 +1,12 @@
 import 'dart:io';
+import 'dart:math';
 
 import 'directory_registry.dart';
 import 'errors.dart';
 import 'kubernetes_project_config.dart';
+import 'kubernetes_test_run.dart';
+
+part 'kubernetes_workspace_tests.dart';
 
 enum KubernetesOwnershipKind { workspace, system, public, unassociated }
 
@@ -57,6 +61,10 @@ abstract interface class KubernetesWriteSession
   String get defaultNamespace;
   Future<Map<String, dynamic>> post(String path, Map<String, dynamic> body);
   Future<Map<String, dynamic>> apply(String path, Map<String, dynamic> body);
+}
+
+abstract interface class KubernetesLogSession implements KubernetesReadSession {
+  Future<String> readLog(String path);
 }
 
 class KubernetesNamespace {
@@ -519,14 +527,20 @@ class KubernetesService {
 
   static Future<List<Map<String, dynamic>>> _list(
     KubernetesReadSession session,
-    String path,
-  ) async {
+    String path, {
+    String? labelSelector,
+  }) async {
     final items = <Map<String, dynamic>>[];
     final tokens = <String>{};
     String? token;
     do {
-      final query = Uri(queryParameters: {'limit': '500', 'continue': ?token})
-          .query;
+      final query = Uri(
+        queryParameters: {
+          'limit': '500',
+          'continue': ?token,
+          'labelSelector': ?labelSelector,
+        },
+      ).query;
       final result = await session.get('$path?$query');
       items.addAll(_array(result['items']).map(_object));
       token = _optionalText(_object(result['metadata'])['continue']);

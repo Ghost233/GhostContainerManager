@@ -1,0 +1,203 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:ghost_container_manager/features/kubernetes/kubernetes_page.dart';
+import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/kubernetes_service.dart';
+
+void main() {
+  late Directory project;
+  late DirectoryRegistry registry;
+  late File manifest;
+
+  setUp(() async {
+    final storage = await Directory('.tooling').create(recursive: true);
+    project = await storage.createTemp('gcm88-widget-');
+    registry = DirectoryRegistry(File('${project.path}/registry.json'));
+    final workspace = await registry.canonicalPath(project.absolute.path);
+    await registry.registerKubernetesNamespace(
+      workspace,
+      'test-cluster',
+      'workspace-uid',
+    );
+    manifest = File('$workspace/job.yaml');
+    await manifest.writeAsString('''
+apiVersion: batch/v1
+kind: Job
+metadata: {name: check, namespace: workspace}
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers: [{name: check, image: busybox:1.37.0}]
+''');
+  });
+  tearDown(() => project.delete(recursive: true));
+
+  testWidgets(
+    'desktop can submit, check a final Pod, and read native logs on demand',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(640, 580);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final session = _Session();
+      final service = KubernetesService(
+        open: () async => session,
+        directoryRegistry: registry,
+        lookupOwnership: (_, _) async =>
+            const KubernetesOwnership.workspace('/fixture'),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: const TextScaler.linear(2)),
+            child: child!,
+          ),
+          home: Scaffold(body: KubernetesPage(service: service)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      Future<void> finish(Future<void> Function() act, Finder until) async {
+        await tester.runAsync(() async {
+          await act();
+          for (var i = 0; i < 150; i++) {
+            await tester.pump(const Duration(milliseconds: 17));
+            if (until.evaluate().isNotEmpty) return;
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+        });
+        await tester.pumpAndSettle();
+        expect(until, findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+
+      await tester.tap(find.byTooltip('运行工作区测试'));
+      await tester.pumpAndSettle();
+      expect(find.text('工作区测试'), findsOneWidget);
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.at(0), manifest.parent.path);
+      await tester.enterText(fields.at(1), manifest.path);
+      await finish(() => tester.tap(find.text('运行')), find.text('已提交'));
+      expect(session.submitted, isNotNull);
+      expect(session.logReads, 0);
+
+      session.complete = true;
+      await finish(
+        () => tester.tap(find.text('查看状态')),
+        find.text('最终 Pod · Succeeded'),
+      );
+      expect(session.logReads, 0);
+      final viewLogs = find.text('查看日志');
+      await tester.ensureVisible(viewLogs);
+      await tester.pumpAndSettle();
+      await finish(() => tester.tap(viewLogs), find.text('fixture stdout'));
+      expect(session.logReads, 1);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      expect(find.text('工作区测试'), findsNothing);
+    },
+  );
+}
+
+class _Session implements KubernetesWriteSession, KubernetesLogSession {
+  Map<String, dynamic>? submitted;
+  bool complete = false;
+  int logReads = 0;
+
+  @override
+  KubernetesTarget get target => KubernetesTarget(
+    context: 'test',
+    server: Uri.parse('https://127.0.0.1'),
+    id: 'test-cluster',
+  );
+
+  @override
+  String get defaultNamespace => 'workspace';
+
+  Map<String, dynamic> get namespace => {
+    'metadata': {'name': defaultNamespace, 'uid': 'workspace-uid'},
+    'status': {'phase': 'Active'},
+  };
+
+  Map<String, dynamic> get job => {
+    ...submitted!,
+    'metadata': {
+      ...submitted!['metadata'] as Map<String, dynamic>,
+      'uid': 'job-uid',
+    },
+    'status': {
+      'conditions': [
+        if (complete) {'type': 'Complete', 'status': 'True'},
+      ],
+    },
+  };
+
+  Map<String, dynamic> get pod => {
+    'metadata': {
+      'namespace': defaultNamespace,
+      'name': 'test-attempt',
+      'uid': 'pod-uid',
+      'ownerReferences': [
+        {
+          'apiVersion': 'batch/v1',
+          'kind': 'Job',
+          'name': job['metadata']['name'],
+          'uid': 'job-uid',
+          'controller': true,
+        },
+      ],
+    },
+    'status': {'phase': 'Succeeded'},
+  };
+
+  @override
+  Future<Map<String, dynamic>> get(String path) async {
+    final uri = Uri.parse(path);
+    return switch (uri.path) {
+      '/api/v1/namespaces' => {
+        'metadata': <String, dynamic>{},
+        'items': <dynamic>[],
+      },
+      '/api/v1/namespaces/workspace' => namespace,
+      '/api/v1/namespaces/workspace/pods' => {
+        'metadata': <String, dynamic>{},
+        'items': [if (complete) pod],
+      },
+      '/api/v1/namespaces/workspace/pods/test-attempt' => pod,
+      _ when uri.path.startsWith('/apis/batch/v1/namespaces/workspace/jobs/') =>
+        job,
+      _ => throw StateError(path),
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> post(
+    String path,
+    Map<String, dynamic> body,
+  ) async {
+    expect(path, '/apis/batch/v1/namespaces/workspace/jobs');
+    submitted = body;
+    return job;
+  }
+
+  @override
+  Future<Map<String, dynamic>> apply(String path, Map<String, dynamic> body) =>
+      throw StateError(path);
+
+  @override
+  Future<String> readLog(String path) async {
+    expect(
+      Uri.parse(path).path,
+      '/api/v1/namespaces/workspace/pods/test-attempt/log',
+    );
+    logReads++;
+    return 'fixture stdout';
+  }
+
+  @override
+  void close() {}
+}
