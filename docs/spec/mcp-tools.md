@@ -12,7 +12,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | compose | `compose_list`, `compose_events`, `compose_config`, `compose_up`, `compose_run`, `compose_task_status`, `compose_task_wait`, `compose_task_cancel`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
 | project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute` |
 | registry | `registry_status`, `registry_start`, `registry_stop` |
-| kubernetes | `kubernetes_namespace_list`, `kubernetes_resource_list`, `kubernetes_workspace_services_start` |
+| kubernetes | `kubernetes_namespace_list`, `kubernetes_resource_list`, `kubernetes_workspace_services_start`, `kubernetes_workspace_test_start`, `kubernetes_workspace_test_status`, `kubernetes_workspace_test_cancel`, `kubernetes_workspace_test_logs`, `kubernetes_joint_test_bind`, `kubernetes_joint_test_list`, `kubernetes_joint_test_status` |
 
 ## Docker 行为
 
@@ -67,6 +67,22 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 `kubernetes_workspace_services_start` 接受绝对管理目录 `directory` 与该目录内配置文件的绝对路径列表 `files`，可选 `targetId` 和 `namespaceUid` 核对已知目标与命名空间。配置接受原生 `apps/v1` Deployment 与 `v1` Service，所有对象须指向同一命名空间。清单省略 `metadata.namespace` 时使用当前 kubeconfig context 的命名空间。GCM 为该目录创建或复用工作区命名空间并应用配置。
 
 启动成功返回实际 `target`、带 UID 和归属的 `namespace`，以及本次应用的 `resources`。需要查看实时对象状态时，用返回的目标 ID 和命名空间 UID 调用 `kubernetes_resource_list`。Deployment 的 `ready` 取自当前代的原生 Available 条件。应用多个对象时，已成功的写入会保留，修正配置后可重试。
+
+### 工作区测试
+
+`kubernetes_workspace_test_start` 接受绝对管理目录 `directory`、目录内原生 `batch/v1` Job 清单的绝对路径 `file`，以及可选的 `keep`、`targetId` 和 `namespaceUid`。仅有 Job 的工作区可在清单中明确指定允许关联的既有命名空间。GCM 在提交前登记轮次和归属，并拒绝会自动回收结果的 `ttlSecondsAfterFinished`。上轮仍在运行或状态无法确认时，启动请求会被拒绝。若提交响应丢失，先查询轮次状态。
+
+`kubernetes_workspace_test_status` 接受 `directory` 和可选的 `runId`，省略时读取最近一轮。返回轮次 `id`、状态和当前可读的原生 Pod。能够确认最终 Pod 时返回 `finalPod`。确认未启动时返回 `startupFailed` 和原因，停止状态暂无法确认时保留资源。`kubernetes_workspace_test_logs` 接受 `directory`、`runId` 及可选的 `podUid` 和 `container`，按需返回运行时仍可提供的原生日志。
+
+`kubernetes_workspace_test_cancel` 接受 `directory` 和当前 `runId`。原生挂起会让 Job 控制器终止活动 Pod。GCM 核实停止后才报告 `cancelled` 并处理本轮对象，上一轮结果继续保留。`keep` 保护停止后仍存在的 Job 和已结束的 Pod。
+
+当前轮次回收通过 `cleanupState` 反馈，旧轮通过 `cleanup` 反馈，同轮重试 Pod 通过 `retryPodCleanup` 反馈。`accepted`、`deleting` 和 `gone` 分别表示接受请求、对象仍在删除和原对象已不存在。`nodeResourceState: unverified` 表示节点容器及磁盘状态尚未核实。资源列表将证据不足的终态 Pod 标为 `testRecordState: pendingIdentification`，这些对象继续保留。
+
+### 联测服务
+
+调用 `kubernetes_joint_test_bind` 时提供 `group`、已核实的 `targetId` 和 Service 名称 `service`。工作区成员还需提供 `directory` 和包含该 Service 的 `manifest`。既有共享依赖需提供 `namespace` 和 `namespaceUid`，其原有归属随成员展示。绑定写入 GCM 的本地成员记录。各工作区使用自己的项目配置和连接地址启动服务。
+
+`kubernetes_joint_test_list` 分页列出本地组名。`kubernetes_joint_test_status` 接受 `group` 并读取成员实时状态及原因。成员尚未启动或缺少就绪 EndpointSlice 时显示 `waiting`，全部成员有匹配 Service UID 的就绪端点时显示 `ready`。状态来自 Kubernetes 端点；项目实际连通性由项目测试验证。
 
 当前版本通过 OrbStack 生成的配置、本机回环监听进程和 TLS 身份核实目标，沿用 kubeconfig 当前 context 并直接访问已核实的 API。远程目标、转发监听和缺少本机核实依据的目标返回 `RUNTIME_UNAVAILABLE`。页面和 MCP 共用目标核实和服务入口。
 
