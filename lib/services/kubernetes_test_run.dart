@@ -16,6 +16,8 @@ class KubernetesTestRun {
     this.executed = false,
     this.podUids,
     this.cleanup,
+    this.finalPodUid,
+    this.retryPodCleanup = const {},
   });
 
   static const label = 'io.ghostcontainermanager.test-run';
@@ -33,6 +35,8 @@ class KubernetesTestRun {
   final bool executed;
   final Map<String, String>? podUids;
   final KubernetesTestCleanup? cleanup;
+  final String? finalPodUid;
+  final Map<String, KubernetesTestCleanup> retryPodCleanup;
 
   Map<String, Object?> toWire() => {
     'id': id,
@@ -49,7 +53,15 @@ class KubernetesTestRun {
     'cleanupState': ?cleanup?.name,
   };
 
-  Map<String, Object?> toJson() => {...toWire(), 'podUids': ?podUids};
+  Map<String, Object?> toJson() => {
+    ...toWire(),
+    'podUids': ?podUids,
+    'finalPodUid': ?finalPodUid,
+    if (retryPodCleanup.isNotEmpty)
+      'retryPodCleanup': retryPodCleanup.map(
+        (name, state) => MapEntry(name, state.name),
+      ),
+  };
 
   KubernetesTestRun recordSubmission({
     String? uid,
@@ -58,6 +70,8 @@ class KubernetesTestRun {
     bool executed = false,
     Map<String, String>? podUids,
     KubernetesTestCleanup? cleanup,
+    String? finalPodUid,
+    Map<String, KubernetesTestCleanup> retryPodCleanup = const {},
   }) => KubernetesTestRun(
     id: id,
     workspace: workspace,
@@ -72,6 +86,8 @@ class KubernetesTestRun {
     executed: this.executed || executed,
     podUids: this.podUids ?? podUids,
     cleanup: cleanup ?? this.cleanup,
+    finalPodUid: this.finalPodUid ?? finalPodUid,
+    retryPodCleanup: {...this.retryPodCleanup, ...retryPodCleanup},
   );
 
   factory KubernetesTestRun.fromJson(String id, Object? raw) {
@@ -99,6 +115,9 @@ class KubernetesTestRun {
       final executed = raw['executed'] ?? false;
       final cleanup = raw['cleanupState'];
       final podUids = raw['podUids'];
+      final finalPodUid = raw['finalPodUid'];
+      final retryPodCleanup =
+          raw['retryPodCleanup'] ?? const <String, dynamic>{};
       if (podUids != null &&
           (podUids is! Map<String, dynamic> ||
               podUids.values.any(
@@ -108,6 +127,20 @@ class KubernetesTestRun {
       }
       if (keep is! bool || executed is! bool || (executed && !finished)) {
         throw const FormatException('Invalid Kubernetes test retention');
+      }
+      final identities = (podUids as Map<String, dynamic>?)
+          ?.cast<String, String>();
+      if ((finalPodUid != null &&
+              (finalPodUid is! String ||
+                  identities?.containsValue(finalPodUid) != true)) ||
+          retryPodCleanup is! Map<String, dynamic> ||
+          retryPodCleanup.keys.any(
+            (name) =>
+                identities?[name] == null || identities?[name] == finalPodUid,
+          )) {
+        throw const FormatException(
+          'Invalid Kubernetes test retry Pod tracking',
+        );
       }
       if (uid == null || (uid is String && uid.isNotEmpty && !rejected)) {
         return KubernetesTestRun(
@@ -122,18 +155,21 @@ class KubernetesTestRun {
           finished: finished,
           keep: keep,
           executed: executed,
-          podUids: (podUids as Map<String, dynamic>?)?.cast<String, String>(),
-          cleanup: cleanup == null
-              ? null
-              : KubernetesTestCleanup.values
-                        .where((state) => state.name == cleanup)
-                        .firstOrNull ??
-                    (throw const FormatException(
-                      'Invalid Kubernetes test cleanup state',
-                    )),
+          podUids: identities,
+          cleanup: cleanup == null ? null : _cleanupState(cleanup),
+          finalPodUid: finalPodUid as String?,
+          retryPodCleanup: retryPodCleanup.map(
+            (name, state) => MapEntry(name, _cleanupState(state)),
+          ),
         );
       }
     }
     throw const FormatException('Invalid Kubernetes test run identity');
   }
+
+  static KubernetesTestCleanup _cleanupState(Object? value) =>
+      KubernetesTestCleanup.values
+          .where((state) => state.name == value)
+          .firstOrNull ??
+      (throw const FormatException('Invalid Kubernetes test cleanup state'));
 }

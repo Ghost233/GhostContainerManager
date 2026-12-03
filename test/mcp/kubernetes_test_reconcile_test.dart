@@ -229,8 +229,16 @@ spec:
       expect(composeRuns, 1);
       expect(cluster.jobs, hasLength(2));
       cluster.deferDeletion = firstJob;
-      cluster.finishWithPod(next['jobName'] as String, failed: true);
+      final nextJob = next['jobName'] as String;
+      cluster.finishWithPod(nextJob, failed: true, podName: 'zz-first-attempt');
+      cluster.jobs[nextJob]!['status'] = {'active': 1, 'failed': 1};
       final failedQuery = {'directory': args['directory'], 'runId': next['id']};
+      final running = await call(thirdApp.client, status, failedQuery);
+      expect(running['state'], 'running');
+      expect(running['pods'], [containsPair('uid', 'zz-first-attempt')]);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(cluster.pods, contains('zz-first-attempt'));
+      cluster.finishWithPod(nextJob, failed: true);
       Future<Map<String, dynamic>> awaitCleanup(
         Map<String, Object?> query,
         Object? id,
@@ -255,6 +263,8 @@ spec:
       final failed = await awaitCleanup(failedQuery, first['id'], 'gone');
       expect(failed['state'], 'failed');
       expect(failed['finalPod']['uid'], 'pod-job-2');
+      expect(cluster.pods, isNot(contains('zz-first-attempt')));
+      expect(failed['retryPodCleanup'], {'zz-first-attempt': 'gone'});
       expect(cluster.jobs.keys, [next['jobName']]);
       expect(composeRuns, 1);
       expect(composeRemovals, 0);
@@ -288,6 +298,74 @@ spec:
         'replacement-job',
       );
       expect(cluster.jobs.containsKey(unstarted['jobName']), isTrue);
+
+      final ambiguous = await call(thirdApp.client, start, args);
+      final ambiguousJob = ambiguous['jobName'] as String;
+      cluster.finishWithPod(ambiguousJob, failed: true, podName: 'ambiguous');
+      cluster.finishWithPod(ambiguousJob, failed: true);
+      cluster.pods['ambiguous']!['metadata']['creationTimestamp'] =
+          cluster.pods['pod-job-5']!['metadata']['creationTimestamp'];
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      final ambiguousStatus = await call(thirdApp.client, status, {
+        'directory': args['directory'],
+        'runId': ambiguous['id'],
+      });
+      expect(ambiguousStatus['state'], 'failed');
+      expect(ambiguousStatus['pods'], hasLength(2));
+      expect(ambiguousStatus['finalPod'], isNull);
+      expect(cluster.pods, contains('ambiguous'));
+
+      final kept = await call(thirdApp.client, start, {...args, 'keep': true});
+      final keptJob = kept['jobName'] as String;
+      cluster.finishWithPod(keptJob, failed: true, podName: 'kept-retry');
+      cluster.finishWithPod(keptJob, failed: false);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      final keptStatus = await call(thirdApp.client, status, {
+        'directory': args['directory'],
+        'runId': kept['id'],
+      });
+      expect(keptStatus['state'], 'succeeded');
+      expect(keptStatus['finalPod']['uid'], 'pod-job-6');
+      expect(keptStatus['pods'], hasLength(2));
+      expect(cluster.pods, contains('kept-retry'));
+      expect(cluster.pods, contains('ambiguous'));
+
+      final missing = await call(thirdApp.client, start, args);
+      final missingJob = missing['jobName'] as String;
+      cluster.finishWithPod(missingJob, failed: true, podName: 'missing-first');
+      cluster.finishWithPod(missingJob, failed: true);
+      cluster.pods.remove('pod-job-7');
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      final incomplete = await call(thirdApp.client, status, {
+        'directory': args['directory'],
+        'runId': missing['id'],
+      });
+      expect(incomplete['state'], 'failed');
+      expect(incomplete['finalPod'], isNull);
+      expect(cluster.pods, contains('missing-first'));
+
+      final referenced = await call(thirdApp.client, start, args);
+      final referencedJob = referenced['jobName'] as String;
+      cluster.finishWithPod(referencedJob, failed: true, podName: 'referenced');
+      cluster.finishWithPod(referencedJob, failed: false);
+      cluster.pods['referenced']!['metadata']['labels'] = {
+        ...cluster.pods['referenced']!['metadata']['labels']
+            as Map<String, dynamic>,
+        'app': 'protected-service',
+      };
+      cluster.services.add({
+        'spec': {
+          'selector': {'app': 'protected-service'},
+        },
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      final protected = await call(thirdApp.client, status, {
+        'directory': args['directory'],
+        'runId': referenced['id'],
+      });
+      expect(protected['retryPodCleanup'], {'referenced': 'protected'});
+      expect(protected['finalPod']['uid'], 'pod-job-8');
+      expect(cluster.pods, contains('referenced'));
     },
   );
 }
@@ -297,22 +375,21 @@ const _timeout = GcmException(GcmErrorCode.timeout, 'synthetic timeout');
 class _Cluster implements KubernetesWriteSession, KubernetesTestDeleteSession {
   final jobs = <String, Map<String, dynamic>>{};
   final pods = <String, Map<String, dynamic>>{};
+  final services = <Map<String, dynamic>>[];
   String? deferDeletion;
 
-  void finishWithPod(String name, {required bool failed}) {
+  void finishWithPod(String name, {required bool failed, String? podName}) {
     final job = jobs[name]!;
     final uid = job['metadata']['uid'];
-    final podUid = 'pod-$uid';
-    job['status'] = {
-      'conditions': [
-        {'type': failed ? 'Failed' : 'Complete', 'status': 'True'},
-      ],
-    };
+    final podUid = podName ?? 'pod-$uid';
     pods[podUid] = {
       'metadata': {
         'namespace': 'workspace',
         'name': podUid,
         'uid': podUid,
+        'creationTimestamp': podName == null
+            ? '2026-12-03T00:00:10Z'
+            : '2026-12-03T00:00:00Z',
         'labels': job['metadata']['labels'],
         'ownerReferences': [
           {
@@ -346,6 +423,19 @@ class _Cluster implements KubernetesWriteSession, KubernetesTestDeleteSession {
           },
         ],
       },
+    };
+    job['status'] = {
+      'failed': pods.values
+          .where(
+            (pod) =>
+                pod['metadata']['ownerReferences'][0]['uid'] == uid &&
+                pod['status']['phase'] == 'Failed',
+          )
+          .length,
+      'succeeded': failed ? 0 : 1,
+      'conditions': [
+        {'type': failed ? 'Failed' : 'Complete', 'status': 'True'},
+      ],
     };
   }
 
@@ -390,7 +480,7 @@ class _Cluster implements KubernetesWriteSession, KubernetesTestDeleteSession {
             (throw const GcmException(GcmErrorCode.notFound, 'missing Pod')),
       '/api/v1/namespaces/workspace/services' => {
         'metadata': <String, dynamic>{},
-        'items': <dynamic>[],
+        'items': services,
       },
       _ when uri.path.startsWith('/apis/batch/v1/namespaces/workspace/jobs/') =>
         jobReadError != null

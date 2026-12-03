@@ -170,6 +170,8 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
                 SelectableText(
                   '${item.jobName} · ${_cleanupLabel(item.state)}',
                 ),
+              for (final item in status.retryPodCleanup.entries)
+                SelectableText('${item.key} · ${_cleanupLabel(item.value)}'),
               if (status.pods.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 _field(_container, '日志容器', hint: '单容器 Pod 可留空'),

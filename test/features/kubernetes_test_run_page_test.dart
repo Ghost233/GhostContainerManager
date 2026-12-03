@@ -101,14 +101,22 @@ spec:
       await finish(() => tester.tap(find.text('运行')), errorText('状态暂无法确认'));
       await finish(() => tester.tap(find.text('查看状态')), find.text('状态暂无法确认'));
       session.disconnected = false;
+      session.retried = true;
+      await finish(
+        () => tester.tap(find.text('查看状态')),
+        find.text('old-attempt'),
+      );
+      expect(find.text('运行中'), findsOneWidget);
+      expect(find.text('最终 Pod · Failed'), findsNothing);
 
       session.complete = true;
       await finish(
         () => tester.tap(find.text('查看状态')),
         find.text('最终 Pod · Succeeded'),
       );
+      expect(find.text('old-attempt'), findsOneWidget);
       expect(session.logReads, 0);
-      final viewLogs = find.text('查看日志');
+      final viewLogs = find.text('查看日志').last;
       await tester.ensureVisible(viewLogs);
       await tester.pumpAndSettle();
       await finish(() => tester.tap(viewLogs), find.text('fixture stdout'));
@@ -123,6 +131,7 @@ spec:
 class _Session implements KubernetesWriteSession, KubernetesLogSession {
   Map<String, dynamic>? submitted;
   bool complete = false;
+  bool retried = false;
   bool disconnected = false;
   int logReads = 0;
 
@@ -158,6 +167,7 @@ class _Session implements KubernetesWriteSession, KubernetesLogSession {
     'metadata': {
       'namespace': defaultNamespace,
       'name': 'test-attempt',
+      'creationTimestamp': '2026-12-03T00:00:02Z',
       'uid': 'pod-uid',
       'ownerReferences': [
         {
@@ -172,6 +182,16 @@ class _Session implements KubernetesWriteSession, KubernetesLogSession {
     'status': {'phase': 'Succeeded'},
   };
 
+  Map<String, dynamic> get retry => {
+    'metadata': {
+      ...pod['metadata'] as Map<String, dynamic>,
+      'name': 'old-attempt',
+      'uid': 'old-uid',
+      'creationTimestamp': '2026-12-03T00:00:01Z',
+    },
+    'status': {'phase': 'Failed'},
+  };
+
   @override
   Future<Map<String, dynamic>> get(String path) async {
     final uri = Uri.parse(path);
@@ -183,7 +203,7 @@ class _Session implements KubernetesWriteSession, KubernetesLogSession {
       '/api/v1/namespaces/workspace' => namespace,
       '/api/v1/namespaces/workspace/pods' => {
         'metadata': <String, dynamic>{},
-        'items': [if (complete) pod],
+        'items': [if (retried) retry, if (complete) pod],
       },
       '/api/v1/namespaces/workspace/pods/test-attempt' => pod,
       _ when uri.path.startsWith('/apis/batch/v1/namespaces/workspace/jobs/') =>
