@@ -249,6 +249,7 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
     KubernetesTestState.running => '运行中',
     KubernetesTestState.succeeded => '测试成功',
     KubernetesTestState.failed => '测试失败',
+    KubernetesTestState.startupFailed => '测试启动失败',
     KubernetesTestState.rejected => '提交被拒绝',
     KubernetesTestState.unavailable => '状态暂无法确认',
   };

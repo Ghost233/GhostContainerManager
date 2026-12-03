@@ -74,7 +74,21 @@ extension KubernetesTestRetention on KubernetesService {
     KubernetesTestRun current,
     List<KubernetesTestRun> runs,
   ) async {
-    final observed = await _observeTestJob(session, registry, current);
+    final observed = current.startupFailure == null
+        ? await _observeTestJob(session, registry, current)
+        : KubernetesWorkspaceTests._startupFailedStatus(current);
+    if (observed.run.startupFailure != null || observed._failedJob != null) {
+      final startup = await _reclaimStartupFailure(
+        session,
+        registry,
+        observed.run,
+        failedJob: observed._failedJob,
+      );
+      if (startup != null) {
+        return startup == KubernetesTestCleanup.accepted ||
+            startup == KubernetesTestCleanup.deleting;
+      }
+    }
     if (observed.state != KubernetesTestState.succeeded &&
         observed.state != KubernetesTestState.failed) {
       return true;
@@ -87,10 +101,11 @@ extension KubernetesTestRetention on KubernetesService {
       observed._nativeFailedPods,
     );
     if (result == null) return true;
-    if (result.pod.terminating ||
-        !_retirablePod(result, observed.run) ||
-        !_testProgramExecuted(result.raw)) {
+    if (result.pod.terminating || !_retirablePod(result, observed.run)) {
       return false;
+    }
+    if (!_testProgramExecuted(result.raw)) {
+      return observed.state == KubernetesTestState.failed;
     }
     if (current.podUids case final known?) {
       if (known[result.pod.name] != result.pod.uid) return false;
@@ -128,6 +143,21 @@ extension KubernetesTestRetention on KubernetesService {
           older.jobUid == null) {
         continue;
       }
+      if (older.startupFailure != null) {
+        if (older.cleanup == KubernetesTestCleanup.accepted ||
+            older.cleanup == KubernetesTestCleanup.deleting ||
+            older.cleanup == KubernetesTestCleanup.unavailable) {
+          final outcome = await _reclaimStartupFailure(
+            session,
+            registry,
+            older,
+          );
+          pending |=
+              outcome == KubernetesTestCleanup.accepted ||
+              outcome == KubernetesTestCleanup.deleting;
+        }
+        continue;
+      }
       if (!older.keep &&
           !await _verifyRetentionResult(
             session,
@@ -146,6 +176,153 @@ extension KubernetesTestRetention on KubernetesService {
           state == KubernetesTestCleanup.deleting;
     }
     return pending;
+  }
+
+  Future<KubernetesTestCleanup?> _reclaimStartupFailure(
+    KubernetesTestDeleteSession session,
+    DirectoryRegistry registry,
+    KubernetesTestRun run, {
+    Map<String, dynamic>? failedJob,
+  }) async {
+    if (run.startupFailure == null) {
+      if (failedJob == null) return null;
+      final attempts = await _testPods(session, run, all: true);
+      final reason = _startupFailure(run, failedJob, attempts);
+      if (reason == null) return null;
+      await _verifyRetentionNamespace(session, registry, run);
+      run = await registry.recordKubernetesTestSubmission(
+        run.id,
+        startupFailure: reason,
+        podUids: _podIdentities(attempts),
+        cleanup: run.keep
+            ? KubernetesTestCleanup.protected
+            : KubernetesTestCleanup.unavailable,
+      );
+    }
+    final state = run.keep
+        ? KubernetesTestCleanup.protected
+        : await _retireTestRun(session, registry, run);
+    await registry.recordKubernetesTestSubmission(run.id, cleanup: state);
+    return state;
+  }
+
+  static bool _failedStartupJob(
+    KubernetesTestRun run,
+    Map<String, dynamic> job,
+  ) {
+    final status = _object(job['status'] ?? const <String, dynamic>{});
+    final spec = _object(job['spec']);
+    final uncounted = _object(
+      status['uncountedTerminatedPods'] ?? const <String, dynamic>{},
+    );
+    return !run.executed &&
+        _terminalJob(run, job) == KubernetesTestState.failed &&
+        (spec['managedBy'] ?? 'kubernetes.io/job-controller') ==
+            'kubernetes.io/job-controller' &&
+        (status['active'] ?? 0) == 0 &&
+        (status['terminating'] ?? 0) == 0 &&
+        (status['succeeded'] ?? 0) == 0 &&
+        uncounted.values.every((value) => _array(value).isEmpty);
+  }
+
+  static String? _startupFailure(
+    KubernetesTestRun run,
+    Map<String, dynamic> job,
+    List<_TestAttempt> attempts,
+  ) {
+    if (!_failedStartupJob(run, job) ||
+        attempts.isEmpty ||
+        attempts.length != _object(job['status'])['failed']) {
+      return null;
+    }
+    final reasons = <String>{};
+    for (final attempt in attempts) {
+      final reason = _neverStartedReason(attempt.raw);
+      if (attempt.pod.phase != 'Failed' ||
+          attempt.pod.terminating ||
+          reason == null) {
+        return null;
+      }
+      reasons.add(reason);
+    }
+    final condition = _array(_object(job['status'])['conditions'])
+        .map(_object)
+        .firstWhere(
+          (entry) => entry['type'] == 'Failed' && entry['status'] == 'True',
+        );
+    return [?_diagnostic(condition), ...reasons].join('\n');
+  }
+
+  static String? _neverStartedReason(Map<String, dynamic> pod) {
+    final spec = _object(pod['spec'] ?? const <String, dynamic>{});
+    final status = _object(pod['status']);
+    final containers = _array(spec['containers'] ?? const []);
+    final statuses = _array(status['containerStatuses'] ?? const [])
+        .map(_object)
+        .toList();
+    if (containers.isEmpty || statuses.length != containers.length) return null;
+    final reasons = <String>{};
+    for (final entry in containers) {
+      final name = _text(_object(entry)['name']);
+      final container = statuses
+          .where((entry) => entry['name'] == name)
+          .singleOrNull;
+      if (container == null ||
+          container['restartCount'] != 0 ||
+          container['started'] == true ||
+          _object(container['lastState'] ?? const <String, dynamic>{})
+              .isNotEmpty) {
+        return null;
+      }
+      final state = _object(container['state']);
+      if (state.length != 1) return null;
+      final reason = switch (state) {
+        {'waiting': final Map<String, dynamic> waiting}
+            when _optionalText(container['containerID']) == null =>
+          switch (waiting['reason']) {
+            'ErrImagePull' ||
+            'ImagePullBackOff' ||
+            'ErrImageNeverPull' ||
+            'CreateContainerConfigError' ||
+            'CreateContainerError' ||
+            'InvalidImageName' => _diagnostic(waiting),
+            'PodInitializing' => _failedInitReason(status),
+            _ => null,
+          },
+        {'terminated': final Map<String, dynamic> termination}
+            when termination['reason'] == 'StartError' &&
+                (termination['startedAt'] == null ||
+                    termination['startedAt'] == '0001-01-01T00:00:00Z') =>
+          _diagnostic(termination),
+        _ => null,
+      };
+      if (reason == null) return null;
+      reasons.add('$name: $reason');
+    }
+    return reasons.join('\n');
+  }
+
+  static String? _failedInitReason(Map<String, dynamic> status) {
+    for (final item in _array(status['initContainerStatuses'] ?? const [])) {
+      final container = _object(item);
+      final state = _object(container['state']);
+      if (state['terminated'] case final Map<String, dynamic> terminated
+          when terminated['exitCode'] is int && terminated['exitCode'] != 0) {
+        return [
+          '初始化容器 ${_text(container['name'])}（退出码 ${terminated['exitCode']}）',
+          ?_diagnostic(terminated),
+        ].join(' · ');
+      }
+    }
+    return null;
+  }
+
+  static String? _diagnostic(Map<String, dynamic> status) {
+    final parts = [
+      ?_optionalText(status['reason']),
+      ?_optionalText(status['message']),
+    ];
+    return parts.isEmpty ? null : parts.join(' · ');
   }
 
   static bool _testProgramExecuted(Map<String, dynamic> pod) {
@@ -323,22 +500,25 @@ extension KubernetesTestRetention on KubernetesService {
             return KubernetesTestCleanup.deleting;
           }
           final state = job == null ? null : _terminalJob(run, job);
-          if (job != null && state == null) {
+          final startup = run.startupFailure != null;
+          if (job != null &&
+              (state == null || (startup && !_failedStartupJob(run, job)))) {
             return KubernetesTestCleanup.protected;
           }
           final attempts = await _testPods(
             session,
             run,
             all: true,
-            includeRecordedOrphans: job == null,
+            includeRecordedOrphans: job == null || startup,
           );
           // A deleted Job cannot establish a test result. An orphan can only
           // be reclaimed using the execution and Pod identities already recorded.
           if (job == null && attempts.isEmpty) {
             return KubernetesTestCleanup.gone;
           }
+          if (startup && job == null) return KubernetesTestCleanup.protected;
           var known = run.podUids;
-          if (!run.executed) {
+          if (!run.executed && !startup) {
             if (job == null || state == null) {
               return KubernetesTestCleanup.protected;
             }
@@ -368,6 +548,7 @@ extension KubernetesTestRetention on KubernetesService {
               attempts.any(
                 (entry) =>
                     known![entry.pod.name] != entry.pod.uid ||
+                    (startup && _neverStartedReason(entry.raw) == null) ||
                     !_retirablePod(entry, run, allowOrphan: job == null),
               )) {
             return KubernetesTestCleanup.protected;
@@ -382,7 +563,21 @@ extension KubernetesTestRetention on KubernetesService {
               attempt.pod,
               allowOrphan: job == null,
             );
-            if (pod != null) candidates[path] = pod;
+            if (pod != null) {
+              if (startup && _neverStartedReason(pod) == null) {
+                return KubernetesTestCleanup.protected;
+              }
+              candidates[path] = pod;
+            }
+          }
+          if (startup && candidates.isNotEmpty) {
+            final latest = await KubernetesService._getIfPresent(
+              session,
+              jobPath,
+            );
+            if (latest == null || !_failedStartupJob(run, latest)) {
+              return KubernetesTestCleanup.protected;
+            }
           }
           for (final candidate in candidates.entries) {
             final outcome = await _deleteTestObject(
@@ -401,17 +596,33 @@ extension KubernetesTestRetention on KubernetesService {
           );
           if (current == null ||
               _object(current['metadata'])['uid'] != run.jobUid) {
-            return KubernetesTestCleanup.gone;
+            return startup &&
+                    (await _testPods(
+                      session,
+                      run,
+                      all: true,
+                      includeRecordedOrphans: true,
+                    )).isNotEmpty
+                ? KubernetesTestCleanup.protected
+                : KubernetesTestCleanup.gone;
           }
           if (_terminalJob(run, current) == null ||
-              (await _testPods(session, run, all: true)).isNotEmpty) {
+              (startup && !_failedStartupJob(run, current)) ||
+              (await _testPods(
+                session,
+                run,
+                all: true,
+                includeRecordedOrphans: startup,
+              )).isNotEmpty) {
             return KubernetesTestCleanup.protected;
           }
           return _deleteTestObject(session, registry, run, jobPath, current);
         },
       );
-    } on GcmException {
-      return KubernetesTestCleanup.unavailable;
+    } on GcmException catch (error) {
+      return run.startupFailure != null && error.code == GcmErrorCode.conflict
+          ? KubernetesTestCleanup.protected
+          : KubernetesTestCleanup.unavailable;
     } on FormatException {
       return KubernetesTestCleanup.unavailable;
     }

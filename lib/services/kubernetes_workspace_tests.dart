@@ -6,6 +6,7 @@ enum KubernetesTestState {
   running,
   succeeded,
   failed,
+  startupFailed,
   rejected,
   unavailable,
 }
@@ -20,6 +21,7 @@ class KubernetesTestStatus {
     this.cleanup = const [],
     this.retryPodCleanup = const {},
     this._nativeFailedPods,
+    this._failedJob,
   });
 
   final KubernetesTestRun run;
@@ -31,6 +33,7 @@ class KubernetesTestStatus {
   cleanup;
   final Map<String, KubernetesTestCleanup> retryPodCleanup;
   final int? _nativeFailedPods;
+  final Map<String, dynamic>? _failedJob;
 
   bool get hasCleanupFeedback =>
       run.cleanup != null || retryPodCleanup.isNotEmpty || cleanup.isNotEmpty;
@@ -262,11 +265,9 @@ extension KubernetesWorkspaceTests on KubernetesService {
     try {
       return await _read((session) => _testStatus(session, registry, run));
     } on GcmException catch (error) {
-      return KubernetesTestStatus(
-        run,
-        KubernetesTestState.unavailable,
-        reason: '$_unconfirmedState ${error.message}',
-      );
+      return _testStatusUnavailable(run, error.message);
+    } on FormatException {
+      return _testStatusUnavailable(run, '无法解析原生测试状态。');
     }
   }
 
@@ -357,6 +358,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
       '${_jobCollection(run)}/${run.jobName}',
     );
     if (raw == null) {
+      if (run.startupFailure != null) return _startupFailedStatus(run);
       return run.jobUid == null
           ? _submissionUnknown(run)
           : KubernetesTestStatus(
@@ -369,8 +371,12 @@ extension KubernetesWorkspaceTests on KubernetesService {
     }
     final job = _checkedJob(run, raw);
     final native = _object(raw['status'] ?? <String, dynamic>{});
-    final completed = KubernetesService._condition(native, 'Complete') == true;
-    final failed = KubernetesService._condition(native, 'Failed') == true;
+    final stopped =
+        (native['active'] ?? 0) == 0 && (native['terminating'] ?? 0) == 0;
+    final completed =
+        stopped && KubernetesService._condition(native, 'Complete') == true;
+    final failed =
+        stopped && KubernetesService._condition(native, 'Failed') == true;
     await _verifyTestNamespace(session, registry, run);
     final recorded = await registry.recordKubernetesTestSubmission(
       run.id,
@@ -387,6 +393,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
       nativeFailedPods: native['failed'] is int
           ? native['failed'] as int
           : null,
+      failedJob: failed ? raw : null,
     );
   }
 
@@ -401,9 +408,43 @@ extension KubernetesWorkspaceTests on KubernetesService {
         observed.state != KubernetesTestState.failed) {
       return observed;
     }
-    final attempts = await _testPods(session, observed.run);
+    final attempts = await _testPods(
+      session,
+      observed.run,
+      all: observed.state == KubernetesTestState.failed,
+    );
     final pods = attempts.map((entry) => entry.pod).toList();
     await _verifyTestNamespace(session, registry, run);
+    if (observed.run.startupFailure != null) {
+      return _startupFailedStatus(observed.run, pods: pods);
+    }
+    if (observed._failedJob case final job?) {
+      final reason = KubernetesTestRetention._startupFailure(
+        observed.run,
+        job,
+        attempts,
+      );
+      if (reason != null) {
+        return KubernetesTestStatus(
+          observed.run,
+          KubernetesTestState.startupFailed,
+          pods: pods,
+          reason: reason,
+        );
+      }
+      if (!observed.run.executed &&
+          !attempts.any(
+            (attempt) =>
+                KubernetesTestRetention._testProgramExecuted(attempt.raw),
+          )) {
+        return KubernetesTestStatus(
+          observed.run,
+          KubernetesTestState.unavailable,
+          pods: pods,
+          reason: '$_unconfirmedState Job 已结束，测试程序的启动情况仍待核实。',
+        );
+      }
+    }
     final result = _finalAttempt(
       observed.state,
       attempts,
@@ -477,6 +518,28 @@ extension KubernetesWorkspaceTests on KubernetesService {
         return timestamp == 0 ? a.pod.name.compareTo(b.pod.name) : timestamp;
       });
   }
+
+  static KubernetesTestStatus _startupFailedStatus(
+    KubernetesTestRun run, {
+    List<KubernetesResource> pods = const [],
+    String? reason,
+  }) => KubernetesTestStatus(
+    run,
+    KubernetesTestState.startupFailed,
+    pods: pods,
+    reason: [run.startupFailure!, ?reason].join('\n'),
+  );
+
+  static KubernetesTestStatus _testStatusUnavailable(
+    KubernetesTestRun run,
+    String reason,
+  ) => run.startupFailure != null
+      ? _startupFailedStatus(run, reason: reason)
+      : KubernetesTestStatus(
+          run,
+          KubernetesTestState.unavailable,
+          reason: '$_unconfirmedState $reason',
+        );
 
   static _TestAttempt? _finalAttempt(
     KubernetesTestState state,

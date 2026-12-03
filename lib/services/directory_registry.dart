@@ -583,6 +583,7 @@ class DirectoryRegistry {
     bool rejected = false,
     bool finished = false,
     bool executed = false,
+    String? startupFailure,
     Map<String, String>? podUids,
     KubernetesTestCleanup? cleanup,
     String? finalPodUid,
@@ -591,6 +592,8 @@ class DirectoryRegistry {
     final data = await _read();
     final run = data.testRuns[id]!;
     if ((run.jobUid != null && uid != null && run.jobUid != uid) ||
+        (run.startupFailure != null && executed) ||
+        (startupFailure != null && run.executed) ||
         (rejected && run.jobUid != null) ||
         (run.rejected && uid != null) ||
         (run.finalPodUid != null &&
@@ -605,6 +608,7 @@ class DirectoryRegistry {
         (!rejected || run.rejected) &&
         (!finished || run.finished) &&
         (!executed || run.executed) &&
+        (startupFailure == null || run.startupFailure != null) &&
         (podUids == null || run.podUids != null) &&
         (finalPodUid == null || finalPodUid == run.finalPodUid) &&
         retryPodCleanup.entries.every(
@@ -618,6 +622,7 @@ class DirectoryRegistry {
       rejected: run.rejected || rejected,
       finished: run.finished || finished,
       executed: executed,
+      startupFailure: startupFailure,
       podUids: podUids,
       cleanup: cleanup,
       finalPodUid: finalPodUid,

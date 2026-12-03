@@ -1974,7 +1974,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'kubernetes_workspace_test_status',
     domain: 'kubernetes',
     title: 'Get Local Kubernetes Workspace Test Status',
-    description: '读取工作区测试轮次的 Job 状态、原生 Pod 和最终测试 Pod。省略轮次 ID 时查看最近一轮。',
+    description: '读取工作区测试轮次的 Job 状态、原生 Pod 和最终测试 Pod。已确认的启动失败同时提供原因和本轮回收状态。省略轮次 ID 时查看最近一轮。',
     inputSchema: const JsonObject(
       properties: {
         'directory': JsonString(description: '绝对管理目录', minLength: 1),
@@ -2026,12 +2026,12 @@ const _kubernetesTestOutput = JsonObject(
     'finished': JsonBoolean(),
     'keep': JsonBoolean(),
     'executed': JsonBoolean(),
-    'cleanupState': JsonString(),
+    'cleanupState': JsonString(description: '本轮对象的 Kubernetes API 回收状态'),
     'cleanup': JsonArray(items: JsonObject()),
     'nodeResourceState': JsonString(
       description: '回收反馈仅反映 Kubernetes API。unverified 表示节点容器和磁盘状态未核实。',
     ),
-    'state': JsonString(),
+    'state': JsonString(description: 'startupFailed 表示 Job 已终止且已证实测试程序未启动。'),
     'pods': JsonArray(items: JsonObject()),
     'finalPod': JsonObject(),
     'reason': JsonString(),
