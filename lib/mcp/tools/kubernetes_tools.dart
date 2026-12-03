@@ -90,6 +90,60 @@ void registerKubernetesTools(
   );
   registerCatalogTool(
     registrar,
+    'kubernetes_joint_test_bind',
+    callback: (args, _) => guardToolCall(() async {
+      final group = await service.bindJointTestMember(
+        group: args['group'] as String,
+        targetId: args['targetId'] as String,
+        service: args['service'] as String,
+        directory: args['directory'] as String?,
+        manifest: args['manifest'] as String?,
+        namespace: args['namespace'] as String?,
+        namespaceUid: args['namespaceUid'] as String?,
+      );
+      return (
+        data: <String, Object?>{'group': group.name, ...group.toJson()},
+        summary: '联测组 ${group.name} 已绑定 ${group.members.length} 个成员。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_joint_test_list',
+    callback: (args, _) => guardToolCall(() async {
+      final result = await service.listJointTestGroups();
+      final page = listPageArguments(args);
+      final slice = listPageSlice(
+        result,
+        limit: page.limit,
+        offset: page.offset,
+      );
+      return (
+        data: <String, Object?>{
+          'groups': slice,
+          ...listPageEnvelope(
+            total: result.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary: '共 ${result.length} 个联测组，本页 ${slice.length} 个。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_joint_test_status',
+    callback: (args, _) => guardToolCall(() async {
+      final status = await service.jointTestStatus(args['group'] as String);
+      return (
+        data: status.toWire(),
+        summary: '联测组 ${status.group.name} · ${status.ready ? '就绪' : '等待'}。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
     'kubernetes_workspace_test_start',
     callback: (args, _) => guardToolCall(() async {
       final status = await service.startWorkspaceTest(

@@ -5,6 +5,7 @@ import '../../services/kubernetes_service.dart';
 import '../../ui/colors.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart';
+import 'kubernetes_joint_test_dialog.dart';
 import 'kubernetes_test_dialog.dart';
 
 class KubernetesPage extends StatefulWidget {
@@ -173,6 +174,22 @@ class _KubernetesPageState extends State<KubernetesPage> {
                           child: const Text('运行工作区测试'),
                         ),
                       ),
+                  IconButton(
+                    tooltip: '联测组',
+                    onPressed:
+                        !_loading && widget.service.canStartWorkspaceServices
+                        ? () => showDialog<void>(
+                            context: context,
+                            builder: (_) => KubernetesJointTestDialog(
+                              service: widget.service,
+                              target: target,
+                              namespaces: _namespaces,
+                              workspace: selected?.ownership.workspacePath,
+                            ),
+                          )
+                        : null,
+                    icon: const Icon(Icons.group_work_outlined),
+                  ),
                   IconButton(
                     tooltip: '刷新',
                     onPressed: _loading ? null : _refresh,

@@ -1949,6 +1949,91 @@ final List<ToolCatalogEntry> kToolCatalog = [
     ),
   ),
   ToolCatalogEntry(
+    name: 'kubernetes_joint_test_bind',
+    domain: 'kubernetes',
+    title: 'Bind Local Kubernetes Joint Test Member',
+    description:
+        '将工作区清单中的 Service 或指定命名空间的既有共享依赖显式绑定到联测组。首次绑定创建组。只保存成员记录，工作区可以随后启动服务。',
+    inputSchema: const JsonObject(
+      properties: {
+        'group': _jointTestGroupName,
+        'targetId': JsonString(description: '当前已核实的目标 ID', minLength: 1),
+        'service': JsonString(
+          description: 'Service 名称',
+          minLength: 1,
+          maxLength: 63,
+        ),
+        'directory': JsonString(description: '工作区管理目录绝对路径', minLength: 1),
+        'manifest': JsonString(
+          description: '工作区内包含该 Service 的项目清单绝对路径',
+          minLength: 1,
+        ),
+        'namespace': JsonString(
+          description: '共享依赖的既有命名空间',
+          minLength: 1,
+          maxLength: 63,
+        ),
+        'namespaceUid': JsonString(
+          description: '共享依赖命名空间的预期 UID',
+          minLength: 1,
+        ),
+      },
+      required: ['group', 'targetId', 'service'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {
+        'group': _jointTestGroupName,
+        'targetId': JsonString(),
+        'members': JsonArray(items: JsonObject()),
+      },
+      required: ['group', 'targetId', 'members'],
+    ),
+    annotations: _annotations(
+      'Bind Local Kubernetes Joint Test Member',
+      idempotent: true,
+    ),
+  ),
+  ToolCatalogEntry(
+    name: 'kubernetes_joint_test_list',
+    domain: 'kubernetes',
+    title: 'List Local Kubernetes Joint Tests',
+    description: '按名称列出本机 GCM 保存的联测组。使用联测状态工具读取成员实时状态。',
+    inputSchema: const JsonObject(
+      properties: _listPageInputProperties,
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {
+        'groups': JsonArray(items: _jointTestGroupName),
+        ..._listPageOutputProperties,
+      },
+      required: ['groups', ..._listPageRequired],
+    ),
+    annotations: _readOnly('List Local Kubernetes Joint Tests'),
+  ),
+  ToolCatalogEntry(
+    name: 'kubernetes_joint_test_status',
+    domain: 'kubernetes',
+    title: 'Get Local Kubernetes Joint Test Status',
+    description: '检查联测组绑定的命名空间、Service 及其 EndpointSlice 就绪状态。返回每个成员的状态与原因。',
+    inputSchema: const JsonObject(
+      properties: {'group': _jointTestGroupName},
+      required: ['group'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {
+        'group': _jointTestGroupName,
+        'targetId': JsonString(),
+        'state': JsonString(enumValues: ['waiting', 'ready']),
+        'members': JsonArray(items: JsonObject()),
+      },
+      required: ['group', 'targetId', 'state', 'members'],
+    ),
+    annotations: _readOnly('Get Local Kubernetes Joint Test Status'),
+  ),
+  ToolCatalogEntry(
     name: 'kubernetes_workspace_test_start',
     domain: 'kubernetes',
     title: 'Start Local Kubernetes Workspace Test',
@@ -2032,6 +2117,12 @@ final List<ToolCatalogEntry> kToolCatalog = [
     ),
   ),
 ];
+
+const _jointTestGroupName = JsonString(
+  description: '联测组名称',
+  minLength: 1,
+  maxLength: 80,
+);
 
 const _kubernetesTestOutput = JsonObject(
   properties: {
