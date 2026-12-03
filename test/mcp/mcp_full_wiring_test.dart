@@ -472,6 +472,16 @@ void main() {
       );
       expect(byName['web-pod']['ready'], true);
       expect(byName['test-pod']['phase'], 'Succeeded');
+      expect(byName['web-pod']['testRecordState'], isNull);
+      expect(byName['test-pod']['testRecordState'], 'pendingIdentification');
+      expect(
+        byName['replacement-orphan']['testRecordState'],
+        'pendingIdentification',
+      );
+      expect(
+        byName['older-replica-pod']['testRecordState'],
+        'pendingIdentification',
+      );
       expect(
         byName['test-pod']['ownerReferences'].single['uid'],
         byName['tests']['uid'],

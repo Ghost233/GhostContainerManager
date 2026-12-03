@@ -172,6 +172,7 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
                 ),
               for (final item in status.retryPodCleanup.entries)
                 SelectableText('${item.key} · ${_cleanupLabel(item.value)}'),
+              if (status.hasCleanupFeedback) const Text('节点容器和磁盘状态未核实。'),
               if (status.pods.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 _field(_container, '日志容器', hint: '单容器 Pod 可留空'),

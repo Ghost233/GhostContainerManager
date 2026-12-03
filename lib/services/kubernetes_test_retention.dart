@@ -123,9 +123,19 @@ extension KubernetesTestRetention on KubernetesService {
         in runs.skipWhile((item) => item.id != current.id).skip(1)) {
       if (!older.finished ||
           older.targetId != current.targetId ||
-          older.cleanup == KubernetesTestCleanup.gone ||
+          (older.cleanup == KubernetesTestCleanup.gone &&
+              older.podUids == null) ||
           older.jobUid == null) {
         continue;
+      }
+      if (!older.keep &&
+          !await _verifyRetentionResult(
+            session,
+            recorded,
+            observed.state,
+            result,
+          )) {
+        return true;
       }
       final state = older.keep
           ? KubernetesTestCleanup.protected
@@ -304,22 +314,39 @@ extension KubernetesTestRetention on KubernetesService {
           final jobPath =
               '${KubernetesWorkspaceTests._jobCollection(run)}/${run.jobName}';
           final raw = await KubernetesService._getIfPresent(session, jobPath);
-          if (raw == null || _object(raw['metadata'])['uid'] != run.jobUid) {
-            return KubernetesTestCleanup.gone;
-          }
-          if (_object(raw['metadata'])['deletionTimestamp'] != null) {
+          final job =
+              raw != null && _object(raw['metadata'])['uid'] == run.jobUid
+              ? raw
+              : null;
+          if (job != null &&
+              _object(job['metadata'])['deletionTimestamp'] != null) {
             return KubernetesTestCleanup.deleting;
           }
-          final state = _terminalJob(run, raw);
-          if (state == null) return KubernetesTestCleanup.protected;
-          final attempts = await _testPods(session, run, all: true);
+          final state = job == null ? null : _terminalJob(run, job);
+          if (job != null && state == null) {
+            return KubernetesTestCleanup.protected;
+          }
+          final attempts = await _testPods(
+            session,
+            run,
+            all: true,
+            includeRecordedOrphans: job == null,
+          );
+          // A deleted Job cannot establish a test result. An orphan can only
+          // be reclaimed using the execution and Pod identities already recorded.
+          if (job == null && attempts.isEmpty) {
+            return KubernetesTestCleanup.gone;
+          }
           var known = run.podUids;
           if (!run.executed) {
+            if (job == null || state == null) {
+              return KubernetesTestCleanup.protected;
+            }
             final result = KubernetesWorkspaceTests._finalAttempt(
               state,
               attempts,
               run.finalPodUid,
-              switch (_object(raw['status'])['failed']) {
+              switch (_object(job['status'])['failed']) {
                 final int count => count,
                 _ => null,
               },
@@ -341,7 +368,7 @@ extension KubernetesTestRetention on KubernetesService {
               attempts.any(
                 (entry) =>
                     known![entry.pod.name] != entry.pod.uid ||
-                    !_retirablePod(entry, run),
+                    !_retirablePod(entry, run, allowOrphan: job == null),
               )) {
             return KubernetesTestCleanup.protected;
           }
@@ -353,6 +380,7 @@ extension KubernetesTestRetention on KubernetesService {
               run,
               path,
               attempt.pod,
+              allowOrphan: job == null,
             );
             if (pod != null) candidates[path] = pod;
           }
@@ -366,6 +394,7 @@ extension KubernetesTestRetention on KubernetesService {
             );
             if (outcome != KubernetesTestCleanup.gone) return outcome;
           }
+          if (job == null) return KubernetesTestCleanup.gone;
           final current = await KubernetesService._getIfPresent(
             session,
             jobPath,
@@ -460,21 +489,55 @@ extension KubernetesTestRetention on KubernetesService {
     return null;
   }
 
-  static bool _retirablePod(_TestAttempt entry, KubernetesTestRun run) =>
+  static bool _matchesRecordedPod(
+    KubernetesTestRun run,
+    String name,
+    String uid,
+    Map<String, dynamic> raw,
+  ) {
+    final label = _podRunLabel(raw);
+    return run.executed &&
+        run.podUids?[name] == uid &&
+        (label == null || label == run.id);
+  }
+
+  static Object? _podRunLabel(Map<String, dynamic> raw) => _object(
+    _object(raw['metadata'])['labels'] ?? const <String, dynamic>{},
+  )[KubernetesTestRun.label];
+
+  static bool _matchesPodController(
+    List<KubernetesOwnerReference> owners,
+    KubernetesTestRun run,
+    Map<String, dynamic> raw, {
+    required bool allowOrphan,
+  }) => switch (owners) {
+    [final owner] => KubernetesWorkspaceTests._isRunController(owner, run),
+    [] => allowOrphan && _podRunLabel(raw) == run.id,
+    _ => false,
+  };
+
+  static bool _retirablePod(
+    _TestAttempt entry,
+    KubernetesTestRun run, {
+    bool allowOrphan = false,
+  }) =>
       (entry.pod.phase == 'Succeeded' || entry.pod.phase == 'Failed') &&
-      entry.pod.owners.length == 1 &&
-      _object(
-            _object(entry.raw['metadata'])['labels'] ??
-                const <String, dynamic>{},
-          )[KubernetesTestRun.label] ==
-          run.id;
+      _matchesPodController(
+        entry.pod.owners,
+        run,
+        entry.raw,
+        allowOrphan: allowOrphan,
+      ) &&
+      (_podRunLabel(entry.raw) == run.id ||
+          _matchesRecordedPod(run, entry.pod.name, entry.pod.uid, entry.raw));
 
   Future<Map<String, dynamic>?> _currentRetirablePod(
     KubernetesTestDeleteSession session,
     KubernetesTestRun run,
     String path,
-    KubernetesResource previous,
-  ) async {
+    KubernetesResource previous, {
+    bool allowOrphan = false,
+  }) async {
     final raw = await KubernetesService._getIfPresent(session, path);
     if (raw == null || _object(raw['metadata'])['uid'] != previous.uid) {
       return null;
@@ -485,15 +548,28 @@ extension KubernetesTestRetention on KubernetesService {
       raw,
     );
     if (pod.name != previous.name ||
-        !KubernetesWorkspaceTests._ownedByRun(pod, run) ||
-        !_retirablePod((pod: pod, raw: raw, created: ''), run)) {
+        !_retirablePod(
+          (pod: pod, raw: raw, created: ''),
+          run,
+          allowOrphan: allowOrphan,
+        )) {
       throw const GcmException(GcmErrorCode.conflict, '测试 Pod 身份或状态已变更。');
     }
     final services = await KubernetesService._list(
       session,
       '/api/v1/namespaces/${run.namespace}/services',
     );
-    final labels = _object(_object(raw['metadata'])['labels']);
+    final spec = _object(raw['spec'] ?? const <String, dynamic>{});
+    if (_array(spec['volumes'] ?? const [])
+        .any((volume) => _object(volume)['ephemeral'] != null)) {
+      throw const GcmException(
+        GcmErrorCode.conflict,
+        '测试 Pod 持有随 Pod 删除的临时数据卷。',
+      );
+    }
+    final labels = _object(
+      _object(raw['metadata'])['labels'] ?? const <String, dynamic>{},
+    );
     for (final service in services) {
       final spec = _object(service['spec']);
       final selector = _object(spec['selector'] ?? const <String, dynamic>{});

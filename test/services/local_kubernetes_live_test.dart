@@ -97,8 +97,21 @@ void main() {
             .where((resource) => resource['kind'] == 'Pod')
             .map((pod) => pod['phase'])
             .toSet();
+        final pending = resources.where(
+          (resource) => resource['testRecordState'] == 'pendingIdentification',
+        );
+        expect(
+          pending.length,
+          resources
+              .where(
+                (resource) =>
+                    resource['kind'] == 'Pod' &&
+                    const {'Failed', 'Succeeded'}.contains(resource['phase']),
+              )
+              .length,
+        );
         debugPrint(
-          '$name ${namespace['ownership']['category']} $counts podPhases=$phases controllerReferences=$controllerCount',
+          '$name ${namespace['ownership']['category']} $counts podPhases=$phases controllerReferences=$controllerCount pendingIdentification=${pending.length}',
         );
       }
     },

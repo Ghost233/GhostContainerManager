@@ -13,14 +13,17 @@ import 'package:ghost_container_manager/services/system_service.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 
 void main() {
+  final historical =
+      Platform.environment['GCM_TEST_KUBERNETES_HISTORICAL'] == '1';
   test(
     'retains real Kubernetes results across restart and reclaims the old round after a failed test',
     () async {
       final root = await (await Directory('.tooling').create(recursive: true))
-          .createTemp('gcm90-');
+          .createTemp(historical ? 'gcm92-' : 'gcm90-');
       addTearDown(() => root.delete(recursive: true));
       final directory = await root.resolveSymbolicLinks();
-      final namespace = 'gcm90-${DateTime.now().microsecondsSinceEpoch}';
+      final prefix = historical ? 'gcm92' : 'gcm90';
+      final namespace = '$prefix-${DateTime.now().microsecondsSinceEpoch}';
       final registryFile = File('$directory/registry.json');
       final manifest = File('$directory/job.yaml');
       final local = const LocalKubernetes();
@@ -96,6 +99,61 @@ void main() {
           },
         },
       );
+      Future<ProcessResult> kubectl(List<String> args) => Process.run(
+        'kubectl',
+        ['--context', native.target.context, '--namespace', namespace, ...args],
+      );
+      Future<void> checkData() async {
+        final read = await kubectl([
+          'exec',
+          'protected-service',
+          '--',
+          'cat',
+          '/data/gcm92-marker',
+        ]);
+        expect(read.exitCode, 0, reason: read.stderr.toString());
+        expect(read.stdout.toString().trim(), 'gcm92-data');
+      }
+
+      String? servicePodUid;
+      if (historical) {
+        final servicePod = await native.post('$namespacePath/pods', {
+          'apiVersion': 'v1',
+          'kind': 'Pod',
+          'metadata': {
+            'name': 'protected-service',
+            'labels': {'app': 'protected-service'},
+          },
+          'spec': {
+            'containers': [
+              {
+                'name': 'server',
+                'image': 'busybox:1.37.0',
+                'command': [
+                  '/bin/sh',
+                  '-c',
+                  'echo gcm92-data > /data/gcm92-marker; exec httpd -f -p 80 -h /data',
+                ],
+                'volumeMounts': [
+                  {'name': 'data', 'mountPath': '/data'},
+                ],
+              },
+            ],
+            'volumes': [
+              {'name': 'data', 'emptyDir': <String, Object?>{}},
+            ],
+          },
+        });
+        servicePodUid = servicePod['metadata']['uid'] as String;
+        final ready = await kubectl([
+          'wait',
+          '--for=condition=Ready',
+          'pod/protected-service',
+          '--timeout=60s',
+        ]);
+        expect(ready.exitCode, 0, reason: ready.stderr.toString());
+        await checkData();
+      }
       final bridge = FakeContainerBridge();
       final containers = ContainerService(bridge: bridge);
       addTearDown(containers.dispose);
@@ -148,7 +206,10 @@ void main() {
             name: 'gcm_call',
             arguments: {
               'tool': tool,
-              'arguments': {'directory': directory, ...args},
+              'arguments': {
+                if (tool != 'kubernetes_resource_list') 'directory': directory,
+                ...args,
+              },
             },
           ),
         );
@@ -227,18 +288,133 @@ spec:
       final first = await finished(await run());
       final firstJob = '$jobPath/${first['jobName']}';
       final firstPod = '$namespacePath/pods/${first['finalPod']['name']}';
+      String? unknownUid;
+      String? oldContainerId;
+      const unknown = 'legacy-test-pod';
+      Future<Map<String, dynamic>> inventory() =>
+          call('kubernetes_resource_list', {
+            'namespace': namespace,
+            'namespaceUid': uid,
+            'targetId': native.target.id,
+          });
+      Map<String, dynamic> podFrom(Map<String, dynamic> listing, String name) =>
+          (listing['resources'] as List)
+              .cast<Map<String, dynamic>>()
+              .singleWhere(
+                (resource) =>
+                    resource['kind'] == 'Pod' && resource['name'] == name,
+              );
+      if (historical) {
+        final before = await native.get(firstPod);
+        oldContainerId =
+            ((before['status']['containerStatuses'] as List)
+                    .single['containerID'])
+                as String;
+        final legacy = await native.post('$namespacePath/pods', {
+          'apiVersion': 'v1',
+          'kind': 'Pod',
+          'metadata': {'name': unknown},
+          'spec': {
+            'restartPolicy': 'Never',
+            'containers': [
+              {
+                'name': 'check',
+                'image': 'busybox:1.37.0',
+                'command': ['/bin/sh', '-c', 'echo historical-marker; exit 7'],
+              },
+            ],
+          },
+        });
+        unknownUid = legacy['metadata']['uid'] as String;
+        final orphaning = await File('$directory/orphan-job.json')
+            .writeAsString(
+              jsonEncode({
+                'apiVersion': 'v1',
+                'kind': 'DeleteOptions',
+                'propagationPolicy': 'Orphan',
+                'preconditions': {'uid': first['jobUid']},
+              }),
+            );
+        await app.close();
+        final orphaned = await Process.run('kubectl', [
+          '--context',
+          native.target.context,
+          'delete',
+          '--raw',
+          firstJob,
+          '-f',
+          orphaning.path,
+        ]);
+        expect(orphaned.exitCode, 0, reason: orphaned.stderr.toString());
+        final deadline = DateTime.now().add(const Duration(seconds: 60));
+        while ((await present(firstJob) ||
+                (await native.get(
+                      '$namespacePath/pods/$unknown',
+                    ))['status']['phase'] !=
+                    'Failed') &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+        expect(await present(firstJob), isFalse);
+        final orphan = await native.get(firstPod);
+        expect(orphan['metadata']['uid'], first['finalPod']['uid']);
+        expect(orphan['metadata']['ownerReferences'], anyOf(isNull, isEmpty));
+        // ignore: avoid_print
+        print(
+          'Orphaned exact Job ${first['jobUid']}; saved Pod ${orphan['metadata']['uid']}; unknown Pod $unknownUid; node ${before['spec']['nodeName']}; runtime $oldContainerId',
+        );
+      }
       await app.close();
       app = await boot();
-      expect(await present(firstJob), isTrue);
+      expect(await present(firstJob), !historical);
       expect(await present(firstPod), isTrue);
+      if (historical) {
+        for (var i = 0; i < 2; i++) {
+          final listing = await inventory();
+          expect(
+            podFrom(
+              listing,
+              first['finalPod']['name'] as String,
+            )['testRecordState'],
+            'identified',
+          );
+          final pending = podFrom(listing, unknown);
+          expect(pending['uid'], unknownUid);
+          expect(pending['testRecordState'], 'pendingIdentification');
+          expect(await present(firstPod), isTrue);
+        }
+      }
       final next = await run(delay: 8, exit: 7);
       expect((await call(status, query(next)))['state'], 'running');
-      expect(
-        (await call(logs, query(first)))['logs'],
-        contains('gcm90-result'),
-      );
+      if (historical) {
+        expect(await present(firstPod), isTrue);
+      } else {
+        expect(
+          (await call(logs, query(first)))['logs'],
+          contains('gcm90-result'),
+        );
+      }
       await reclaimed(first);
       final failed = await finished(next);
+      if (historical) {
+        final pending = podFrom(await inventory(), unknown);
+        expect(pending['uid'], unknownUid);
+        expect(pending['testRecordState'], 'pendingIdentification');
+        expect(failed['nodeResourceState'], 'unverified');
+        final runtime = await Process.run('docker', [
+          '--context',
+          'orbstack',
+          'container',
+          'inspect',
+          '--format',
+          '{{.Id}} {{.State.Status}}',
+          oldContainerId!.split('://').last,
+        ]);
+        // ignore: avoid_print
+        print(
+          'Pod API record absent; separate runtime inspection exit ${runtime.exitCode}: ${runtime.stdout}${runtime.stderr}',
+        );
+      }
       expect(failed['state'], 'failed');
       expect(failed['executed'], isTrue);
       expect(
@@ -262,6 +438,28 @@ spec:
         ))['metadata']['uid'],
         volume['metadata']['uid'],
       );
+      if (historical) {
+        final running = await native.get(
+          '$namespacePath/pods/protected-service',
+        );
+        expect(running['metadata']['uid'], servicePodUid);
+        expect(running['status']['phase'], 'Running');
+        await checkData();
+        final http = await kubectl([
+          'exec',
+          'protected-service',
+          '--',
+          'wget',
+          '-qO-',
+          'http://protected-service/gcm92-marker',
+        ]);
+        expect(http.exitCode, 0, reason: http.stderr.toString());
+        expect(http.stdout.toString().trim(), 'gcm92-data');
+        // ignore: avoid_print
+        print(
+          'Running Service endpoint and mounted data returned gcm92-data; service Pod $servicePodUid; PVC ${volume['metadata']['uid']} preserved',
+        );
+      }
       expect(
         failed['cleanup'],
         contains(
@@ -289,7 +487,9 @@ spec:
         'Reclaimed failed Job/Pod ${failed['jobUid']}/${failed['finalPod']['uid']}; retained successful Job/Pod ${succeeded['jobUid']}/${succeeded['finalPod']['uid']}',
       );
     },
-    skip: Platform.environment['GCM_TEST_KUBERNETES_RETENTION'] != '1',
+    skip:
+        !historical &&
+        Platform.environment['GCM_TEST_KUBERNETES_RETENTION'] != '1',
     timeout: const Timeout(Duration(minutes: 4)),
   );
 }

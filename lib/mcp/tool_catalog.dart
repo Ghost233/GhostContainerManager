@@ -1878,7 +1878,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'kubernetes_resource_list',
     domain: 'kubernetes',
     title: 'List Local Kubernetes Resources',
-    description: '读取命名空间中的 Deployment、ReplicaSet、Job、Pod 和 Service 状态及原生 ownerReferences。按类型及名称排序。',
+    description: '读取命名空间资源状态及原生 ownerReferences。终态 Pod 的 testRecordState 标明轮次已识别或待识别。按类型及名称排序。',
     inputSchema: const JsonObject(
       properties: {
         'namespace': JsonString(
@@ -2028,6 +2028,9 @@ const _kubernetesTestOutput = JsonObject(
     'executed': JsonBoolean(),
     'cleanupState': JsonString(),
     'cleanup': JsonArray(items: JsonObject()),
+    'nodeResourceState': JsonString(
+      description: '回收反馈仅反映 Kubernetes API。unverified 表示节点容器和磁盘状态未核实。',
+    ),
     'state': JsonString(),
     'pods': JsonArray(items: JsonObject()),
     'finalPod': JsonObject(),

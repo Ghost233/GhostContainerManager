@@ -135,6 +135,8 @@ class KubernetesOwnerReference {
   };
 }
 
+enum KubernetesTestRecordState { identified, pendingIdentification }
+
 class KubernetesResource {
   const KubernetesResource({
     required this.kind,
@@ -145,6 +147,7 @@ class KubernetesResource {
     this.ready,
     this.reason,
     this.terminating = false,
+    this.testRecordState,
   });
 
   final KubernetesKind kind;
@@ -155,6 +158,7 @@ class KubernetesResource {
   final bool? ready;
   final String? reason;
   final bool terminating;
+  final KubernetesTestRecordState? testRecordState;
 
   Map<String, Object?> toWire() => {
     'kind': kind.label,
@@ -165,6 +169,7 @@ class KubernetesResource {
     'ready': ?ready,
     'reason': ?reason,
     if (kind == KubernetesKind.pod) 'terminating': terminating,
+    'testRecordState': ?testRecordState?.name,
   };
 }
 
@@ -450,13 +455,27 @@ class KubernetesService {
           expectedNamespaceUid != selected.uid) {
         throw _namespaceChanged;
       }
+      final workspace = selected.ownership.workspacePath;
+      final runs = workspace == null
+          ? const <KubernetesTestRun>[]
+          : await directoryRegistry?.kubernetesTestRuns(workspace) ?? const [];
+      final runsByPodUid = {
+        for (final run in runs)
+          if (run.targetId == session.target.id &&
+              run.namespaceUid == selected.uid &&
+              run.namespace == namespace &&
+              run.jobUid != null)
+            for (final uid in run.podUids?.values ?? const <String>[]) uid: run,
+      };
       final groups = await Future.wait(
         KubernetesKind.values.map((kind) async {
           final items = await _list(
             session,
             '${kind.apiPath}/namespaces/$namespace/${kind.plural}',
           );
-          return items.map((item) => _resource(kind, namespace, item)).toList()
+          return items
+              .map((item) => _resource(kind, namespace, item, runsByPodUid))
+              .toList()
             ..sort((a, b) => a.name.compareTo(b.name));
         }),
       );
@@ -579,8 +598,9 @@ class KubernetesService {
   static KubernetesResource _resource(
     KubernetesKind kind,
     String namespace,
-    Map<String, dynamic> item,
-  ) {
+    Map<String, dynamic> item, [
+    Map<String, KubernetesTestRun>? inventoryRuns,
+  ]) {
     final metadata = _object(item['metadata']);
     if (metadata['namespace'] != namespace) throw const FormatException();
     final owners = _array(metadata['ownerReferences'] ?? const []).map((value) {
@@ -595,6 +615,29 @@ class KubernetesService {
     }).toList();
     final status = _object(item['status'] ?? const <String, dynamic>{});
     final isPod = kind == KubernetesKind.pod;
+    final name = _text(metadata['name']);
+    final uid = _text(metadata['uid']);
+    final phase = isPod ? _optionalText(status['phase']) : null;
+    KubernetesTestRecordState? testRecordState;
+    if (inventoryRuns != null && (phase == 'Succeeded' || phase == 'Failed')) {
+      final run = inventoryRuns[uid];
+      testRecordState =
+          run != null &&
+              KubernetesTestRetention._matchesRecordedPod(
+                run,
+                name,
+                uid,
+                item,
+              ) &&
+              KubernetesTestRetention._matchesPodController(
+                owners,
+                run,
+                item,
+                allowOrphan: true,
+              )
+          ? KubernetesTestRecordState.identified
+          : KubernetesTestRecordState.pendingIdentification;
+    }
     final ready = switch (kind) {
       KubernetesKind.pod => _condition(status, 'Ready'),
       KubernetesKind.deployment
@@ -605,13 +648,14 @@ class KubernetesService {
     };
     return KubernetesResource(
       kind: kind,
-      name: _text(metadata['name']),
-      uid: _text(metadata['uid']),
+      name: name,
+      uid: uid,
       owners: owners,
-      phase: isPod ? _optionalText(status['phase']) : null,
+      phase: phase,
       ready: ready,
       reason: isPod ? _podReason(status) : null,
       terminating: isPod && metadata['deletionTimestamp'] != null,
+      testRecordState: testRecordState,
     );
   }
 
