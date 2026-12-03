@@ -6,6 +6,8 @@ import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
 
+import 'errors.dart';
+
 // macOS flock locks open file descriptions, unlike process-scoped fcntl locks.
 // Isolates can therefore contend safely even inside the same process.
 final class _MacFileLock {
@@ -259,17 +261,19 @@ final _taskNamePattern = RegExp(r'^gcm-task-[0-9a-f]{32}$');
 const composeTaskLabel = 'io.ghostcontainermanager.compose.task';
 
 class _RegistryData {
-  _RegistryData(this.entries, this.intents, this.retained);
+  _RegistryData(this.entries, this.intents, this.retained, this.kubernetes);
   final Map<String, List<String>> entries;
   final Map<String, CreationIntent> intents;
   final Map<String, RetainedContainer> retained;
+  final Map<String, Map<String, String>> kubernetes;
 
   Map<String, Object> toJson() => {
-    'version': retained.isEmpty ? 1 : 2,
+    'version': kubernetes.isNotEmpty ? 3 : (retained.isEmpty ? 1 : 2),
     'entries': entries,
     'intents': intents.map((key, value) => MapEntry(key, value.toJson())),
-    if (retained.isNotEmpty)
+    if (retained.isNotEmpty || kubernetes.isNotEmpty)
       'retained': retained.map((key, value) => MapEntry(key, value.toJson())),
+    if (kubernetes.isNotEmpty) 'kubernetes': kubernetes,
   };
 }
 
@@ -339,7 +343,7 @@ class DirectoryRegistry {
       if (error.osError?.errorCode == 2 &&
           await FileSystemEntity.type(storage.path, followLinks: false) ==
               FileSystemEntityType.notFound) {
-        return _RegistryData({}, {}, {});
+        return _RegistryData({}, {}, {}, {});
       }
       rethrow;
     }
@@ -351,20 +355,44 @@ class DirectoryRegistry {
     final Map<String, dynamic> rawEntries;
     final Map<String, dynamic> rawIntents;
     final Map<String, dynamic> rawRetained;
+    var kubernetes = <String, Map<String, String>>{};
     if (data.containsKey('version')) {
       final version = data['version'];
-      if ((version != 1 && version != 2) ||
-          data.length != (version == 2 ? 4 : 3) ||
-          (version == 2 && data['retained'] is! Map<String, dynamic>) ||
+      if (version is! int ||
+          (version != 1 && version != 2 && version != 3) ||
+          data.length != version + 2 ||
+          (version >= 2 && data['retained'] is! Map<String, dynamic>) ||
           data['entries'] is! Map<String, dynamic> ||
           data['intents'] is! Map<String, dynamic>) {
         throw const FormatException('Invalid registry version');
       }
       rawEntries = data['entries'] as Map<String, dynamic>;
       rawIntents = data['intents'] as Map<String, dynamic>;
-      rawRetained = version == 2
+      rawRetained = version >= 2
           ? data['retained'] as Map<String, dynamic>
           : {};
+      if (version == 3) {
+        final raw = data['kubernetes'];
+        if (raw is! Map<String, dynamic>) {
+          throw const FormatException('Invalid Kubernetes registry');
+        }
+        kubernetes = raw.map((targetId, namespaces) {
+          if (targetId.isEmpty || namespaces is! Map<String, dynamic>) {
+            throw const FormatException('Invalid Kubernetes target identity');
+          }
+          return MapEntry(
+            targetId,
+            namespaces.map((uid, path) {
+              if (uid.isEmpty || path is! String || !path.startsWith('/')) {
+                throw const FormatException(
+                  'Invalid Kubernetes namespace owner',
+                );
+              }
+              return MapEntry(uid, path);
+            }),
+          );
+        });
+      }
     } else {
       rawEntries = data;
       rawIntents = {};
@@ -411,7 +439,7 @@ class DirectoryRegistry {
       }
       return MapEntry(id, RetainedContainer.fromJson(id, value));
     });
-    return _RegistryData(entries, intents, retained);
+    return _RegistryData(entries, intents, retained, kubernetes);
   }
 
   Future<T> _locked<T>(String suffix, Future<T> Function() action) async {
@@ -474,6 +502,44 @@ class DirectoryRegistry {
     '.compose-${sha256.convert(utf8.encode(projectName))}.lock',
     action,
   );
+
+  /// Serializes workspace operations across creation and subsequent writes.
+  Future<T> withKubernetesNamespaceLock<T>(
+    String targetId,
+    String namespace,
+    Future<T> Function() action,
+  ) {
+    final key = sha256.convert(utf8.encode(jsonEncode([targetId, namespace])));
+    return _locked('.kubernetes-$key.lock', action);
+  }
+
+  Future<String?> kubernetesNamespaceOwner(String targetId, String uid) async =>
+      (await _read()).kubernetes[targetId]?[uid];
+
+  Future<void> registerKubernetesNamespace(
+    String directory,
+    String targetId,
+    String uid,
+  ) async {
+    final identity = await canonicalPath(directory);
+    if (identity != directory || targetId.isEmpty || uid.isEmpty) {
+      throw const GcmException(GcmErrorCode.conflict, 'Kubernetes 归属身份已变更。');
+    }
+    await _locked('.lock', () async {
+      final data = await _read();
+      final namespaces = data.kubernetes.putIfAbsent(targetId, () => {});
+      final existing = namespaces[uid];
+      if (existing == identity) return;
+      if (existing != null) {
+        throw const GcmException(
+          GcmErrorCode.conflict,
+          '该 Kubernetes 命名空间已归属其他工作区。',
+        );
+      }
+      namespaces[uid] = identity;
+      await _write(data);
+    });
+  }
 
   /// Registers a full Docker container ID using the ownership-aware encoding.
   Future<void> registerContainer(String path, String containerId) {

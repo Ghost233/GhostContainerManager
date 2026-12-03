@@ -129,7 +129,10 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
     );
     _kubernetesService =
         widget.kubernetesService ??
-        KubernetesService(open: const LocalKubernetes().open);
+        KubernetesService(
+          open: const LocalKubernetes().open,
+          directoryRegistry: _projectService.directoryRegistry,
+        );
     _mcp = McpSettingsController(
       systemService: _systemService,
       containerService: _containerService,

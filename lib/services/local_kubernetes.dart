@@ -32,6 +32,8 @@ class LocalKubernetes {
     try {
       final config = _jsonObject(result.stdout);
       final context = config['current-context'];
+      final selection = _entry(config['contexts'], 'context');
+      final defaultNamespace = selection['namespace'] ?? 'default';
       final cluster = _entry(config['clusters'], 'cluster');
       final server = Uri.tryParse(cluster['server'] as String? ?? '');
       if (server == null ||
@@ -52,6 +54,7 @@ class LocalKubernetes {
       }
       if (context is! String ||
           context.isEmpty ||
+          defaultNamespace is! String ||
           !await _matchesOrbStackConfig(kubectl, cluster) ||
           !await _isOrbStackListener(server.port)) {
         throw _unverified;
@@ -82,9 +85,10 @@ class LocalKubernetes {
             ? metadata['uid']
             : null;
         if (uid is! String || uid.isEmpty) throw _unverified;
-        return _LocalReadSession(
+        return _LocalSession(
           client,
           KubernetesTarget(context: context, server: server, id: uid),
+          defaultNamespace,
         );
       } catch (_) {
         client.close(force: true);
@@ -224,7 +228,15 @@ class LocalKubernetes {
     HttpClient client,
     Uri server,
     String path,
-  ) async {
+  ) => _request(client, server, path, 'GET');
+
+  static Future<Map<String, dynamic>> _request(
+    HttpClient client,
+    Uri server,
+    String path,
+    String method, {
+    Map<String, dynamic>? body,
+  }) async {
     final relative = Uri.parse(path);
     if (relative.hasScheme ||
         relative.hasAuthority ||
@@ -236,25 +248,42 @@ class LocalKubernetes {
     }
     try {
       return await (() async {
-        final request = await client.getUrl(server.resolveUri(relative));
+        final request = await client.openUrl(
+          method,
+          server.resolveUri(relative),
+        );
         request.followRedirects = false;
         request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+        if (body != null) {
+          request.headers.set(
+            HttpHeaders.contentTypeHeader,
+            method == 'PATCH'
+                ? 'application/apply-patch+yaml'
+                : 'application/json',
+          );
+          request.add(utf8.encode(jsonEncode(body)));
+        }
         final response = await request.close();
-        if (response.statusCode != HttpStatus.ok) {
+        if (response.statusCode != HttpStatus.ok &&
+            (body == null || response.statusCode != HttpStatus.created)) {
           final code = switch (response.statusCode) {
+            400 || 422 => GcmErrorCode.invalidArgument,
             401 || 403 => GcmErrorCode.permissionDenied,
             404 => GcmErrorCode.notFound,
+            409 => GcmErrorCode.conflict,
             _ => GcmErrorCode.runtimeUnavailable,
           };
+          await response.drain<void>();
+          final action = body == null ? '查询' : '写入';
           throw GcmException(
             code,
-            '本机 Kubernetes 查询失败（HTTP ${response.statusCode}）：${relative.path}',
+            '本机 Kubernetes$action失败（HTTP ${response.statusCode}）：${relative.path}',
           );
         }
         return _jsonObject(await utf8.decoder.bind(response).join());
       })().timeout(_timeout);
     } on TimeoutException {
-      throw const GcmException(GcmErrorCode.timeout, '本机 Kubernetes 查询超时。');
+      throw const GcmException(GcmErrorCode.timeout, '本机 Kubernetes API 请求超时。');
     } on HandshakeException {
       throw _unverified;
     } on IOException {
@@ -273,15 +302,57 @@ class LocalKubernetes {
   }
 }
 
-class _LocalReadSession implements KubernetesReadSession {
-  _LocalReadSession(this._client, this.target);
+class _LocalSession implements KubernetesWriteSession {
+  _LocalSession(this._client, this.target, this.defaultNamespace);
   final HttpClient _client;
   @override
   final KubernetesTarget target;
+  @override
+  final String defaultNamespace;
 
   @override
   Future<Map<String, dynamic>> get(String path) =>
       LocalKubernetes._get(_client, target.server, path);
+
+  @override
+  Future<Map<String, dynamic>> post(String path, Map<String, dynamic> body) =>
+      _write('POST', path, body);
+
+  @override
+  Future<Map<String, dynamic>> apply(String path, Map<String, dynamic> body) =>
+      _write('PATCH', path, body);
+
+  Future<Map<String, dynamic>> _write(
+    String method,
+    String path,
+    Map<String, dynamic> body,
+  ) async {
+    if (!await LocalKubernetes._isOrbStackListener(target.server.port)) {
+      throw LocalKubernetes._unverified;
+    }
+    final system = await get('/api/v1/namespaces/kube-system');
+    final metadata = system['metadata'];
+    if (metadata is! Map ||
+        metadata['name'] != 'kube-system' ||
+        metadata['uid'] != target.id) {
+      throw LocalKubernetes._unverified;
+    }
+    final uri = Uri.parse(path);
+    final request = uri.replace(
+      queryParameters: {
+        ...uri.queryParameters,
+        'fieldManager': 'ghost-container-manager',
+        'fieldValidation': 'Strict',
+      },
+    );
+    return LocalKubernetes._request(
+      _client,
+      target.server,
+      request.toString(),
+      method,
+      body: body,
+    );
+  }
 
   @override
   void close() => _client.close(force: true);

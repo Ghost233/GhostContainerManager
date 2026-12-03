@@ -1878,7 +1878,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'kubernetes_resource_list',
     domain: 'kubernetes',
     title: 'List Local Kubernetes Resources',
-    description: '读取命名空间中的 Deployment、ReplicaSet、Job、Pod 状态和原生 ownerReferences。按类型及名称排序。',
+    description: '读取命名空间中的 Deployment、ReplicaSet、Job、Pod 和 Service 状态及原生 ownerReferences。按类型及名称排序。',
     inputSchema: const JsonObject(
       properties: {
         'namespace': JsonString(
@@ -1909,6 +1909,44 @@ final List<ToolCatalogEntry> kToolCatalog = [
       required: ['target', 'namespace', 'resources', ..._listPageRequired],
     ),
     annotations: _readOnly('List Local Kubernetes Resources'),
+  ),
+  ToolCatalogEntry(
+    name: 'kubernetes_workspace_services_start',
+    domain: 'kubernetes',
+    title: 'Start Local Kubernetes Workspace Services',
+    description: '在已核实的本机 Kubernetes 目标中，为管理目录创建或复用其工作区命名空间，应用项目配置中的 Deployment 和 Service。返回实际目标、命名空间和本次应用的对象。',
+    inputSchema: const JsonObject(
+      properties: {
+        'directory': JsonString(description: '绝对管理目录', minLength: 1),
+        'files': JsonArray(
+          description: '管理目录内的 Kubernetes 配置文件绝对路径列表',
+          items: JsonString(minLength: 1),
+          minItems: 1,
+        ),
+        'targetId': JsonString(
+          description: '上一次查询返回的目标 ID，可用于校验目标连续性',
+          minLength: 1,
+        ),
+        'namespaceUid': JsonString(
+          description: '预期已存在的命名空间 UID，用于防止向同名替代命名空间写入',
+          minLength: 1,
+        ),
+      },
+      required: ['directory', 'files'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {
+        'target': JsonObject(),
+        'namespace': JsonObject(),
+        'resources': JsonArray(items: JsonObject()),
+      },
+      required: ['target', 'namespace', 'resources'],
+    ),
+    annotations: _annotations(
+      'Start Local Kubernetes Workspace Services',
+      idempotent: true,
+    ),
   ),
 ];
 
