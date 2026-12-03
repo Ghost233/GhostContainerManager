@@ -121,6 +121,20 @@ spec:
       await tester.pumpAndSettle();
       await finish(() => tester.tap(viewLogs), find.text('fixture stdout'));
       expect(session.logReads, 1);
+
+      session.complete = false;
+      session.retried = false;
+      session.startupFailed = true;
+      await finish(() => tester.tap(find.text('查看状态')), find.text('测试启动失败'));
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is SelectableText &&
+              (widget.data?.contains('ErrImageNeverPull') ?? false),
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('最终 Pod'), findsNothing);
       await tester.tap(find.text('关闭'));
       await tester.pumpAndSettle();
       expect(find.text('工作区测试'), findsNothing);
@@ -132,6 +146,7 @@ class _Session implements KubernetesWriteSession, KubernetesLogSession {
   Map<String, dynamic>? submitted;
   bool complete = false;
   bool retried = false;
+  bool startupFailed = false;
   bool disconnected = false;
   int logReads = 0;
 
@@ -157,8 +172,15 @@ class _Session implements KubernetesWriteSession, KubernetesLogSession {
       'uid': 'job-uid',
     },
     'status': {
+      if (startupFailed) 'failed': 1,
       'conditions': [
         if (complete) {'type': 'Complete', 'status': 'True'},
+        if (startupFailed)
+          {
+            'type': 'Failed',
+            'status': 'True',
+            'reason': 'BackoffLimitExceeded',
+          },
       ],
     },
   };
@@ -179,7 +201,25 @@ class _Session implements KubernetesWriteSession, KubernetesLogSession {
         },
       ],
     },
-    'status': {'phase': 'Succeeded'},
+    if (startupFailed)
+      'spec': {
+        'containers': [
+          {'name': 'check'},
+        ],
+      },
+    'status': {
+      'phase': startupFailed ? 'Failed' : 'Succeeded',
+      if (startupFailed)
+        'containerStatuses': [
+          {
+            'name': 'check',
+            'restartCount': 0,
+            'state': {
+              'waiting': {'reason': 'ErrImageNeverPull'},
+            },
+          },
+        ],
+    },
   };
 
   Map<String, dynamic> get retry => {
@@ -203,7 +243,7 @@ class _Session implements KubernetesWriteSession, KubernetesLogSession {
       '/api/v1/namespaces/workspace' => namespace,
       '/api/v1/namespaces/workspace/pods' => {
         'metadata': <String, dynamic>{},
-        'items': [if (retried) retry, if (complete) pod],
+        'items': [if (retried) retry, if (complete || startupFailed) pod],
       },
       '/api/v1/namespaces/workspace/pods/test-attempt' => pod,
       _ when uri.path.startsWith('/apis/batch/v1/namespaces/workspace/jobs/') =>

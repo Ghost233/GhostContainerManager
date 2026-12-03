@@ -276,10 +276,13 @@ spec:
         'directory': args['directory'],
         'runId': unstarted['id'],
       };
-      expect(
-        (await call(thirdApp.client, status, unstartedQuery))['executed'],
-        isFalse,
+      final unknownExecution = await call(
+        thirdApp.client,
+        status,
+        unstartedQuery,
       );
+      expect(unknownExecution['state'], 'unavailable');
+      expect(unknownExecution['executed'], isFalse);
       await Future<void>.delayed(const Duration(milliseconds: 600));
       expect(cluster.jobs.keys, [next['jobName'], unstarted['jobName']]);
 
@@ -366,6 +369,100 @@ spec:
       expect(protected['retryPodCleanup'], {'referenced': 'protected'});
       expect(protected['finalPod']['uid'], 'pod-job-8');
       expect(cluster.pods, contains('referenced'));
+
+      final startup = await call(thirdApp.client, start, args);
+      final startupJob = startup['jobName'] as String;
+      final startupQuery = {
+        'directory': args['directory'],
+        'runId': startup['id'],
+      };
+      cluster.finishWithPod(startupJob, failed: true);
+      final startupPod = cluster.pods['pod-job-9']!;
+      final terminal = cluster.jobs[startupJob]!['status'];
+      terminal['conditions'][0]['reason'] = 'BackoffLimitExceeded';
+      startupPod['status']['containerStatuses'] = [
+        {
+          'name': 'check',
+          'restartCount': 0,
+          'state': {
+            'waiting': {
+              'reason': 'ErrImageNeverPull',
+              'message': 'image unavailable locally',
+            },
+          },
+        },
+      ];
+      startupPod['status']['phase'] = 'Pending';
+      cluster.jobs[startupJob]!['status'] = {
+        'active': 1,
+        'conditions': [
+          {'type': 'FailureTarget', 'status': 'True'},
+        ],
+      };
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(
+        (await call(thirdApp.client, status, startupQuery))['state'],
+        'running',
+      );
+      expect(cluster.pods, contains('pod-job-9'));
+      startupPod['status']['phase'] = 'Failed';
+      cluster.jobs[startupJob]!['status'] = terminal;
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      Map<String, dynamic> startupStatus;
+      do {
+        startupStatus = await call(thirdApp.client, status, startupQuery);
+        if (startupStatus['cleanupState'] == 'gone') break;
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      } while (DateTime.now().isBefore(deadline));
+      expect(startupStatus['state'], 'startupFailed');
+      expect(startupStatus['reason'], contains('ErrImageNeverPull'));
+      expect(startupStatus['reason'], contains('BackoffLimitExceeded'));
+      expect(startupStatus['executed'], isFalse);
+      expect(startupStatus['cleanupState'], 'gone');
+      expect(cluster.jobs, isNot(contains(startupJob)));
+      expect(cluster.pods, isNot(contains('pod-job-9')));
+      expect(cluster.jobs, contains(referencedJob));
+      expect(cluster.pods, contains('pod-job-8'));
+      expect(cluster.services, hasLength(1));
+
+      await thirdApp.close();
+      final fourthApp = await boot();
+      final historical = await call(fourthApp.client, status, startupQuery);
+      expect(historical['state'], 'startupFailed');
+      expect(historical['reason'], startupStatus['reason']);
+      expect(historical['cleanupState'], 'gone');
+
+      for (final keep in [true, false]) {
+        final retained = await call(fourthApp.client, start, {
+          ...args,
+          'keep': keep,
+        });
+        final name = retained['jobName'] as String;
+        final podName = 'pod-${retained['jobUid']}';
+        cluster.finishWithPod(name, failed: true);
+        final pod = cluster.pods[podName]!;
+        pod['status']['containerStatuses'] =
+            startupPod['status']['containerStatuses'];
+        if (!keep) {
+          // The Job owner UID is valid, but the Pod also matches an active Service.
+          pod['metadata']['labels'] = {
+            ...pod['metadata']['labels'] as Map<String, dynamic>,
+            'app': 'protected-service',
+          };
+        }
+        final query = {'directory': args['directory'], 'runId': retained['id']};
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        Map<String, dynamic> actual;
+        do {
+          actual = await call(fourthApp.client, status, query);
+          if (actual['cleanupState'] == 'protected') break;
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+        } while (DateTime.now().isBefore(deadline));
+        expect(actual['state'], 'startupFailed');
+        expect(actual['cleanupState'], 'protected');
+        expect(cluster.jobs, contains(name));
+        expect(cluster.pods, contains(podName));
+      }
     },
   );
 }

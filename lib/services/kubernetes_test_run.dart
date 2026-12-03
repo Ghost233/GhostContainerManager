@@ -14,6 +14,7 @@ class KubernetesTestRun {
     this.finished = false,
     this.keep = false,
     this.executed = false,
+    this.startupFailure,
     this.podUids,
     this.cleanup,
     this.finalPodUid,
@@ -33,6 +34,7 @@ class KubernetesTestRun {
   final bool finished;
   final bool keep;
   final bool executed;
+  final String? startupFailure;
   final Map<String, String>? podUids;
   final KubernetesTestCleanup? cleanup;
   final String? finalPodUid;
@@ -55,6 +57,7 @@ class KubernetesTestRun {
 
   Map<String, Object?> toJson() => {
     ...toWire(),
+    'startupFailure': ?startupFailure,
     'podUids': ?podUids,
     'finalPodUid': ?finalPodUid,
     if (retryPodCleanup.isNotEmpty)
@@ -68,6 +71,7 @@ class KubernetesTestRun {
     bool rejected = false,
     bool finished = false,
     bool executed = false,
+    String? startupFailure,
     Map<String, String>? podUids,
     KubernetesTestCleanup? cleanup,
     String? finalPodUid,
@@ -84,6 +88,7 @@ class KubernetesTestRun {
     finished: finished,
     keep: keep,
     executed: this.executed || executed,
+    startupFailure: this.startupFailure ?? startupFailure,
     podUids: this.podUids ?? podUids,
     cleanup: cleanup ?? this.cleanup,
     finalPodUid: this.finalPodUid ?? finalPodUid,
@@ -113,6 +118,7 @@ class KubernetesTestRun {
       final uid = raw['jobUid'];
       final keep = raw['keep'] ?? false;
       final executed = raw['executed'] ?? false;
+      final startupFailure = raw['startupFailure'];
       final cleanup = raw['cleanupState'];
       final podUids = raw['podUids'];
       final finalPodUid = raw['finalPodUid'];
@@ -130,6 +136,16 @@ class KubernetesTestRun {
       }
       final identities = (podUids as Map<String, dynamic>?)
           ?.cast<String, String>();
+      if (startupFailure != null &&
+          (startupFailure is! String ||
+              startupFailure.isEmpty ||
+              uid == null ||
+              !finished ||
+              executed ||
+              identities == null ||
+              identities.isEmpty)) {
+        throw const FormatException('Invalid Kubernetes test startup failure');
+      }
       if ((finalPodUid != null &&
               (finalPodUid is! String ||
                   identities?.containsValue(finalPodUid) != true)) ||
@@ -155,6 +171,7 @@ class KubernetesTestRun {
           finished: finished,
           keep: keep,
           executed: executed,
+          startupFailure: startupFailure as String?,
           podUids: identities,
           cleanup: cleanup == null ? null : _cleanupState(cleanup),
           finalPodUid: finalPodUid as String?,
