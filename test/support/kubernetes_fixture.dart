@@ -62,6 +62,11 @@ class KubernetesFixture implements KubernetesReadSession {
           owner: _owner('batch/v1', 'Job', 'tests', uid: 'replaced-job-uid'),
           phase: 'Failed',
         ),
+        _resource(
+          'older-replica-pod',
+          owner: _owner('apps/v1', 'ReplicaSet', 'web-rs'),
+          phase: 'Failed',
+        ),
       ]),
       _ => throw StateError('Unexpected read $path'),
     };

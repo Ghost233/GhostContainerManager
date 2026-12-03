@@ -491,6 +491,9 @@ class _ResourceRow extends StatelessWidget {
               status,
               style: theme.textTheme.bodySmall?.copyWith(color: statusColor),
             ),
+          if (resource.testRecordState ==
+              KubernetesTestRecordState.pendingIdentification)
+            Text('历史 Pod · 待识别', style: theme.textTheme.bodySmall),
           for (final owner in resource.owners)
             Text(
               '${owner.controller ? '控制器' : '所有者'} · ${owner.kind} ${owner.name}',

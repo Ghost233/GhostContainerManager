@@ -32,12 +32,16 @@ class KubernetesTestStatus {
   final Map<String, KubernetesTestCleanup> retryPodCleanup;
   final int? _nativeFailedPods;
 
+  bool get hasCleanupFeedback =>
+      run.cleanup != null || retryPodCleanup.isNotEmpty || cleanup.isNotEmpty;
+
   Map<String, Object?> toWire() => {
     ...run.toWire(),
     'state': state.name,
     'pods': pods.map((pod) => pod.toWire()).toList(),
     'finalPod': ?finalPod?.toWire(),
     'reason': ?reason,
+    if (hasCleanupFeedback) 'nodeResourceState': 'unverified',
     if (retryPodCleanup.isNotEmpty)
       'retryPodCleanup': retryPodCleanup.map(
         (name, state) => MapEntry(name, state.name),
@@ -438,6 +442,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
     KubernetesReadSession session,
     KubernetesTestRun run, {
     bool all = false,
+    bool includeRecordedOrphans = false,
   }) async {
     final related = await KubernetesService._list(
       session,
@@ -445,22 +450,32 @@ extension KubernetesWorkspaceTests on KubernetesService {
       labelSelector: all ? null : '${KubernetesTestRun.label}=${run.id}',
     );
     return <_TestAttempt>[
-      for (final entry in related)
-        (
-          raw: entry,
-          pod: KubernetesService._resource(
-            KubernetesKind.pod,
-            run.namespace,
-            entry,
-          ),
-          created:
-              _optionalText(_object(entry['metadata'])['creationTimestamp']) ??
-              '',
-        ),
-    ].where((entry) => _ownedByRun(entry.pod, run)).toList()..sort((a, b) {
-      final timestamp = a.created.compareTo(b.created);
-      return timestamp == 0 ? a.pod.name.compareTo(b.pod.name) : timestamp;
-    });
+          for (final entry in related)
+            (
+              raw: entry,
+              pod: KubernetesService._resource(
+                KubernetesKind.pod,
+                run.namespace,
+                entry,
+              ),
+              created:
+                  _optionalText(
+                    _object(entry['metadata'])['creationTimestamp'],
+                  ) ??
+                  '',
+            ),
+        ]
+        .where(
+          (entry) =>
+              _ownedByRun(entry.pod, run) ||
+              (includeRecordedOrphans &&
+                  run.podUids?[entry.pod.name] == entry.pod.uid),
+        )
+        .toList()
+      ..sort((a, b) {
+        final timestamp = a.created.compareTo(b.created);
+        return timestamp == 0 ? a.pod.name.compareTo(b.pod.name) : timestamp;
+      });
   }
 
   static _TestAttempt? _finalAttempt(
@@ -552,14 +567,17 @@ extension KubernetesWorkspaceTests on KubernetesService {
   }
 
   static bool _ownedByRun(KubernetesResource pod, KubernetesTestRun run) =>
-      pod.owners.any(
-        (owner) =>
-            owner.controller &&
-            owner.apiVersion == 'batch/v1' &&
-            owner.kind == 'Job' &&
-            owner.name == run.jobName &&
-            owner.uid == run.jobUid,
-      );
+      pod.owners.any((owner) => _isRunController(owner, run));
+
+  static bool _isRunController(
+    KubernetesOwnerReference owner,
+    KubernetesTestRun run,
+  ) =>
+      owner.controller &&
+      owner.apiVersion == 'batch/v1' &&
+      owner.kind == 'Job' &&
+      owner.name == run.jobName &&
+      owner.uid == run.jobUid;
 
   static void _setRunLabel(Map<String, dynamic> metadata, String id) {
     final labels = _object(metadata['labels'] ??= <String, dynamic>{});

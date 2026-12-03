@@ -372,6 +372,7 @@ void main() {
       expect(find.text('Pod test-pod'), findsOneWidget);
       expect(find.text('Running · 就绪'), findsOneWidget);
       expect(find.text('Succeeded · 未就绪'), findsOneWidget);
+      expect(find.text('历史 Pod · 待识别'), findsNWidgets(3));
       final deployment = tester.getTopLeft(find.text('Deployment web'));
       final replicaSet = tester.getTopLeft(find.text('ReplicaSet web-rs'));
       final servicePod = tester.getTopLeft(find.text('Pod web-pod'));
