@@ -18,6 +18,8 @@ class KubernetesTestStatus {
     this.finalPod,
     this.reason,
     this.cleanup = const [],
+    this.retryPodCleanup = const {},
+    this._nativeFailedPods,
   });
 
   final KubernetesTestRun run;
@@ -27,6 +29,8 @@ class KubernetesTestStatus {
   final String? reason;
   final List<({String runId, String jobName, KubernetesTestCleanup state})>
   cleanup;
+  final Map<String, KubernetesTestCleanup> retryPodCleanup;
+  final int? _nativeFailedPods;
 
   Map<String, Object?> toWire() => {
     ...run.toWire(),
@@ -34,6 +38,10 @@ class KubernetesTestStatus {
     'pods': pods.map((pod) => pod.toWire()).toList(),
     'finalPod': ?finalPod?.toWire(),
     'reason': ?reason,
+    if (retryPodCleanup.isNotEmpty)
+      'retryPodCleanup': retryPodCleanup.map(
+        (name, state) => MapEntry(name, state.name),
+      ),
     if (cleanup.isNotEmpty)
       'cleanup': [
         for (final item in cleanup)
@@ -271,7 +279,10 @@ extension KubernetesWorkspaceTests on KubernetesService {
       try {
         final status = await _testStatus(session, registry, run);
         final pod = podUid == null
-            ? status.finalPod ?? status.pods.lastOrNull
+            ? status.finalPod ??
+                  (status.state == KubernetesTestState.running
+                      ? status.pods.lastOrNull
+                      : null)
             : status.pods.where((item) => item.uid == podUid).firstOrNull;
         if (pod == null) throw _logsUnavailable;
         final base =
@@ -369,6 +380,9 @@ extension KubernetesWorkspaceTests on KubernetesService {
           : failed
           ? KubernetesTestState.failed
           : KubernetesTestState.running,
+      nativeFailedPods: native['failed'] is int
+          ? native['failed'] as int
+          : null,
     );
   }
 
@@ -386,7 +400,12 @@ extension KubernetesWorkspaceTests on KubernetesService {
     final attempts = await _testPods(session, observed.run);
     final pods = attempts.map((entry) => entry.pod).toList();
     await _verifyTestNamespace(session, registry, run);
-    final result = _finalAttempt(observed.state, attempts);
+    final result = _finalAttempt(
+      observed.state,
+      attempts,
+      observed.run.finalPodUid,
+      observed._nativeFailedPods,
+    );
     final recorded =
         result != null &&
             KubernetesTestRetention._retirablePod(result, observed.run) &&
@@ -406,6 +425,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
       observed.state,
       pods: pods,
       finalPod: result?.pod,
+      retryPodCleanup: recorded.retryPodCleanup,
       cleanup: [
         for (final record in older)
           if (record.cleanup case final state?)
@@ -445,16 +465,43 @@ extension KubernetesWorkspaceTests on KubernetesService {
 
   static _TestAttempt? _finalAttempt(
     KubernetesTestState state,
-    List<_TestAttempt> attempts,
-  ) {
+    List<_TestAttempt> attempts, [
+    String? finalPodUid,
+    int? nativeFailedPods,
+  ]) {
     final phase = switch (state) {
       KubernetesTestState.succeeded => 'Succeeded',
       KubernetesTestState.failed => 'Failed',
       _ => null,
     };
-    return phase == null
-        ? null
-        : attempts.where((entry) => entry.pod.phase == phase).lastOrNull;
+    if (phase == null) return null;
+    final matching = attempts.where((entry) => entry.pod.phase == phase);
+    if (finalPodUid != null) {
+      return matching
+          .where((entry) => entry.pod.uid == finalPodUid)
+          .singleOrNull;
+    }
+    if (phase == 'Failed' &&
+        nativeFailedPods != null &&
+        matching.length != nativeFailedPods) {
+      return null;
+    }
+    if (state == KubernetesTestState.succeeded || matching.length <= 1) {
+      return matching.singleOrNull;
+    }
+    final latest = matching.reduce((a, b) => _createdBefore(a, b) ? b : a);
+    return matching.every(
+          (entry) =>
+              entry.pod.uid == latest.pod.uid || _createdBefore(entry, latest),
+        )
+        ? latest
+        : null;
+  }
+
+  static bool _createdBefore(_TestAttempt earlier, _TestAttempt later) {
+    final first = DateTime.tryParse(earlier.created);
+    final second = DateTime.tryParse(later.created);
+    return first != null && second != null && first.isBefore(second);
   }
 
   Future<void> _verifyTestNamespace(

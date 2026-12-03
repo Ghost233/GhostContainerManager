@@ -585,12 +585,17 @@ class DirectoryRegistry {
     bool executed = false,
     Map<String, String>? podUids,
     KubernetesTestCleanup? cleanup,
+    String? finalPodUid,
+    Map<String, KubernetesTestCleanup> retryPodCleanup = const {},
   }) => _locked('.lock', () async {
     final data = await _read();
     final run = data.testRuns[id]!;
     if ((run.jobUid != null && uid != null && run.jobUid != uid) ||
         (rejected && run.jobUid != null) ||
-        (run.rejected && uid != null)) {
+        (run.rejected && uid != null) ||
+        (run.finalPodUid != null &&
+            finalPodUid != null &&
+            run.finalPodUid != finalPodUid)) {
       throw const GcmException(
         GcmErrorCode.conflict,
         'Kubernetes 测试 Job 身份已变更。',
@@ -601,6 +606,10 @@ class DirectoryRegistry {
         (!finished || run.finished) &&
         (!executed || run.executed) &&
         (podUids == null || run.podUids != null) &&
+        (finalPodUid == null || finalPodUid == run.finalPodUid) &&
+        retryPodCleanup.entries.every(
+          (entry) => run.retryPodCleanup[entry.key] == entry.value,
+        ) &&
         (cleanup == null || cleanup == run.cleanup)) {
       return run;
     }
@@ -611,6 +620,8 @@ class DirectoryRegistry {
       executed: executed,
       podUids: podUids,
       cleanup: cleanup,
+      finalPodUid: finalPodUid,
+      retryPodCleanup: retryPodCleanup,
     );
     data.testRuns[id] = updated;
     await _write(data);

@@ -79,10 +79,12 @@ extension KubernetesTestRetention on KubernetesService {
         observed.state != KubernetesTestState.failed) {
       return true;
     }
-    final attempts = await _testPods(session, observed.run);
+    final attempts = await _testPods(session, observed.run, all: true);
     final result = KubernetesWorkspaceTests._finalAttempt(
       observed.state,
       attempts,
+      observed.run.finalPodUid,
+      observed._nativeFailedPods,
     );
     if (result == null) return true;
     if (result.pod.terminating ||
@@ -102,12 +104,21 @@ extension KubernetesTestRetention on KubernetesService {
       return true;
     }
     await _verifyRetentionNamespace(session, registry, observed.run);
-    await registry.recordKubernetesTestSubmission(
+    final recorded = await registry.recordKubernetesTestSubmission(
       current.id,
       executed: true,
       podUids: _podIdentities(attempts),
     );
-    var pending = false;
+    var pending =
+        !recorded.keep &&
+        (attempts.length > 1 || recorded.retryPodCleanup.isNotEmpty) &&
+        await _retireRetryPods(
+          session,
+          registry,
+          recorded,
+          observed.state,
+          result,
+        );
     for (final older
         in runs.skipWhile((item) => item.id != current.id).skip(1)) {
       if (!older.finished ||
@@ -170,6 +181,115 @@ extension KubernetesTestRetention on KubernetesService {
     for (final attempt in attempts) attempt.pod.name: attempt.pod.uid,
   };
 
+  Future<bool> _retireRetryPods(
+    KubernetesTestDeleteSession session,
+    DirectoryRegistry registry,
+    KubernetesTestRun run,
+    KubernetesTestState state,
+    _TestAttempt result,
+  ) => registry.withKubernetesNamespaceLock(
+    run.targetId,
+    run.namespace,
+    () async {
+      final attempts = await _testPods(session, run, all: true);
+      final current = KubernetesWorkspaceTests._finalAttempt(state, attempts);
+      if (current?.pod.uid != result.pod.uid ||
+          attempts.any(
+            (entry) =>
+                entry.pod.phase != 'Failed' && entry.pod.uid != result.pod.uid,
+          )) {
+        return false;
+      }
+      final known = run.podUids!;
+      final present = _podIdentities(attempts);
+      final outcomes = <String, KubernetesTestCleanup>{
+        for (final entry in run.retryPodCleanup.entries)
+          if (known[entry.key] != present[entry.key] &&
+              (entry.value == KubernetesTestCleanup.accepted ||
+                  entry.value == KubernetesTestCleanup.deleting ||
+                  entry.value == KubernetesTestCleanup.unavailable))
+            entry.key: KubernetesTestCleanup.gone,
+      };
+      final candidates = attempts.where(
+        (entry) =>
+            entry.pod.uid != result.pod.uid &&
+            known[entry.pod.name] == entry.pod.uid,
+      );
+      for (final candidate in candidates) {
+        final pod = candidate.pod;
+        outcomes[pod.name] = await _retireRetryPod(
+          session,
+          registry,
+          run,
+          state,
+          candidate,
+          result,
+          attempts.length,
+        );
+        await registry.recordKubernetesTestSubmission(
+          run.id,
+          retryPodCleanup: {pod.name: outcomes[pod.name]!},
+        );
+      }
+      await registry.recordKubernetesTestSubmission(
+        run.id,
+        retryPodCleanup: outcomes,
+      );
+      return outcomes.values.any(
+        (state) =>
+            state == KubernetesTestCleanup.accepted ||
+            state == KubernetesTestCleanup.deleting,
+      );
+    },
+  );
+
+  Future<KubernetesTestCleanup> _retireRetryPod(
+    KubernetesTestDeleteSession session,
+    DirectoryRegistry registry,
+    KubernetesTestRun run,
+    KubernetesTestState state,
+    _TestAttempt candidate,
+    _TestAttempt result,
+    int attemptCount,
+  ) async {
+    if (!KubernetesWorkspaceTests._createdBefore(candidate, result)) {
+      return KubernetesTestCleanup.protected;
+    }
+    final pod = candidate.pod;
+    final path = _testPodPath(run, pod);
+    try {
+      final raw = await _currentRetirablePod(session, run, path, pod);
+      if (raw == null) return KubernetesTestCleanup.gone;
+      if (_object(raw['status'])['phase'] != 'Failed' ||
+          _object(raw['metadata'])['creationTimestamp'] != candidate.created ||
+          !await _verifyRetentionResult(
+            session,
+            run,
+            state,
+            result,
+            retryAttemptCount: attemptCount,
+          )) {
+        return KubernetesTestCleanup.protected;
+      }
+      // Keep the verified final identity and track an interrupted DELETE.
+      await registry.recordKubernetesTestSubmission(
+        run.id,
+        finalPodUid: result.pod.uid,
+        retryPodCleanup: {pod.name: KubernetesTestCleanup.unavailable},
+      );
+      return await _deleteTestObject(session, registry, run, path, raw);
+    } on GcmException catch (error) {
+      return error.code == GcmErrorCode.conflict
+          ? KubernetesTestCleanup.protected
+          : KubernetesTestCleanup.unavailable;
+    } on FormatException {
+      return KubernetesTestCleanup.unavailable;
+    }
+  }
+
+  static String _testPodPath(KubernetesTestRun run, KubernetesResource pod) =>
+      '/api/v1/namespaces/${run.namespace}/pods/${Uri.encodeComponent(pod.name)}';
+
   Future<KubernetesTestCleanup> _retireTestRun(
     KubernetesTestDeleteSession session,
     DirectoryRegistry registry,
@@ -198,6 +318,11 @@ extension KubernetesTestRetention on KubernetesService {
             final result = KubernetesWorkspaceTests._finalAttempt(
               state,
               attempts,
+              run.finalPodUid,
+              switch (_object(raw['status'])['failed']) {
+                final int count => count,
+                _ => null,
+              },
             );
             if (result == null ||
                 result.pod.terminating ||
@@ -222,8 +347,7 @@ extension KubernetesTestRetention on KubernetesService {
           }
           final candidates = <String, Map<String, dynamic>>{};
           for (final attempt in attempts) {
-            final path =
-                '/api/v1/namespaces/${run.namespace}/pods/${Uri.encodeComponent(attempt.pod.name)}';
+            final path = _testPodPath(run, attempt.pod);
             final pod = await _currentRetirablePod(
               session,
               run,
@@ -268,8 +392,9 @@ extension KubernetesTestRetention on KubernetesService {
     KubernetesReadSession session,
     KubernetesTestRun run,
     KubernetesTestState state,
-    _TestAttempt expected,
-  ) async {
+    _TestAttempt expected, {
+    int? retryAttemptCount,
+  }) async {
     final raw = await KubernetesService._getIfPresent(
       session,
       '${KubernetesWorkspaceTests._jobCollection(run)}/${run.jobName}',
@@ -279,8 +404,26 @@ extension KubernetesTestRetention on KubernetesService {
         _terminalJob(run, raw) != state) {
       return false;
     }
-    final path =
-        '/api/v1/namespaces/${run.namespace}/pods/${Uri.encodeComponent(expected.pod.name)}';
+    if (retryAttemptCount != null) {
+      final spec = _object(raw['spec']);
+      final status = _object(raw['status']);
+      if ((spec['parallelism'] ?? 1) != 1 ||
+          (spec['completions'] ?? 1) != 1 ||
+          (spec['managedBy'] ?? 'kubernetes.io/job-controller') !=
+              'kubernetes.io/job-controller' ||
+          (status['active'] ?? 0) != 0 ||
+          (status['terminating'] ?? 0) != 0 ||
+          (KubernetesService._condition(status, 'Complete') == true &&
+              KubernetesService._condition(status, 'Failed') == true)) {
+        return false;
+      }
+      if (state == KubernetesTestState.failed &&
+          run.finalPodUid == null &&
+          status['failed'] != retryAttemptCount) {
+        return false;
+      }
+    }
+    final path = _testPodPath(run, expected.pod);
     final pod = await KubernetesService._getIfPresent(session, path);
     if (pod == null) return false;
     final current = KubernetesService._resource(
@@ -291,6 +434,9 @@ extension KubernetesTestRetention on KubernetesService {
     return current.uid == expected.pod.uid &&
         current.name == expected.pod.name &&
         current.phase == expected.pod.phase &&
+        (retryAttemptCount == null ||
+            _object(pod['metadata'])['creationTimestamp'] ==
+                expected.created) &&
         !current.terminating &&
         KubernetesWorkspaceTests._ownedByRun(current, run) &&
         _retirablePod((pod: current, raw: pod, created: ''), run) &&
