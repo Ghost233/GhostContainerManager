@@ -230,6 +230,6 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
     KubernetesTestState.succeeded => '测试成功',
     KubernetesTestState.failed => '测试失败',
     KubernetesTestState.rejected => '提交被拒绝',
-    KubernetesTestState.unavailable => 'Job 不可用',
+    KubernetesTestState.unavailable => '状态暂无法确认',
   };
 }

@@ -1952,8 +1952,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'kubernetes_workspace_test_start',
     domain: 'kubernetes',
     title: 'Start Local Kubernetes Workspace Test',
-    description:
-        '按项目清单在工作区命名空间提交一次性 Job。首次运行可明确指定一个既有且允许关联的命名空间。返回轮次 ID、Job 身份和提交状态。',
+    description: '按项目清单在工作区命名空间提交一次性 Job。再次运行前核实上轮是否停止。上轮仍在运行或状态暂无法确认时拒绝提交。首次运行可明确指定一个既有且允许关联的命名空间。返回轮次 ID、Job 身份和提交状态。',
     inputSchema: const JsonObject(
       properties: {
         'directory': JsonString(description: '绝对管理目录', minLength: 1),

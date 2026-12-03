@@ -480,8 +480,11 @@ class KubernetesService {
     }
   }
 
-  Future<T> _read<T>(Future<T> Function(KubernetesReadSession) action) async {
-    final session = await open();
+  Future<T> _read<T>(
+    Future<T> Function(KubernetesReadSession) action, {
+    Future<KubernetesReadSession> Function()? connect,
+  }) async {
+    final session = await (connect ?? open)();
     try {
       return await action(session);
     } on FormatException {
