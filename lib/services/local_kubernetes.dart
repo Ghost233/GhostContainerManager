@@ -236,8 +236,17 @@ class LocalKubernetes {
     String path,
     String method, {
     Map<String, dynamic>? body,
-  }) async =>
-      _jsonObject(await _response(client, server, path, method, body: body));
+    String? patchType,
+  }) async => _jsonObject(
+    await _response(
+      client,
+      server,
+      path,
+      method,
+      body: body,
+      patchType: patchType,
+    ),
+  );
 
   static Future<String> _response(
     HttpClient client,
@@ -246,6 +255,7 @@ class LocalKubernetes {
     String method, {
     Map<String, dynamic>? body,
     bool plainText = false,
+    String? patchType,
   }) async {
     final relative = Uri.parse(path);
     if (relative.hasScheme ||
@@ -270,7 +280,7 @@ class LocalKubernetes {
           request.headers.set(
             HttpHeaders.contentTypeHeader,
             method == 'PATCH'
-                ? 'application/apply-patch+yaml'
+                ? patchType ?? 'application/apply-patch+yaml'
                 : 'application/json',
           );
           request.add(utf8.encode(jsonEncode(body)));
@@ -324,7 +334,7 @@ class _LocalSession
     implements
         KubernetesWriteSession,
         KubernetesLogSession,
-        KubernetesTestDeleteSession {
+        KubernetesTestStopSession {
   _LocalSession(this._client, this.target, this.defaultNamespace);
   final HttpClient _client;
   @override
@@ -367,11 +377,29 @@ class _LocalSession
     });
   }
 
+  @override
+  Future<void> suspendTestJob(
+    String path,
+    String uid,
+    String resourceVersion,
+    String runId,
+  ) async {
+    await _write('PATCH', path, {
+      'metadata': {
+        'uid': uid,
+        'resourceVersion': resourceVersion,
+        'annotations': {KubernetesTestCancellationOperations.annotation: runId},
+      },
+      'spec': {'suspend': true},
+    }, patchType: 'application/merge-patch+json');
+  }
+
   Future<Map<String, dynamic>> _write(
     String method,
     String path,
-    Map<String, dynamic> body,
-  ) async {
+    Map<String, dynamic> body, {
+    String? patchType,
+  }) async {
     if (!await LocalKubernetes._isOrbStackListener(target.server.port)) {
       throw LocalKubernetes._unverified;
     }
@@ -398,6 +426,7 @@ class _LocalSession
       request.toString(),
       method,
       body: body,
+      patchType: patchType,
     );
   }
 

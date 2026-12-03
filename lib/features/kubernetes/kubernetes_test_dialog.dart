@@ -32,6 +32,7 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
   ({KubernetesResource pod, String text})? _logs;
   bool _busy = false;
   bool _keep = false;
+  String? _statusDirectory;
 
   @override
   void dispose() {
@@ -89,8 +90,22 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
     setState(() {
       if (_status?.run.id != status.run.id) _logs = null;
       _runId.text = status.run.id;
+      _statusDirectory = directory;
       _status = status;
     });
+  });
+
+  Future<void> _cancel(KubernetesTestStatus current) => _execute(() async {
+    final status = await widget.service.cancelWorkspaceTest(
+      directory: current.run.workspace,
+      runId: current.run.id,
+    );
+    if (mounted) {
+      setState(() {
+        _status = status;
+        if (status.state == KubernetesTestState.cancelled) _logs = null;
+      });
+    }
   });
 
   Future<void> _readLogs(KubernetesTestStatus status, KubernetesResource pod) =>
@@ -109,6 +124,13 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
   @override
   Widget build(BuildContext context) {
     final status = _status;
+    final canCancel =
+        status != null &&
+        !status.run.finished &&
+        !status.run.rejected &&
+        status.run.targetId == widget.target.id &&
+        _runId.text.trim() == status.run.id &&
+        _directory.text.trim() == _statusDirectory;
     final logs = _logs;
     final theme = Theme.of(context);
     return PopScope(
@@ -122,7 +144,7 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _field(_directory, '管理目录', autofocus: true),
+            _field(_directory, '管理目录', autofocus: true, updateActions: true),
             const SizedBox(height: 12),
             _field(_file, 'Job 配置文件'),
             CheckboxListTile(
@@ -134,7 +156,7 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
                   : (value) => setState(() => _keep = value!),
             ),
             const SizedBox(height: 12),
-            _field(_runId, '轮次 ID', hint: '留空查看最近一轮'),
+            _field(_runId, '轮次 ID', hint: '留空查看最近一轮', updateActions: true),
             if (_busy) ...[
               const SizedBox(height: 12),
               const LinearProgressIndicator(),
@@ -163,7 +185,17 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
                 style: monoTextStyle(context),
               ),
               if (status.reason case final reason?) SelectableText(reason),
-              if (status.run.keep) const Text('此轮已设为保留'),
+              if (status.run.keep)
+                const Text('保留停止后仍存在的 Job 和已结束的 Pod，可查看其可用日志。'),
+              if (canCancel) const Text('取消会挂起 Job，由 Kubernetes 终止活动 Pod。'),
+              if (canCancel)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: OutlinedButton(
+                    onPressed: _busy ? null : () => _cancel(status),
+                    child: const Text('取消本轮'),
+                  ),
+                ),
               if (status.run.cleanup case final state?)
                 Text(_cleanupLabel(state)),
               for (final item in status.cleanup)
@@ -235,10 +267,12 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
     String label, {
     String? hint,
     bool autofocus = false,
+    bool updateActions = false,
   }) => TextField(
     controller: controller,
     readOnly: _busy,
     autofocus: autofocus,
+    onChanged: updateActions ? (_) => setState(() {}) : null,
     style: monoTextStyle(context),
     decoration: InputDecoration(labelText: label, hintText: hint),
   );
@@ -250,6 +284,8 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
     KubernetesTestState.succeeded => '测试成功',
     KubernetesTestState.failed => '测试失败',
     KubernetesTestState.startupFailed => '测试启动失败',
+    KubernetesTestState.cancellationUnconfirmed => '停止尚未确认',
+    KubernetesTestState.cancelled => '已取消',
     KubernetesTestState.rejected => '提交被拒绝',
     KubernetesTestState.unavailable => '状态暂无法确认',
   };

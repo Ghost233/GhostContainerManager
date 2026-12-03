@@ -10,6 +10,7 @@ export 'kubernetes_test_run.dart' show KubernetesTestCleanup;
 
 part 'kubernetes_workspace_tests.dart';
 part 'kubernetes_test_retention.dart';
+part 'kubernetes_test_cancellation.dart';
 
 enum KubernetesOwnershipKind { workspace, system, public, unassociated }
 
@@ -76,6 +77,16 @@ abstract interface class KubernetesTestDeleteSession
     String path,
     String uid,
     String? resourceVersion,
+  );
+}
+
+abstract interface class KubernetesTestStopSession
+    implements KubernetesTestDeleteSession {
+  Future<void> suspendTestJob(
+    String path,
+    String uid,
+    String resourceVersion,
+    String runId,
   );
 }
 

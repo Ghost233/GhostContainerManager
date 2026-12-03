@@ -586,6 +586,7 @@ class DirectoryRegistry {
     String? startupFailure,
     Map<String, String>? podUids,
     KubernetesTestCleanup? cleanup,
+    KubernetesTestCancellation? cancellation,
     String? finalPodUid,
     Map<String, KubernetesTestCleanup> retryPodCleanup = const {},
   }) => _locked('.lock', () async {
@@ -614,7 +615,8 @@ class DirectoryRegistry {
         retryPodCleanup.entries.every(
           (entry) => run.retryPodCleanup[entry.key] == entry.value,
         ) &&
-        (cleanup == null || cleanup == run.cleanup)) {
+        (cleanup == null || cleanup == run.cleanup) &&
+        (cancellation == null || cancellation == run.cancellation)) {
       return run;
     }
     final updated = run.recordSubmission(
@@ -625,6 +627,7 @@ class DirectoryRegistry {
       startupFailure: startupFailure,
       podUids: podUids,
       cleanup: cleanup,
+      cancellation: cancellation,
       finalPodUid: finalPodUid,
       retryPodCleanup: retryPodCleanup,
     );

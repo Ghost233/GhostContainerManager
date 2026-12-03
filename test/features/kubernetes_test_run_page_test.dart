@@ -36,6 +36,54 @@ spec:
   });
   tearDown(() => project.delete(recursive: true));
 
+  testWidgets('desktop cancels the displayed run and shows cleanup', (
+    tester,
+  ) async {
+    final session = _Session();
+    final service = KubernetesService(
+      open: () async => session,
+      directoryRegistry: registry,
+      testObservationInterval: const Duration(days: 1),
+    );
+    addTearDown(service.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: KubernetesPage(service: service)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('运行工作区测试'));
+    await tester.pumpAndSettle();
+    final fields = find.byType(TextField);
+    await tester.enterText(fields.at(0), manifest.parent.path);
+    await tester.enterText(fields.at(1), manifest.path);
+    Future<void> press(String action, String status) async {
+      await tester.runAsync(() async {
+        await tester.tap(find.text(action));
+        for (var i = 0; i < 150 && find.text(status).evaluate().isEmpty; i++) {
+          await tester.pump(const Duration(milliseconds: 17));
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(
+        find.text(status),
+        findsOneWidget,
+        reason: tester
+            .widgetList<SelectableText>(find.byType(SelectableText))
+            .map((item) => item.data)
+            .toString(),
+      );
+    }
+
+    await press('运行', '已提交');
+    await press('取消本轮', '已取消');
+    expect(find.text('原对象已不存在'), findsOneWidget);
+    expect(session.cancelled, isTrue);
+    expect(session.deleted, isTrue);
+    expect(find.text('取消本轮'), findsNothing);
+  });
+
   testWidgets(
     'desktop can submit, check a final Pod, and read native logs on demand',
     (tester) async {
@@ -87,7 +135,7 @@ spec:
       await tester.tap(keep);
       await tester.pumpAndSettle();
       await finish(() => tester.tap(find.text('运行')), find.text('已提交'));
-      expect(find.text('此轮已设为保留'), findsOneWidget);
+      expect(find.text('保留停止后仍存在的 Job 和已结束的 Pod，可查看其可用日志。'), findsOneWidget);
       expect(session.submitted, isNotNull);
       expect(session.logReads, 0);
 
@@ -142,7 +190,13 @@ spec:
   );
 }
 
-class _Session implements KubernetesWriteSession, KubernetesLogSession {
+class _Session
+    implements
+        KubernetesWriteSession,
+        KubernetesLogSession,
+        KubernetesTestStopSession {
+  bool cancelled = false;
+  bool deleted = false;
   Map<String, dynamic>? submitted;
   bool complete = false;
   bool retried = false;
@@ -170,11 +224,13 @@ class _Session implements KubernetesWriteSession, KubernetesLogSession {
     'metadata': {
       ...submitted!['metadata'] as Map<String, dynamic>,
       'uid': 'job-uid',
+      'resourceVersion': '1',
     },
     'status': {
       if (startupFailed) 'failed': 1,
       'conditions': [
         if (complete) {'type': 'Complete', 'status': 'True'},
+        if (cancelled) {'type': 'Suspended', 'status': 'True'},
         if (startupFailed)
           {
             'type': 'Failed',
@@ -246,9 +302,15 @@ class _Session implements KubernetesWriteSession, KubernetesLogSession {
         'items': [if (retried) retry, if (complete || startupFailed) pod],
       },
       '/api/v1/namespaces/workspace/pods/test-attempt' => pod,
+      '/api/v1/namespaces/workspace/services' => {
+        'metadata': <String, dynamic>{},
+        'items': <dynamic>[],
+      },
       _ when uri.path.startsWith('/apis/batch/v1/namespaces/workspace/jobs/') =>
         disconnected
             ? throw const GcmException(GcmErrorCode.timeout, '测试查询超时。')
+            : deleted
+            ? throw const GcmException(GcmErrorCode.notFound, 'Job absent')
             : job,
       _ => throw StateError(path),
     };
@@ -267,6 +329,31 @@ class _Session implements KubernetesWriteSession, KubernetesLogSession {
   @override
   Future<Map<String, dynamic>> apply(String path, Map<String, dynamic> body) =>
       throw StateError(path);
+
+  @override
+  Future<void> suspendTestJob(
+    String path,
+    String uid,
+    String version,
+    String runId,
+  ) async {
+    expect(uid, 'job-uid');
+    submitted!['metadata']['annotations'] = {
+      KubernetesTestCancellationOperations.annotation: runId,
+    };
+    submitted!['spec']['suspend'] = true;
+    cancelled = true;
+  }
+
+  @override
+  Future<void> deleteTestObject(
+    String path,
+    String uid,
+    String? resourceVersion,
+  ) async {
+    expect(uid, 'job-uid');
+    deleted = true;
+  }
 
   @override
   Future<String> readLog(String path) async {

@@ -16,6 +16,178 @@ import 'package:mcp_dart/mcp_dart.dart';
 
 void main() {
   test(
+    'HTTP MCP reconciles cancellation after a lost response and restart',
+    () async {
+      final storage = await Directory('.tooling').create(recursive: true);
+      final directory = await storage.createTemp('gcm94-cancel-');
+      addTearDown(() => directory.delete(recursive: true));
+      final manifest = await File('${directory.path}/job.yaml')
+          .writeAsString('''
+apiVersion: batch/v1
+kind: Job
+metadata: {name: check, namespace: workspace}
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers: [{name: check, image: busybox:1.37.0}]
+''');
+      final registry = DirectoryRegistry(
+        File('${directory.path}/registry.json'),
+      );
+      final bridge = FakeContainerBridge();
+      final containers = ContainerService(bridge: bridge);
+      addTearDown(containers.dispose);
+      final cluster = _Cluster();
+      Future<({McpClient client, Future<void> Function() close})> boot() async {
+        final kubernetes = KubernetesService(
+          open: () async => cluster.open(),
+          directoryRegistry: registry,
+          testObservationInterval: const Duration(days: 1),
+        );
+        final server = GcmMcpServer(
+          systemService: SystemService(bridge: bridge),
+          containerService: containers,
+          composeService: ComposeService(
+            directoryRegistry: registry,
+            containerService: containers,
+            bridge: bridge,
+          ),
+          kubernetesService: kubernetes,
+          port: 0,
+          enableJsonResponse: true,
+        );
+        await server.start();
+        final client = McpClient(
+          const Implementation(name: 'gcm94-test', version: '1'),
+          options: McpClientOptions(protocolVersion: '2025-06-18'),
+        );
+        var closed = false;
+        Future<void> close() async {
+          if (closed) return;
+          closed = true;
+          kubernetes.dispose();
+          await client.close();
+          await server.stop();
+        }
+
+        addTearDown(close);
+        await client.connect(
+          StreamableHttpClientTransport(
+            Uri.parse('http://127.0.0.1:${server.boundPort}/mcp'),
+          ),
+        );
+        return (client: client, close: close);
+      }
+
+      var app = await boot();
+      final args = {
+        'directory': directory.absolute.path,
+        'file': manifest.absolute.path,
+      };
+      Future<Map<String, dynamic>> call(
+        String action,
+        Map<String, Object?> arguments, {
+        String? error,
+      }) async {
+        final result = await app.client.callTool(
+          CallToolRequest(
+            name: 'gcm_call',
+            arguments: {
+              'tool': 'kubernetes_workspace_test_$action',
+              'arguments': arguments,
+            },
+          ),
+        );
+        expect(
+          result.isError == true,
+          error != null,
+          reason: result.structuredContent.toString(),
+        );
+        if (error != null) {
+          expect(
+            result.structuredContent!['error']['message'],
+            contains(error),
+          );
+        }
+        return result.structuredContent!;
+      }
+
+      final previous = await call('start', args);
+      final previousJob = previous['jobName'] as String;
+      cluster.finishWithPod(previousJob, failed: false);
+      final current = await call('start', args);
+      final currentJob = current['jobName'] as String;
+      final query = {
+        'directory': directory.absolute.path,
+        'runId': current['id'],
+      };
+      await call('cancel', {
+        'directory': query['directory'],
+        'runId': previous['id'],
+      }, error: '只能取消');
+      cluster.finishWithPod(currentJob, failed: true);
+      cluster.jobs[currentJob]!['status'] = {'active': 1};
+      cluster.loseStopResponse = true;
+      final pending = await call('cancel', query);
+      expect(pending['state'], 'cancellationUnconfirmed');
+      expect(pending['cancellation'], 'requested');
+      expect(cluster.jobs.keys, [previousJob, currentJob]);
+      expect(cluster.pods.keys, ['pod-job-1', 'pod-job-2']);
+      await app.close();
+      final reads = cluster.opens;
+      app = await boot();
+      expect(cluster.opens, reads);
+      await call('start', args, error: '状态暂无法确认');
+      expect((await call('status', query))['state'], 'cancellationUnconfirmed');
+      cluster.jobReadError = null;
+      expect((await call('status', query))['state'], 'cancelled');
+      expect(cluster.jobs.keys, [previousJob, currentJob]);
+      expect(cluster.pods.keys, ['pod-job-1', 'pod-job-2']);
+      expect((await call('status', query))['cleanupState'], 'unavailable');
+      cluster.deferDeletion = 'pod-job-2';
+      final cleaning = await call('cancel', query);
+      expect(cleaning['state'], 'cancelled');
+      expect(cleaning['cleanupState'], 'deleting');
+      cluster.pods['pod-job-2']!['metadata']['uid'] = 'replacement-uid';
+      cluster.pods['pod-job-2']!['metadata']['ownerReferences'] = [];
+      final cancelled = await call('cancel', query);
+      expect(cluster.stopRequests, 1);
+      expect(cancelled['state'], 'cancelled');
+      expect(cancelled['cleanupState'], 'gone');
+      expect((await call('status', query))['state'], 'cancelled');
+      expect(cluster.jobs.keys, [previousJob]);
+      expect(cluster.pods.keys, ['pod-job-1', 'pod-job-2']);
+      expect(cluster.pods['pod-job-2']!['metadata']['uid'], 'replacement-uid');
+      expect(currentJob, isNot(previousJob));
+
+      cluster.loseStopResponse = false;
+      cluster.finishDuringStop = true;
+      final racing = await call('start', args);
+      final racingJob = racing['jobName'] as String;
+      final raced = await call('cancel', {
+        'directory': query['directory'],
+        'runId': racing['id'],
+      });
+      expect(raced['state'], 'succeeded');
+      expect(cluster.jobs, contains(racingJob));
+
+      cluster.finishDuringStop = false;
+      final kept = await call('start', {...args, 'keep': true});
+      final keptJob = kept['jobName'] as String;
+      cluster.finishWithPod(keptJob, failed: true);
+      cluster.jobs[keptJob]!['status'] = {'active': 1};
+      final keptQuery = {'directory': query['directory'], 'runId': kept['id']};
+      final keptStatus = await call('cancel', keptQuery);
+      expect(keptStatus['state'], 'cancelled');
+      expect(keptStatus['cleanupState'], 'protected');
+      expect(keptStatus['pods'], hasLength(1));
+      expect((await call('logs', keptQuery))['logs'], 'fixture logs');
+      expect(cluster.jobs, contains(keptJob));
+    },
+  );
+
+  test(
     'reconciles a lost Job submission response after restarting GCM',
     () async {
       final storage = await Directory('.tooling').create(recursive: true);
@@ -469,11 +641,18 @@ spec:
 
 const _timeout = GcmException(GcmErrorCode.timeout, 'synthetic timeout');
 
-class _Cluster implements KubernetesWriteSession, KubernetesTestDeleteSession {
+class _Cluster
+    implements
+        KubernetesWriteSession,
+        KubernetesTestStopSession,
+        KubernetesLogSession {
   final jobs = <String, Map<String, dynamic>>{};
   final pods = <String, Map<String, dynamic>>{};
   final services = <Map<String, dynamic>>[];
   String? deferDeletion;
+  bool loseStopResponse = false;
+  bool finishDuringStop = false;
+  int stopRequests = 0;
 
   void finishWithPod(String name, {required bool failed, String? podName}) {
     final job = jobs[name]!;
@@ -484,6 +663,7 @@ class _Cluster implements KubernetesWriteSession, KubernetesTestDeleteSession {
         'namespace': 'workspace',
         'name': podUid,
         'uid': podUid,
+        'resourceVersion': '1',
         'creationTimestamp': podName == null
             ? '2026-12-03T00:00:10Z'
             : '2026-12-03T00:00:00Z',
@@ -525,7 +705,9 @@ class _Cluster implements KubernetesWriteSession, KubernetesTestDeleteSession {
       'failed': pods.values
           .where(
             (pod) =>
-                pod['metadata']['ownerReferences'][0]['uid'] == uid &&
+                (pod['metadata']['ownerReferences'] as List).any(
+                  (owner) => owner['uid'] == uid,
+                ) &&
                 pod['status']['phase'] == 'Failed',
           )
           .length,
@@ -601,7 +783,7 @@ class _Cluster implements KubernetesWriteSession, KubernetesTestDeleteSession {
     final metadata = body['metadata'] as Map<String, dynamic>;
     final job = {
       ...body,
-      'metadata': {...metadata, 'uid': 'job-$posts'},
+      'metadata': {...metadata, 'uid': 'job-$posts', 'resourceVersion': '1'},
       'status': {'active': 1},
     };
     jobs[metadata['name'] as String] = job;
@@ -612,6 +794,40 @@ class _Cluster implements KubernetesWriteSession, KubernetesTestDeleteSession {
   @override
   Future<Map<String, dynamic>> apply(String path, Map<String, dynamic> body) =>
       throw StateError(path);
+
+  @override
+  Future<void> suspendTestJob(
+    String path,
+    String uid,
+    String version,
+    String runId,
+  ) async {
+    final job = jobs[Uri.parse(path).pathSegments.last]!;
+    expect(job['metadata']['uid'], uid);
+    expect(job['metadata']['resourceVersion'], version);
+    stopRequests++;
+    job['metadata']['resourceVersion'] = '2';
+    if (finishDuringStop) {
+      finishWithPod(Uri.parse(path).pathSegments.last, failed: false);
+      throw const GcmException(
+        GcmErrorCode.conflict,
+        'Job changed during stop',
+      );
+    }
+    job['metadata']['annotations'] = {
+      KubernetesTestCancellationOperations.annotation: runId,
+    };
+    job['spec']['suspend'] = true;
+    job['status'] = {
+      'conditions': [
+        {'type': 'Suspended', 'status': 'True'},
+      ],
+    };
+    if (loseStopResponse) {
+      jobReadError = _timeout;
+      throw _timeout;
+    }
+  }
 
   @override
   Future<void> deleteTestObject(
@@ -628,6 +844,9 @@ class _Cluster implements KubernetesWriteSession, KubernetesTestDeleteSession {
     }
     objects.remove(name);
   }
+
+  @override
+  Future<String> readLog(String path) async => 'fixture logs';
 
   @override
   void close() {}

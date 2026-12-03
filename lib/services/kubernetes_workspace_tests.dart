@@ -7,6 +7,8 @@ enum KubernetesTestState {
   succeeded,
   failed,
   startupFailed,
+  cancellationUnconfirmed,
+  cancelled,
   rejected,
   unavailable,
 }
@@ -245,7 +247,9 @@ extension KubernetesWorkspaceTests on KubernetesService {
       throw _unconfirmed(run, cause: error);
     }
     switch (observed.state) {
-      case KubernetesTestState.succeeded || KubernetesTestState.failed:
+      case KubernetesTestState.succeeded ||
+          KubernetesTestState.failed ||
+          KubernetesTestState.cancelled:
         return;
       case KubernetesTestState.running:
         throw _busy(observed.run);
@@ -263,7 +267,26 @@ extension KubernetesWorkspaceTests on KubernetesService {
       return KubernetesTestStatus(run, KubernetesTestState.rejected);
     }
     try {
-      return await _read((session) => _testStatus(session, registry, run));
+      return await registry.withKubernetesWorkspaceLock(
+        run.workspace,
+        () async {
+          final current = (await registry.kubernetesTestRuns(run.workspace))
+              .firstWhere((item) => item.id == run.id);
+          if (current.cancellation == KubernetesTestCancellation.confirmed &&
+              !current.keep) {
+            return KubernetesTestCancellationOperations._cancelledStatus(
+              current,
+            );
+          }
+          try {
+            return await _read(
+              (session) => _testStatus(session, registry, current),
+            );
+          } on GcmException catch (error) {
+            return _testStatusUnavailable(current, error.message);
+          }
+        },
+      );
     } on GcmException catch (error) {
       return _testStatusUnavailable(run, error.message);
     } on FormatException {
@@ -279,45 +302,51 @@ extension KubernetesWorkspaceTests on KubernetesService {
     String? container,
   }) async {
     final (registry, run) = await _findTestRun(directory, runId);
-    return _read((session) async {
-      if (session is! KubernetesLogSession) throw _logsUnavailable;
-      try {
-        final status = await _testStatus(session, registry, run);
-        final pod = podUid == null
-            ? status.finalPod ??
-                  (status.state == KubernetesTestState.running
-                      ? status.pods.lastOrNull
-                      : null)
-            : status.pods.where((item) => item.uid == podUid).firstOrNull;
-        if (pod == null) throw _logsUnavailable;
-        final base =
-            '/api/v1/namespaces/${run.namespace}/pods/${Uri.encodeComponent(pod.name)}';
-        final query = Uri(
-          queryParameters: {
-            'container': ?container,
-            'tailLines': '1000',
-            'limitBytes': '262144',
-          },
-        ).query;
-        final logs = await session.readLog('$base/log?$query');
-        final current = KubernetesService._resource(
-          KubernetesKind.pod,
-          run.namespace,
-          await session.get(base),
-        );
-        if (current.uid != pod.uid || !_ownedByRun(current, status.run)) {
-          throw _logsUnavailable;
+    return registry.withKubernetesWorkspaceLock(run.workspace, () async {
+      final stored = (await registry.kubernetesTestRuns(run.workspace))
+          .firstWhere((item) => item.id == run.id);
+      return _read((session) async {
+        if (session is! KubernetesLogSession) throw _logsUnavailable;
+        try {
+          final status = await _testStatus(session, registry, stored);
+          final pod = podUid == null
+              ? status.finalPod ??
+                    (status.state == KubernetesTestState.running ||
+                            (status.state == KubernetesTestState.cancelled &&
+                                status.run.keep)
+                        ? status.pods.lastOrNull
+                        : null)
+              : status.pods.where((item) => item.uid == podUid).firstOrNull;
+          if (pod == null) throw _logsUnavailable;
+          final base =
+              '/api/v1/namespaces/${run.namespace}/pods/${Uri.encodeComponent(pod.name)}';
+          final query = Uri(
+            queryParameters: {
+              'container': ?container,
+              'tailLines': '1000',
+              'limitBytes': '262144',
+            },
+          ).query;
+          final logs = await session.readLog('$base/log?$query');
+          final current = KubernetesService._resource(
+            KubernetesKind.pod,
+            run.namespace,
+            await session.get(base),
+          );
+          if (current.uid != pod.uid || !_ownedByRun(current, status.run)) {
+            throw _logsUnavailable;
+          }
+          await _verifyTestNamespace(session, registry, run);
+          return (run: status.run, pod: pod, logs: logs);
+        } on GcmException catch (error) {
+          if (identical(error, _logsUnavailable)) rethrow;
+          throw GcmException(
+            error.code,
+            _logsUnavailable.message,
+            hint: error.message,
+          );
         }
-        await _verifyTestNamespace(session, registry, run);
-        return (run: status.run, pod: pod, logs: logs);
-      } on GcmException catch (error) {
-        if (identical(error, _logsUnavailable)) rethrow;
-        throw GcmException(
-          error.code,
-          _logsUnavailable.message,
-          hint: error.message,
-        );
-      }
+      });
     });
   }
 
@@ -352,6 +381,9 @@ extension KubernetesWorkspaceTests on KubernetesService {
     if (run.rejected) {
       return KubernetesTestStatus(run, KubernetesTestState.rejected);
     }
+    if (run.cancellation == KubernetesTestCancellation.confirmed) {
+      return KubernetesTestCancellationOperations._cancelledStatus(run);
+    }
     await _verifyTestNamespace(session, registry, run);
     final raw = await KubernetesService._getIfPresent(
       session,
@@ -359,6 +391,11 @@ extension KubernetesWorkspaceTests on KubernetesService {
     );
     if (raw == null) {
       if (run.startupFailure != null) return _startupFailedStatus(run);
+      if (run.cancellation != null && !run.finished) {
+        return KubernetesTestCancellationOperations._cancellationUnconfirmed(
+          run,
+        );
+      }
       return run.jobUid == null
           ? _submissionUnknown(run)
           : KubernetesTestStatus(
@@ -383,6 +420,27 @@ extension KubernetesWorkspaceTests on KubernetesService {
       uid: job.uid,
       finished: completed || failed,
     );
+    if (recorded.cancellation == KubernetesTestCancellation.confirmed) {
+      return KubernetesTestCancellationOperations._cancelledStatus(recorded);
+    }
+    if (recorded.cancellation == KubernetesTestCancellation.requested &&
+        !recorded.finished) {
+      final terminal =
+          KubernetesService._condition(native, 'Complete') == true ||
+          KubernetesService._condition(native, 'Failed') == true;
+      final spec = _object(raw['spec']);
+      if (terminal || spec['suspend'] == true || (native['active'] ?? 0) == 0) {
+        return _observeCancellation(
+          session,
+          registry,
+          recorded,
+          raw,
+          job,
+          native,
+          stopped && !terminal,
+        );
+      }
+    }
     return KubernetesTestStatus(
       recorded,
       completed
@@ -403,6 +461,9 @@ extension KubernetesWorkspaceTests on KubernetesService {
     KubernetesTestRun run,
   ) async {
     final observed = await _observeTestJob(session, registry, run);
+    if (observed.state == KubernetesTestState.cancelled && observed.run.keep) {
+      return _cancelledTestWithPods(session, registry, observed.run);
+    }
     if (observed.state != KubernetesTestState.running &&
         observed.state != KubernetesTestState.succeeded &&
         observed.state != KubernetesTestState.failed) {
@@ -533,7 +594,14 @@ extension KubernetesWorkspaceTests on KubernetesService {
   static KubernetesTestStatus _testStatusUnavailable(
     KubernetesTestRun run,
     String reason,
-  ) => run.startupFailure != null
+  ) => run.cancellation == KubernetesTestCancellation.confirmed
+      ? KubernetesTestCancellationOperations._cancelledStatus(run)
+      : run.cancellation != null && !run.finished
+      ? KubernetesTestCancellationOperations._cancellationUnconfirmed(
+          run,
+          reason,
+        )
+      : run.startupFailure != null
       ? _startupFailedStatus(run, reason: reason)
       : KubernetesTestStatus(
           run,
