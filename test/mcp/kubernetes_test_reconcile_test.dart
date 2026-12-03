@@ -1,8 +1,12 @@
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ghost_container_manager/bridge/container_bridge.dart';
+import 'package:ghost_container_manager/bridge/docker_container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/mcp/mcp_server.dart';
+import 'package:ghost_container_manager/services/compose_service.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
@@ -33,36 +37,83 @@ spec:
       final containers = ContainerService(bridge: bridge);
       addTearDown(containers.dispose);
       final registryFile = File('${directory.path}/registry.json');
+      final composeId = 'a' * 64;
+      var composeRuns = 0;
+      var composeRemovals = 0;
+      final compose = ComposeService(
+        directoryRegistry: DirectoryRegistry(registryFile),
+        containerService: containers,
+        bridge: DockerContainerBridge(
+          runner: (arguments, _) async {
+            BridgeCommandResult result(String output) =>
+                BridgeCommandResult(exitCode: 0, stdout: output, stderr: '');
+            if (arguments.contains('--help')) return result('up down');
+            if (arguments.contains('config')) return result('{"name":"probe"}');
+            if (arguments.contains('ls')) return result('');
+            if (arguments.contains('run')) {
+              composeRuns++;
+              return result('compose stdout');
+            }
+            if (arguments.contains('inspect')) {
+              return result(
+                jsonEncode([
+                  composeId,
+                  {
+                    'io.ghostcontainermanager.compose.task': arguments.last,
+                    'com.docker.compose.project': 'probe',
+                    'com.docker.compose.service': 'check',
+                  },
+                  {'Status': 'exited', 'Error': '', 'ExitCode': 0},
+                ]),
+              );
+            }
+            expect(arguments, ['container', 'rm', '--volumes', composeId]);
+            composeRemovals++;
+            return result('');
+          },
+        ),
+      );
       final args = {
         'directory': directory.absolute.path,
         'file': manifest.absolute.path,
       };
       const start = 'kubernetes_workspace_test_start';
       const status = 'kubernetes_workspace_test_status';
-      Future<({GcmMcpServer server, McpClient client})> boot() async {
+      Future<({McpClient client, Future<void> Function() close})> boot() async {
+        final kubernetes = KubernetesService(
+          open: () async => cluster.open(),
+          directoryRegistry: DirectoryRegistry(registryFile),
+          testObservationInterval: const Duration(milliseconds: 250),
+        );
         final server = GcmMcpServer(
           systemService: SystemService(bridge: bridge),
           containerService: containers,
-          kubernetesService: KubernetesService(
-            open: () async => cluster.open(),
-            directoryRegistry: DirectoryRegistry(registryFile),
-          ),
+          composeService: compose,
+          kubernetesService: kubernetes,
           port: 0,
           enableJsonResponse: true,
         );
         await server.start();
-        addTearDown(server.stop);
         final client = McpClient(
           const Implementation(name: 'gcm89-test', version: '1'),
           options: McpClientOptions(protocolVersion: '2025-06-18'),
         );
-        addTearDown(client.close);
+        var closed = false;
+        Future<void> close() async {
+          if (closed) return;
+          closed = true;
+          kubernetes.dispose();
+          await client.close();
+          await server.stop();
+        }
+
+        addTearDown(close);
         await client.connect(
           StreamableHttpClientTransport(
             Uri.parse('http://127.0.0.1:${server.boundPort}/mcp'),
           ),
         );
-        return (server: server, client: client);
+        return (client: client, close: close);
       }
 
       Future<Map<String, dynamic>> call(
@@ -92,8 +143,7 @@ spec:
       expect(first['state'], 'submissionUnknown');
       expect(first['jobUid'], isNull);
       final firstJob = first['jobName'] as String;
-      await firstApp.client.close();
-      await firstApp.server.stop();
+      await firstApp.close();
 
       final secondApp = await boot();
       expect(
@@ -148,14 +198,14 @@ spec:
       cluster.targetId = 'fixture-target';
       expect(cluster.posts, 1);
       expect(cluster.jobs.keys, [firstJob]);
-      await secondApp.client.close();
-      await secondApp.server.stop();
+      await secondApp.close();
 
       nativeJob['status'] = {
         'conditions': [
           {'type': 'Complete', 'status': 'True'},
         ],
       };
+      cluster.finishWithPod(firstJob, failed: false);
       final opensBeforeBoot = cluster.opens;
       final thirdApp = await boot();
       expect(cluster.opens, opensBeforeBoot);
@@ -168,14 +218,137 @@ spec:
         'succeeded',
       );
       expect(cluster.jobs, hasLength(2));
+      final composeResult = await call(thirdApp.client, 'compose_run', {
+        'path': args['directory'],
+        'file': '${directory.absolute.path}/compose.yaml',
+        'service': 'check',
+        'rm': false,
+      });
+      expect(composeResult['removed'], isFalse);
+      expect(composeResult['containerId'], composeId);
+      expect(composeRuns, 1);
+      expect(cluster.jobs, hasLength(2));
+      cluster.deferDeletion = firstJob;
+      cluster.finishWithPod(next['jobName'] as String, failed: true);
+      final failedQuery = {'directory': args['directory'], 'runId': next['id']};
+      Future<Map<String, dynamic>> awaitCleanup(
+        Map<String, Object?> query,
+        Object? id,
+        String state,
+      ) async {
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        final expected = contains(
+          allOf(containsPair('runId', id), containsPair('state', state)),
+        );
+        while (DateTime.now().isBefore(deadline)) {
+          final result = await call(thirdApp.client, status, query);
+          if (expected.matches(result['cleanup'], {})) return result;
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+        }
+        fail('Missing cleanup state $state for run $id');
+      }
+
+      await awaitCleanup(failedQuery, first['id'], 'accepted');
+      expect(cluster.jobs.containsKey(firstJob), isTrue);
+      await awaitCleanup(failedQuery, first['id'], 'deleting');
+      cluster.jobs.remove(firstJob);
+      final failed = await awaitCleanup(failedQuery, first['id'], 'gone');
+      expect(failed['state'], 'failed');
+      expect(failed['finalPod']['uid'], 'pod-job-2');
+      expect(cluster.jobs.keys, [next['jobName']]);
+      expect(composeRuns, 1);
+      expect(composeRemovals, 0);
+
+      final unstarted = await call(thirdApp.client, start, args);
+      cluster.finishWithPod(unstarted['jobName'] as String, failed: true);
+      cluster.pods['pod-job-3']!['status']['containerStatuses'] = [];
+      final unstartedQuery = {
+        'directory': args['directory'],
+        'runId': unstarted['id'],
+      };
+      expect(
+        (await call(thirdApp.client, status, unstartedQuery))['executed'],
+        isFalse,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(cluster.jobs.keys, [next['jobName'], unstarted['jobName']]);
+
+      final succeeding = await call(thirdApp.client, start, args);
+      cluster.finishWithPod(succeeding['jobName'] as String, failed: false);
+      // A same-name object with a new UID cannot inherit the recorded result.
+      cluster.jobs[next['jobName']]!['metadata']['uid'] = 'replacement-job';
+      final succeedingQuery = {
+        'directory': args['directory'],
+        'runId': succeeding['id'],
+      };
+      final result = await awaitCleanup(succeedingQuery, next['id'], 'gone');
+      expect(result['state'], 'succeeded');
+      expect(
+        cluster.jobs[next['jobName']]!['metadata']['uid'],
+        'replacement-job',
+      );
+      expect(cluster.jobs.containsKey(unstarted['jobName']), isTrue);
     },
   );
 }
 
 const _timeout = GcmException(GcmErrorCode.timeout, 'synthetic timeout');
 
-class _Cluster implements KubernetesWriteSession {
+class _Cluster implements KubernetesWriteSession, KubernetesTestDeleteSession {
   final jobs = <String, Map<String, dynamic>>{};
+  final pods = <String, Map<String, dynamic>>{};
+  String? deferDeletion;
+
+  void finishWithPod(String name, {required bool failed}) {
+    final job = jobs[name]!;
+    final uid = job['metadata']['uid'];
+    final podUid = 'pod-$uid';
+    job['status'] = {
+      'conditions': [
+        {'type': failed ? 'Failed' : 'Complete', 'status': 'True'},
+      ],
+    };
+    pods[podUid] = {
+      'metadata': {
+        'namespace': 'workspace',
+        'name': podUid,
+        'uid': podUid,
+        'labels': job['metadata']['labels'],
+        'ownerReferences': [
+          {
+            'controller': true,
+            'apiVersion': 'batch/v1',
+            'kind': 'Job',
+            'name': name,
+            'uid': job['metadata']['uid'],
+          },
+        ],
+      },
+      'spec': {
+        'containers': [
+          {'name': 'check'},
+        ],
+      },
+      'status': {
+        'phase': failed ? 'Failed' : 'Succeeded',
+        'containerStatuses': [
+          {
+            'name': 'check',
+            'state': {
+              'terminated': {
+                'startedAt': '2026-12-03T00:00:00Z',
+                'finishedAt': '2026-12-03T00:00:01Z',
+                'exitCode': failed ? 7 : 0,
+                'reason': failed ? 'Error' : 'Completed',
+                'containerID': 'containerd://check',
+              },
+            },
+          },
+        ],
+      },
+    };
+  }
+
   bool losePostResponse = false;
   GcmException? openError;
   GcmException? jobReadError;
@@ -209,6 +382,13 @@ class _Cluster implements KubernetesWriteSession {
         'status': {'phase': 'Active'},
       },
       '/api/v1/namespaces/workspace/pods' => {
+        'metadata': <String, dynamic>{},
+        'items': pods.values.toList(),
+      },
+      _ when uri.path.startsWith('/api/v1/namespaces/workspace/pods/') =>
+        pods[uri.pathSegments.last] ??
+            (throw const GcmException(GcmErrorCode.notFound, 'missing Pod')),
+      '/api/v1/namespaces/workspace/services' => {
         'metadata': <String, dynamic>{},
         'items': <dynamic>[],
       },
@@ -245,6 +425,22 @@ class _Cluster implements KubernetesWriteSession {
   @override
   Future<Map<String, dynamic>> apply(String path, Map<String, dynamic> body) =>
       throw StateError(path);
+
+  @override
+  Future<void> deleteTestObject(
+    String path,
+    String uid,
+    String? resourceVersion,
+  ) async {
+    final objects = path.contains('/pods/') ? pods : jobs;
+    final name = Uri.parse(path).pathSegments.last;
+    expect(objects[name]?['metadata']['uid'], uid);
+    if (name == deferDeletion) {
+      objects[name]!['metadata']['deletionTimestamp'] = '2026-12-03T00:01:00Z';
+      return;
+    }
+    objects.remove(name);
+  }
 
   @override
   void close() {}

@@ -277,6 +277,8 @@ class LocalKubernetes {
         }
         final response = await request.close();
         if (response.statusCode != HttpStatus.ok &&
+            !(method == 'DELETE' &&
+                response.statusCode == HttpStatus.accepted) &&
             (body == null || response.statusCode != HttpStatus.created)) {
           final code = switch (response.statusCode) {
             400 || 422 => GcmErrorCode.invalidArgument,
@@ -318,7 +320,11 @@ class LocalKubernetes {
   }
 }
 
-class _LocalSession implements KubernetesWriteSession, KubernetesLogSession {
+class _LocalSession
+    implements
+        KubernetesWriteSession,
+        KubernetesLogSession,
+        KubernetesTestDeleteSession {
   _LocalSession(this._client, this.target, this.defaultNamespace);
   final HttpClient _client;
   @override
@@ -347,6 +353,20 @@ class _LocalSession implements KubernetesWriteSession, KubernetesLogSession {
   Future<Map<String, dynamic>> apply(String path, Map<String, dynamic> body) =>
       _write('PATCH', path, body);
 
+  @override
+  Future<void> deleteTestObject(
+    String path,
+    String uid,
+    String? resourceVersion,
+  ) async {
+    await _write('DELETE', path, {
+      'apiVersion': 'v1',
+      'kind': 'DeleteOptions',
+      'propagationPolicy': 'Orphan',
+      'preconditions': {'uid': uid, 'resourceVersion': ?resourceVersion},
+    });
+  }
+
   Future<Map<String, dynamic>> _write(
     String method,
     String path,
@@ -363,13 +383,15 @@ class _LocalSession implements KubernetesWriteSession, KubernetesLogSession {
       throw LocalKubernetes._unverified;
     }
     final uri = Uri.parse(path);
-    final request = uri.replace(
-      queryParameters: {
-        ...uri.queryParameters,
-        'fieldManager': 'ghost-container-manager',
-        'fieldValidation': 'Strict',
-      },
-    );
+    final request = method == 'DELETE'
+        ? uri
+        : uri.replace(
+            queryParameters: {
+              ...uri.queryParameters,
+              'fieldManager': 'ghost-container-manager',
+              'fieldValidation': 'Strict',
+            },
+          );
     return LocalKubernetes._request(
       _client,
       target.server,

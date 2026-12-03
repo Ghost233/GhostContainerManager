@@ -82,7 +82,12 @@ spec:
       final fields = find.byType(TextField);
       await tester.enterText(fields.at(0), manifest.parent.path);
       await tester.enterText(fields.at(1), manifest.path);
+      final keep = find.text('保留本轮测试结果');
+      await tester.ensureVisible(keep);
+      await tester.tap(keep);
+      await tester.pumpAndSettle();
       await finish(() => tester.tap(find.text('运行')), find.text('已提交'));
+      expect(find.text('此轮已设为保留'), findsOneWidget);
       expect(session.submitted, isNotNull);
       expect(session.logReads, 0);
 

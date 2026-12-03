@@ -1,3 +1,5 @@
+enum KubernetesTestCleanup { accepted, deleting, gone, protected, unavailable }
+
 /// The identity reserved before submitting a native Kubernetes Job.
 class KubernetesTestRun {
   const KubernetesTestRun({
@@ -10,6 +12,10 @@ class KubernetesTestRun {
     this.jobUid,
     this.rejected = false,
     this.finished = false,
+    this.keep = false,
+    this.executed = false,
+    this.podUids,
+    this.cleanup,
   });
 
   static const label = 'io.ghostcontainermanager.test-run';
@@ -23,6 +29,10 @@ class KubernetesTestRun {
   final String? jobUid;
   final bool rejected;
   final bool finished;
+  final bool keep;
+  final bool executed;
+  final Map<String, String>? podUids;
+  final KubernetesTestCleanup? cleanup;
 
   Map<String, Object?> toWire() => {
     'id': id,
@@ -34,12 +44,20 @@ class KubernetesTestRun {
     'jobUid': ?jobUid,
     'rejected': rejected,
     'finished': finished,
+    'keep': keep,
+    'executed': executed,
+    'cleanupState': ?cleanup?.name,
   };
+
+  Map<String, Object?> toJson() => {...toWire(), 'podUids': ?podUids};
 
   KubernetesTestRun recordSubmission({
     String? uid,
     bool rejected = false,
     bool finished = false,
+    bool executed = false,
+    Map<String, String>? podUids,
+    KubernetesTestCleanup? cleanup,
   }) => KubernetesTestRun(
     id: id,
     workspace: workspace,
@@ -50,6 +68,10 @@ class KubernetesTestRun {
     jobUid: uid,
     rejected: rejected,
     finished: finished,
+    keep: keep,
+    executed: this.executed || executed,
+    podUids: this.podUids ?? podUids,
+    cleanup: cleanup ?? this.cleanup,
   );
 
   factory KubernetesTestRun.fromJson(String id, Object? raw) {
@@ -73,6 +95,20 @@ class KubernetesTestRun {
                 .hasMatch(namespace) &&
             namespaceUid.isNotEmpty) {
       final uid = raw['jobUid'];
+      final keep = raw['keep'] ?? false;
+      final executed = raw['executed'] ?? false;
+      final cleanup = raw['cleanupState'];
+      final podUids = raw['podUids'];
+      if (podUids != null &&
+          (podUids is! Map<String, dynamic> ||
+              podUids.values.any(
+                (value) => value is! String || value.isEmpty,
+              ))) {
+        throw const FormatException('Invalid Kubernetes test Pod identities');
+      }
+      if (keep is! bool || executed is! bool || (executed && !finished)) {
+        throw const FormatException('Invalid Kubernetes test retention');
+      }
       if (uid == null || (uid is String && uid.isNotEmpty && !rejected)) {
         return KubernetesTestRun(
           id: id,
@@ -84,6 +120,17 @@ class KubernetesTestRun {
           jobUid: uid as String?,
           rejected: rejected,
           finished: finished,
+          keep: keep,
+          executed: executed,
+          podUids: (podUids as Map<String, dynamic>?)?.cast<String, String>(),
+          cleanup: cleanup == null
+              ? null
+              : KubernetesTestCleanup.values
+                        .where((state) => state.name == cleanup)
+                        .firstOrNull ??
+                    (throw const FormatException(
+                      'Invalid Kubernetes test cleanup state',
+                    )),
         );
       }
     }

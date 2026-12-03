@@ -95,6 +95,7 @@ void registerKubernetesTools(
       final status = await service.startWorkspaceTest(
         directory: args['directory'] as String,
         file: args['file'] as String,
+        keep: args['keep'] as bool? ?? false,
         expectedTargetId: args['targetId'] as String?,
         expectedNamespaceUid: args['namespaceUid'] as String?,
       );

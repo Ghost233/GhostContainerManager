@@ -176,6 +176,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
     // the public switch stops the server without reaching into settings.
     unawaited(_mcp.setEnabled(false));
     _mcp.dispose();
+    _kubernetesService.dispose();
     _auditLifecycle?.dispose();
     _imageService.deletionAudit?.stopMaintenance();
     _menuBar.dispose();
