@@ -1,0 +1,136 @@
+import 'dart:io';
+
+import 'package:yaml/yaml.dart';
+
+import 'errors.dart';
+import 'kubernetes_service.dart';
+
+/// Deployment and Service documents maintained as native project manifests.
+class KubernetesProjectConfig {
+  KubernetesProjectConfig._(this.documents);
+
+  final List<({KubernetesKind kind, String name, Map<String, dynamic> body})>
+  documents;
+
+  static final _objectName = RegExp(
+    r'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$',
+  );
+
+  static Future<KubernetesProjectConfig> load(
+    String directory,
+    List<String> files,
+  ) async {
+    if (files.isEmpty) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        '请指定至少一个 Kubernetes 项目配置文件。',
+      );
+    }
+    final manifests =
+        <({KubernetesKind kind, String name, Map<String, dynamic> body})>[];
+    final prefix = directory.endsWith('/') ? directory : '$directory/';
+    for (final path in files) {
+      try {
+        if (!path.startsWith('/') || path.contains('\x00')) {
+          throw const FormatException();
+        }
+        final canonicalFile = await File(path).resolveSymbolicLinks();
+        if (!canonicalFile.startsWith(prefix) ||
+            await FileSystemEntity.type(canonicalFile) !=
+                FileSystemEntityType.file) {
+          throw const FormatException();
+        }
+        final content = await File(canonicalFile).readAsString();
+        for (final document in loadYamlDocuments(content)) {
+          if (document.contents.value == null) continue;
+          final body = _jsonValue(document.contents.value);
+          if (body is! Map<String, dynamic>) throw const FormatException();
+          final kind = switch (body) {
+            {'apiVersion': 'apps/v1', 'kind': 'Deployment'} =>
+              KubernetesKind.deployment,
+            {'apiVersion': 'v1', 'kind': 'Service'} => KubernetesKind.service,
+            _ => throw const GcmException(
+              GcmErrorCode.invalidArgument,
+              '服务配置仅接受原生 apps/v1 Deployment 和 v1 Service。',
+            ),
+          };
+          final metadata = body['metadata'];
+          final name = metadata is Map<String, dynamic>
+              ? metadata['name']
+              : null;
+          if (name is! String ||
+              name.length > 253 ||
+              !_objectName.hasMatch(name) ||
+              !body.containsKey('spec') ||
+              body['spec'] is! Map<String, dynamic> ||
+              body.containsKey('status') ||
+              metadata.keys.any(
+                const {
+                  'generateName',
+                  'uid',
+                  'resourceVersion',
+                  'generation',
+                  'ownerReferences',
+                  'managedFields',
+                  'deletionTimestamp',
+                  'finalizers',
+                }.contains,
+              )) {
+            throw const FormatException();
+          }
+          manifests.add((kind: kind, name: name, body: body));
+        }
+      } on FormatException {
+        throw _invalidFile;
+      } on FileSystemException {
+        throw _invalidFile;
+      }
+    }
+    if (manifests.isEmpty ||
+        manifests.map((item) => (item.kind, item.name)).toSet().length !=
+            manifests.length) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Kubernetes 服务配置须包含至少一个对象，且同类型对象名称不可重复。',
+      );
+    }
+    return KubernetesProjectConfig._(manifests);
+  }
+
+  static const _invalidFile = GcmException(
+    GcmErrorCode.invalidArgument,
+    '无法读取 Kubernetes 服务配置。请检查文件位于管理目录内，且内容为有效清单。',
+  );
+
+  String namespaceFor(String fallback) {
+    final names = {
+      for (final document in documents)
+        (document.body['metadata'] as Map<String, dynamic>)['namespace'] ??
+            fallback,
+    };
+    if (names.length != 1 || names.single is! String) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        '一次服务启动只能写入一个 Kubernetes 命名空间。',
+      );
+    }
+    return names.single as String;
+  }
+}
+
+Object? _jsonValue(Object? value) {
+  return switch (value) {
+    Map() => <String, dynamic>{
+      for (final entry in value.entries)
+        (entry.key is String
+            ? entry.key as String
+            : throw const FormatException()): _jsonValue(
+          entry.value,
+        ),
+    },
+    List() => value.map(_jsonValue).toList(),
+    double() when !value.isFinite => throw const FormatException(),
+    String() || bool() || num() || null => value,
+    _ => throw const FormatException(),
+  };
+}

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../services/errors.dart';
 import '../../services/kubernetes_service.dart';
 import '../../ui/colors.dart';
+import '../../ui/motion.dart';
 import '../../ui/text.dart';
 
 class KubernetesPage extends StatefulWidget {
@@ -28,10 +29,12 @@ class _KubernetesPageState extends State<KubernetesPage> {
     _refresh();
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh({
+    ({String targetId, String namespaceUid})? select,
+  }) async {
     final revision = ++_revision;
-    final previousTarget = _target?.id;
-    final previousNamespace = _selected?.uid;
+    final targetId = select?.targetId ?? _target?.id;
+    final namespaceUid = select?.namespaceUid ?? _selected?.uid;
     setState(() {
       _loading = true;
       _error = null;
@@ -48,9 +51,9 @@ class _KubernetesPageState extends State<KubernetesPage> {
         _namespaces = snapshot.namespaces;
         _loading = false;
       });
-      if (snapshot.target.id == previousTarget) {
+      if (snapshot.target.id == targetId) {
         for (final namespace in snapshot.namespaces) {
-          if (namespace.uid == previousNamespace) {
+          if (namespace.uid == namespaceUid) {
             await _select(namespace);
             break;
           }
@@ -59,6 +62,21 @@ class _KubernetesPageState extends State<KubernetesPage> {
     } catch (error) {
       _showError(revision, error);
     }
+  }
+
+  Future<void> _startWorkspaceServices(KubernetesTarget target) async {
+    final observed = {for (final item in _namespaces) item.name: item.uid};
+    final selection =
+        await showDialog<({String targetId, String namespaceUid})>(
+          context: context,
+          builder: (_) => _StartWorkspaceServicesDialog(
+            service: widget.service,
+            target: target,
+            observedNamespaceUids: observed,
+          ),
+        );
+    if (!mounted || selection == null) return;
+    await _refresh(select: selection);
   }
 
   Future<void> _select(KubernetesNamespace namespace) async {
@@ -110,6 +128,13 @@ class _KubernetesPageState extends State<KubernetesPage> {
               Expanded(
                 child: Text('Kubernetes 资源', style: theme.textTheme.titleLarge),
               ),
+              if (target != null && widget.service.canStartWorkspaceServices)
+                FilledButton(
+                  onPressed: _loading
+                      ? null
+                      : () => _startWorkspaceServices(target),
+                  child: const Text('启动工作区服务'),
+                ),
               IconButton(
                 tooltip: '刷新',
                 onPressed: _loading ? null : _refresh,
@@ -162,7 +187,9 @@ class _KubernetesPageState extends State<KubernetesPage> {
                     ),
                     const SizedBox(height: 8),
                     if (!_loading && _error == null && _resources.isEmpty)
-                      const Text('该命名空间暂无 Deployment、ReplicaSet、Job 或 Pod'),
+                      const Text(
+                        '该命名空间暂无 Deployment、Service、ReplicaSet、Job 或 Pod',
+                      ),
                     for (final (resource, depth) in _hierarchy())
                       _ResourceRow(resource: resource, depth: depth),
                   ],
@@ -216,6 +243,161 @@ class _KubernetesPageState extends State<KubernetesPage> {
   };
 }
 
+class _StartWorkspaceServicesDialog extends StatefulWidget {
+  const _StartWorkspaceServicesDialog({
+    required this.service,
+    required this.target,
+    required this.observedNamespaceUids,
+  });
+
+  final KubernetesService service;
+  final KubernetesTarget target;
+  final Map<String, String> observedNamespaceUids;
+
+  @override
+  State<_StartWorkspaceServicesDialog> createState() =>
+      _StartWorkspaceServicesDialogState();
+}
+
+class _StartWorkspaceServicesDialogState
+    extends State<_StartWorkspaceServicesDialog> {
+  final _form = GlobalKey<FormState>();
+  final _directory = TextEditingController();
+  final _files = TextEditingController();
+  var _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _directory.dispose();
+    _files.dispose();
+    super.dispose();
+  }
+
+  List<String> get _projectFiles => _files.text
+      .split('\n')
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .toList();
+
+  Future<void> _submit() async {
+    if (_busy || !_form.currentState!.validate()) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final deployment = await widget.service.startWorkspaceServices(
+        directory: _directory.text.trim(),
+        files: _projectFiles,
+        expectedTargetId: widget.target.id,
+        observedNamespaceUids: widget.observedNamespaceUids,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop((
+        targetId: deployment.target.id,
+        namespaceUid: deployment.namespace.uid,
+      ));
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = error is GcmException
+            ? [error.message, ?error.hint].join('\n')
+            : '启动工作区服务失败，请重试。';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return PopScope(
+      canPop: !_busy,
+      child: AlertDialog(
+        constraints: const BoxConstraints(maxWidth: 480),
+        insetPadding: const EdgeInsets.all(24),
+        scrollable: true,
+        title: const Text('启动工作区服务'),
+        content: Form(
+          key: _form,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextFormField(
+                controller: _directory,
+                autofocus: true,
+                readOnly: _busy,
+                style: monoTextStyle(context),
+                textInputAction: TextInputAction.next,
+                decoration: const InputDecoration(
+                  labelText: '管理目录',
+                  hintText: '/path/to/project',
+                  errorMaxLines: 2,
+                ),
+                validator: (value) =>
+                    value!.trim().startsWith('/') ? null : '请输入管理目录的绝对路径',
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _files,
+                readOnly: _busy,
+                style: monoTextStyle(context),
+                minLines: 2,
+                maxLines: 4,
+                decoration: const InputDecoration(
+                  labelText: '项目文件',
+                  helperText: '每行填写一个绝对路径',
+                  helperMaxLines: 2,
+                  errorMaxLines: 2,
+                ),
+                validator: (_) {
+                  final paths = _projectFiles;
+                  if (paths.isEmpty) return '请填写至少一个项目文件';
+                  if (paths.any((path) => !path.startsWith('/'))) {
+                    return '请输入项目文件的绝对路径';
+                  }
+                  return null;
+                },
+              ),
+              if (_error case final error?) ...[
+                const SizedBox(height: 12),
+                Semantics(
+                  liveRegion: true,
+                  child: SelectableText(
+                    error,
+                    style: TextStyle(color: theme.colorScheme.error),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: _busy ? null : () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: _busy ? null : _submit,
+            child: _busy
+                ? const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      GcmInlineSpinner(),
+                      SizedBox(width: 8),
+                      Text('正在启动…'),
+                    ],
+                  )
+                : const Text('启动'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _ResourceRow extends StatelessWidget {
   const _ResourceRow({required this.resource, required this.depth});
   final KubernetesResource resource;
@@ -224,17 +406,30 @@ class _ResourceRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final pod = resource.kind == KubernetesKind.pod;
-    final status = [
-      resource.phase ?? '状态未知',
-      if (resource.terminating) '正在终止',
-      if (resource.ready case final ready?) ready ? '就绪' : '未就绪',
-      ?resource.reason,
-    ].join(' · ');
-    final statusColor = switch (resource.phase) {
-      'Failed' => theme.colorScheme.error,
-      'Running' when resource.ready == true => GcmColors.stateRunning,
-      'Pending' => GcmColors.stateTransition,
+    final readiness = switch (resource.ready) {
+      true => '就绪',
+      false => '未就绪',
+      null => null,
+    };
+    final status = switch (resource.kind) {
+      KubernetesKind.pod => [
+        resource.phase ?? '状态未知',
+        if (resource.terminating) '正在终止',
+        ?readiness,
+        ?resource.reason,
+      ].join(' · '),
+      KubernetesKind.deployment => readiness ?? '状态未知',
+      _ => null,
+    };
+    final statusColor = switch ((
+      resource.kind,
+      resource.phase,
+      resource.ready,
+    )) {
+      (KubernetesKind.pod, 'Failed', _) => theme.colorScheme.error,
+      (KubernetesKind.pod, 'Running', true) ||
+      (KubernetesKind.deployment, _, true) => GcmColors.stateRunning,
+      (KubernetesKind.pod, 'Pending', _) => GcmColors.stateTransition,
       _ => GcmColors.textSecondary(context),
     };
     return Padding(
@@ -251,7 +446,7 @@ class _ResourceRow extends StatelessWidget {
             '${resource.kind.label} ${resource.name}',
             style: monoTextStyle(context),
           ),
-          if (pod)
+          if (status != null)
             Text(
               status,
               style: theme.textTheme.bodySmall?.copyWith(color: statusColor),

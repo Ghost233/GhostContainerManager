@@ -47,6 +47,61 @@ class _FakeProjectCliProcess implements ProjectCliProcess {
   void terminate() {}
 }
 
+class _WorkspaceKubernetesService extends KubernetesService {
+  _WorkspaceKubernetesService({required super.open, super.lookupOwnership});
+
+  final starts = <({String directory, List<String> files, String? targetId})>[];
+
+  @override
+  Future<
+    ({
+      KubernetesTarget target,
+      KubernetesNamespace namespace,
+      List<KubernetesResource> resources,
+    })
+  >
+  startWorkspaceServices({
+    required String directory,
+    required List<String> files,
+    String? expectedTargetId,
+    String? expectedNamespaceUid,
+    Map<String, String> observedNamespaceUids = const {},
+  }) async {
+    starts.add((
+      directory: directory,
+      files: files,
+      targetId: expectedTargetId,
+    ));
+    return (
+      target: KubernetesTarget(
+        context: 'fixture-local',
+        server: Uri.parse('https://127.0.0.1:16443'),
+        id: 'cluster-uid',
+      ),
+      namespace: KubernetesNamespace(
+        'workspace',
+        'workspace-uid',
+        'Active',
+        KubernetesOwnership.workspace(directory),
+      ),
+      resources: const [
+        KubernetesResource(
+          kind: KubernetesKind.deployment,
+          name: 'web',
+          uid: 'web-uid',
+          owners: [],
+        ),
+        KubernetesResource(
+          kind: KubernetesKind.service,
+          name: 'web',
+          uid: 'web-service-uid',
+          owners: [],
+        ),
+      ],
+    );
+  }
+}
+
 /// P2 full-wiring evidence: with every service domain handed to
 /// [GcmMcpServer], `tools/list` exposes the complete v1 surface
 /// (system/container/image/mount/network/compose), and the settings
@@ -115,20 +170,19 @@ void main() {
       final reads = <String>[];
       final fixture = KubernetesFixture(onGet: reads.add);
       var unavailable = false;
-      final server = makeServer(
-        KubernetesService(
-          open: () async {
-            if (unavailable) {
-              throw const GcmException(
-                GcmErrorCode.runtimeUnavailable,
-                '远程或无法核实为本机的 Kubernetes 目标不受支持。',
-              );
-            }
-            return fixture;
-          },
-          lookupOwnership: fixture.service.lookupOwnership,
-        ),
+      final kubernetes = _WorkspaceKubernetesService(
+        open: () async {
+          if (unavailable) {
+            throw const GcmException(
+              GcmErrorCode.runtimeUnavailable,
+              '远程或无法核实为本机的 Kubernetes 目标不受支持。',
+            );
+          }
+          return fixture;
+        },
+        lookupOwnership: fixture.service.lookupOwnership,
       );
+      final server = makeServer(kubernetes);
       await server.start();
       addTearDown(server.stop);
 
@@ -150,7 +204,7 @@ void main() {
         if (protocolVersion != null) {
           request.headers.set('mcp-protocol-version', protocolVersion);
         }
-        request.write(jsonEncode(message));
+        request.add(utf8.encode(jsonEncode(message)));
         final response = await request.close();
         final body = await utf8.decoder.bind(response).join();
         return (
@@ -276,6 +330,7 @@ void main() {
         'registry_stop',
         'kubernetes_namespace_list',
         'kubernetes_resource_list',
+        'kubernetes_workspace_services_start',
       };
       expect(
         catalogNames,
@@ -309,7 +364,58 @@ void main() {
       Future<Map> query(String tool, Map<String, Object?> arguments) =>
           call('gcm_call', {'tool': tool, 'arguments': arguments});
       final help = await call('gcm_help', {'domain': 'kubernetes'});
-      expect(help['totalTools'], 2);
+      expect(help['totalTools'], 3);
+      const startTool = 'kubernetes_workspace_services_start';
+      final startHelp = await call('gcm_help', {'tool': startTool});
+      final startDefinition = startHelp['tool'] as Map;
+      expect(
+        startDefinition['annotations'],
+        containsPair('readOnlyHint', false),
+      );
+      expect(
+        startDefinition['annotations'],
+        containsPair('destructiveHint', false),
+      );
+      expect(startDefinition['inputSchema']['required'], [
+        'directory',
+        'files',
+      ]);
+      const directory = '/工程/工作区';
+      const files = ['$directory/deployment.yaml', '$directory/service.yaml'];
+      final invalidStart = await query(startTool, {
+        'directory': directory,
+        'files': [],
+      });
+      expect(invalidStart['error']['code'], 'INVALID_ARGUMENT');
+      expect(kubernetes.starts, isEmpty);
+      final started = await query(startTool, {
+        'directory': directory,
+        'files': files,
+        'targetId': 'cluster-uid',
+      });
+      final start = kubernetes.starts.single;
+      expect(start.directory, directory);
+      expect(start.files, files);
+      expect(start.targetId, 'cluster-uid');
+      expect(started['target'], containsPair('id', 'cluster-uid'));
+      expect(started['namespace'], containsPair('uid', 'workspace-uid'));
+      expect(started['namespace']['ownership'], {
+        'category': 'workspace',
+        'workspacePath': directory,
+      });
+      expect(
+        {
+          for (final resource in started['resources'] as List)
+            resource['kind']: resource['uid'],
+        },
+        {'Deployment': 'web-uid', 'Service': 'web-service-uid'},
+      );
+      final startedWithoutTarget = await query(startTool, {
+        'directory': directory,
+        'files': files,
+      });
+      expect(startedWithoutTarget['target'], started['target']);
+      expect(kubernetes.starts.last.targetId, isNull);
       final detail = await call('gcm_help', {
         'tool': 'kubernetes_namespace_list',
       });

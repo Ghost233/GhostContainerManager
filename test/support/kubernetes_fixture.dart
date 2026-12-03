@@ -38,6 +38,7 @@ class KubernetesFixture implements KubernetesReadSession {
         _namespace('kube-system'),
       ], 'next+page'),
       '/api/v1/namespaces/workspace' => _namespace('workspace'),
+      '/api/v1/namespaces/workspace/services' => _list([]),
       '/apis/apps/v1/namespaces/workspace/deployments' => _list([
         _resource('web'),
       ]),

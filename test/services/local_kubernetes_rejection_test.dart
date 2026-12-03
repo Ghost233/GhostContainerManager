@@ -2,7 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
+import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import 'package:ghost_container_manager/services/local_kubernetes.dart';
 
 void main() {
@@ -22,6 +24,19 @@ void main() {
         await request.response.close();
       });
       final config = File('${directory.path}/config');
+      final manifest = await File('${directory.path}/service.yaml')
+          .writeAsString('''
+apiVersion: v1
+kind: Service
+metadata: { name: gcm87-test, namespace: gcm87-test }
+spec:
+  ports: [{port: 8080}]
+''');
+      final ownership = File('${directory.path}/directory-registry.json');
+      final service = KubernetesService(
+        open: LocalKubernetes(kubeconfigPath: config.path).open,
+        directoryRegistry: DirectoryRegistry(ownership),
+      );
       for (final server in [
         'https://192.0.2.1:6443',
         'https://127.0.0.1:${listener.port}',
@@ -67,8 +82,22 @@ void main() {
                 ),
           ),
         );
+        await expectLater(
+          service.startWorkspaceServices(
+            directory: directory.path,
+            files: [manifest.path],
+          ),
+          throwsA(
+            isA<GcmException>().having(
+              (error) => error.code,
+              'code',
+              GcmErrorCode.runtimeUnavailable,
+            ),
+          ),
+        );
       }
       expect(requests, 0);
+      expect(await ownership.exists(), isFalse);
     },
     skip: enabled
         ? false

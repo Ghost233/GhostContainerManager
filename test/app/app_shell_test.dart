@@ -55,6 +55,105 @@ class _AppMenuChannel implements MenuBarChannel {
 BridgeCommandResult _stopped() =>
     const BridgeCommandResult(exitCode: 1, stdout: '', stderr: '');
 
+class _WorkspaceKubernetesService extends KubernetesService {
+  _WorkspaceKubernetesService(this.fixture) : super(open: () async => fixture);
+
+  final KubernetesFixture fixture;
+  final deployment = Completer<void>();
+  final calls = <({String directory, List<String> files, String? targetId})>[];
+  GcmException? startError;
+  var namespaceReads = 0;
+  static const directory = '/工程/一个带有中文及空格的 Kubernetes 项目/服务部署配置';
+  static const deploymentFile = '$directory/k8s/web.yaml';
+  static const serviceFile = '$directory/k8s/配置清单.yaml';
+  static const namespace = KubernetesNamespace(
+    'workspace-project',
+    'workspace-project-uid',
+    'Active',
+    KubernetesOwnership.workspace(directory),
+  );
+  static const resources = [
+    KubernetesResource(
+      kind: KubernetesKind.deployment,
+      name: 'project-web',
+      uid: 'project-web-uid',
+      owners: [],
+      ready: true,
+    ),
+    KubernetesResource(
+      kind: KubernetesKind.deployment,
+      name: 'project-worker',
+      uid: 'project-worker-uid',
+      owners: [],
+      ready: false,
+    ),
+    KubernetesResource(
+      kind: KubernetesKind.deployment,
+      name: 'project-cache',
+      uid: 'project-cache-uid',
+      owners: [],
+    ),
+  ];
+
+  @override
+  bool get canStartWorkspaceServices => true;
+
+  @override
+  Future<({KubernetesTarget target, List<KubernetesNamespace> namespaces})>
+  listNamespaces() async {
+    namespaceReads++;
+    final snapshot = await super.listNamespaces();
+    return (
+      target: snapshot.target,
+      namespaces: [
+        ...snapshot.namespaces,
+        if (deployment.isCompleted) namespace,
+      ],
+    );
+  }
+
+  @override
+  Future<
+    ({
+      KubernetesTarget target,
+      KubernetesNamespace namespace,
+      List<KubernetesResource> resources,
+    })
+  >
+  listResources(
+    String namespaceName, {
+    String? expectedTargetId,
+    String? expectedNamespaceUid,
+  }) async {
+    expect(namespaceName, namespace.name);
+    expect(expectedTargetId, fixture.target.id);
+    expect(expectedNamespaceUid, namespace.uid);
+    return (target: fixture.target, namespace: namespace, resources: resources);
+  }
+
+  @override
+  Future<
+    ({
+      KubernetesTarget target,
+      KubernetesNamespace namespace,
+      List<KubernetesResource> resources,
+    })
+  >
+  startWorkspaceServices({
+    required String directory,
+    required List<String> files,
+    String? expectedTargetId,
+    String? expectedNamespaceUid,
+    Map<String, String> observedNamespaceUids = const {},
+  }) async {
+    expect(observedNamespaceUids['workspace'], 'workspace-uid');
+    calls.add((directory: directory, files: files, targetId: expectedTargetId));
+    if (startError case final error?) throw error;
+    await deployment.future;
+    return (target: fixture.target, namespace: namespace, resources: resources);
+  }
+}
+
 Future<void> _pumpApp(
   WidgetTester tester,
   FakeContainerBridge fake, {
@@ -75,6 +174,165 @@ Future<void> _pumpApp(
 }
 
 void main() {
+  testWidgets('Kubernetes shows Deployment readiness independently of Pods', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1050, 1100);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final service = _WorkspaceKubernetesService(KubernetesFixture());
+    service.deployment.complete();
+    await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
+    await tester.tap(find.text('Kubernetes'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('workspace-project'));
+    await tester.pumpAndSettle();
+
+    for (final (name, status) in [
+      ('project-web', '就绪'),
+      ('project-worker', '未就绪'),
+      ('project-cache', '状态未知'),
+    ]) {
+      final rows = find.ancestor(
+        of: find.text('Deployment $name'),
+        matching: find.byType(Column),
+      );
+      expect(
+        find.descendant(of: rows.first, matching: find.text(status)),
+        findsOneWidget,
+      );
+    }
+    expect(find.textContaining(' · 就绪'), findsNothing);
+    expect(find.textContaining('正在终止'), findsNothing);
+  });
+
+  testWidgets(
+    'Kubernetes starts project files and selects the deployed namespace',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 600);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final service = _WorkspaceKubernetesService(KubernetesFixture());
+      await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
+      await tester.tap(find.text('Kubernetes'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '启动工作区服务'));
+      await tester.pumpAndSettle();
+
+      final dialog = find.byType(AlertDialog);
+      final directoryField = find.widgetWithText(TextFormField, '管理目录');
+      final filesField = find.widgetWithText(TextFormField, '项目文件');
+      final start = find.descendant(
+        of: dialog,
+        matching: find.widgetWithText(FilledButton, '启动'),
+      );
+      await tester.enterText(directoryField, 'relative/workspace');
+      const firstFile = _WorkspaceKubernetesService.deploymentFile;
+      const secondFile = _WorkspaceKubernetesService.serviceFile;
+      await tester.enterText(filesField, '$firstFile\n$secondFile');
+      await tester.tap(start);
+      await tester.pumpAndSettle();
+      expect(find.text('请输入管理目录的绝对路径'), findsOneWidget);
+      expect(service.calls, isEmpty);
+
+      await tester.enterText(
+        directoryField,
+        _WorkspaceKubernetesService.directory,
+      );
+      Focus.of(tester.element(find.text('启动'))).requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      final call = service.calls.single;
+      expect(call.directory, _WorkspaceKubernetesService.directory);
+      expect(call.files, [firstFile, secondFile]);
+      expect(call.targetId, service.fixture.target.id);
+      final inProgress = find.widgetWithText(FilledButton, '正在启动…');
+      expect(tester.widget<FilledButton>(inProgress).onPressed, isNull);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(dialog, findsOneWidget);
+
+      service.deployment.complete();
+      await tester.pumpAndSettle();
+      expect(dialog, findsNothing);
+      expect(service.namespaceReads, 2);
+      final row = find.widgetWithText(ListTile, 'workspace-project');
+      final inventory = find.descendant(
+        of: find.byType(ListView),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(row, 150, scrollable: inventory.last);
+      expect(tester.widget<ListTile>(row).selected, isTrue);
+      await tester.scrollUntilVisible(
+        find.text('Deployment project-web'),
+        150,
+        scrollable: inventory.last,
+      );
+      expect(find.text('Deployment project-web'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('Kubernetes deployment errors preserve paths for retry', (
+    tester,
+  ) async {
+    final service = _WorkspaceKubernetesService(KubernetesFixture())
+      ..startError = const GcmException(
+        GcmErrorCode.conflict,
+        '当前本机 Kubernetes 目标已变更。',
+        hint: '请刷新命名空间列表。',
+      );
+    await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
+    await tester.tap(find.text('Kubernetes'));
+    await tester.pumpAndSettle();
+    final open = find.widgetWithText(FilledButton, '启动工作区服务');
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    final dialog = find.byType(AlertDialog);
+    final directoryField = find.widgetWithText(TextFormField, '管理目录');
+    final filesField = find.widgetWithText(TextFormField, '项目文件');
+    final start = find.widgetWithText(FilledButton, '启动');
+    await tester.enterText(
+      directoryField,
+      _WorkspaceKubernetesService.directory,
+    );
+    await tester.tap(start);
+    await tester.pumpAndSettle();
+    expect(find.text('请填写至少一个项目文件'), findsOneWidget);
+    expect(service.calls, isEmpty);
+
+    await tester.enterText(filesField, _WorkspaceKubernetesService.serviceFile);
+    await tester.tap(start);
+    await tester.pumpAndSettle();
+    expect(find.text('当前本机 Kubernetes 目标已变更。\n请刷新命名空间列表。'), findsOneWidget);
+    expect(service.namespaceReads, 1);
+    expect(service.calls.single.files, [
+      _WorkspaceKubernetesService.serviceFile,
+    ]);
+
+    service.startError = null;
+    service.deployment.complete();
+    await tester.tap(start);
+    await tester.pumpAndSettle();
+    expect(service.calls, hasLength(2));
+    expect(service.calls.last.directory, service.calls.first.directory);
+    expect(service.calls.last.files, service.calls.first.files);
+    expect(dialog, findsNothing);
+    expect(service.namespaceReads, 2);
+
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(dialog, findsNothing);
+    expect(service.calls, hasLength(2));
+  });
+
   testWidgets(
     'Kubernetes sidebar opens inventory with ownership and native Pod relationships',
     (tester) async {

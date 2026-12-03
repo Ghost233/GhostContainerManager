@@ -1,4 +1,8 @@
+import 'dart:io';
+
+import 'directory_registry.dart';
 import 'errors.dart';
+import 'kubernetes_project_config.dart';
 
 enum KubernetesOwnershipKind { workspace, system, public, unassociated }
 
@@ -48,6 +52,13 @@ abstract interface class KubernetesReadSession {
   void close();
 }
 
+abstract interface class KubernetesWriteSession
+    implements KubernetesReadSession {
+  String get defaultNamespace;
+  Future<Map<String, dynamic>> post(String path, Map<String, dynamic> body);
+  Future<Map<String, dynamic>> apply(String path, Map<String, dynamic> body);
+}
+
 class KubernetesNamespace {
   const KubernetesNamespace(this.name, this.uid, this.phase, this.ownership);
 
@@ -69,6 +80,7 @@ class KubernetesNamespace {
 
 enum KubernetesKind {
   deployment('Deployment', '/apis/apps/v1', 'deployments'),
+  service('Service', '/api/v1', 'services'),
   replicaSet('ReplicaSet', '/apis/apps/v1', 'replicasets'),
   job('Job', '/apis/batch/v1', 'jobs'),
   pod('Pod', '/api/v1', 'pods');
@@ -137,10 +149,17 @@ class KubernetesResource {
 }
 
 class KubernetesService {
-  const KubernetesService({required this.open, this.lookupOwnership});
+  const KubernetesService({
+    required this.open,
+    this.lookupOwnership,
+    this.directoryRegistry,
+  });
 
   final Future<KubernetesReadSession> Function() open;
   final KubernetesOwnershipLookup? lookupOwnership;
+  final DirectoryRegistry? directoryRegistry;
+
+  bool get canStartWorkspaceServices => directoryRegistry != null;
 
   static final _namespaceName = RegExp(
     r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$',
@@ -150,6 +169,217 @@ class KubernetesService {
     'kube-public',
     'kube-node-lease',
   };
+
+  Future<
+    ({
+      KubernetesTarget target,
+      KubernetesNamespace namespace,
+      List<KubernetesResource> resources,
+    })
+  >
+  startWorkspaceServices({
+    required String directory,
+    required List<String> files,
+    String? expectedTargetId,
+    String? expectedNamespaceUid,
+    Map<String, String> observedNamespaceUids = const {},
+  }) async {
+    final registry = directoryRegistry;
+    if (registry == null) throw _writeUnavailable;
+    final workspace = await _canonicalWorkspace(registry, directory);
+    final config = await KubernetesProjectConfig.load(workspace, files);
+    return _read((session) async {
+      if (session is! KubernetesWriteSession) throw _writeUnavailable;
+      if (expectedTargetId != null && expectedTargetId != session.target.id) {
+        throw _targetChanged;
+      }
+      final name = config.namespaceFor(session.defaultNamespace);
+      _checkNamespaceName(name);
+      if (_systemNamespaces.contains(name)) throw _namespaceProtected;
+      final expectedUid = expectedNamespaceUid ?? observedNamespaceUids[name];
+      return registry.withKubernetesNamespaceLock(
+        session.target.id,
+        name,
+        () async {
+          if (await _canonicalWorkspace(registry, directory) != workspace) {
+            throw const GcmException(GcmErrorCode.conflict, '管理目录已变更，请重选目录。');
+          }
+          final path = '/api/v1/namespaces/$name';
+          final existing = await _getIfPresent(session, path);
+          if (expectedUid != null &&
+              (existing == null ||
+                  _object(existing['metadata'])['uid'] != expectedUid)) {
+            throw _namespaceChanged;
+          }
+          final raw =
+              existing ??
+              await session.post('/api/v1/namespaces', {
+                'apiVersion': 'v1',
+                'kind': 'Namespace',
+                'metadata': {'name': name},
+              });
+          final selected = await _workspaceNamespace(
+            session,
+            raw,
+            name,
+            workspace,
+          );
+          await registry.registerKubernetesNamespace(
+            workspace,
+            session.target.id,
+            selected.uid,
+          );
+          final resources = <KubernetesResource>[];
+          // The namespace lock serializes GCM calls. Native controllers may
+          // still change resourceVersion between read and apply.
+          for (final item in config.documents) {
+            final collection =
+                '${item.kind.apiPath}/namespaces/$name/${item.kind.plural}';
+            final objectPath = '$collection/${item.name}';
+            final metadata = item.body['metadata'] as Map<String, dynamic>;
+            metadata['namespace'] = name;
+            final applied = await _applyService(
+              session,
+              objectPath,
+              item.body,
+              verifyNamespace: () => _assertWorkspaceNamespace(
+                session,
+                path,
+                name,
+                workspace,
+                selected.uid,
+              ),
+            );
+            final resource = _resource(item.kind, name, applied);
+            if (resource.name != item.name ||
+                (metadata.containsKey('uid') &&
+                    resource.uid != metadata['uid'])) {
+              throw const FormatException();
+            }
+            resources.add(resource);
+          }
+          final associated = await _assertWorkspaceNamespace(
+            session,
+            path,
+            name,
+            workspace,
+            selected.uid,
+          );
+          return (
+            target: session.target,
+            namespace: associated,
+            resources: resources,
+          );
+        },
+      );
+    });
+  }
+
+  static Future<Map<String, dynamic>> _applyService(
+    KubernetesWriteSession session,
+    String path,
+    Map<String, dynamic> body, {
+    required Future<KubernetesNamespace> Function() verifyNamespace,
+  }) async {
+    final metadata = _object(body['metadata']);
+    final existing = await _getIfPresent(session, path);
+    await verifyNamespace();
+    // Use the same server-side apply manager for creation and updates.
+    if (existing == null) return session.apply(path, body);
+    final recorded = _object(existing['metadata']);
+    if (recorded['name'] != metadata['name'] ||
+        recorded['namespace'] != metadata['namespace']) {
+      throw const FormatException();
+    }
+    final uid = _text(recorded['uid']);
+    var version = _text(recorded['resourceVersion']);
+    metadata['uid'] = uid;
+    for (var attempt = 0; ; attempt++) {
+      metadata['resourceVersion'] = version;
+      try {
+        return await session.apply(path, body);
+      } on GcmException catch (error) {
+        if (error.code != GcmErrorCode.conflict || attempt >= 2) rethrow;
+        await verifyNamespace();
+        final current = await _getIfPresent(session, path);
+        final latest = _object(
+          current?['metadata'] ?? const <String, dynamic>{},
+        );
+        if (latest['uid'] != uid) rethrow;
+        final next = _text(latest['resourceVersion']);
+        if (next == version) rethrow;
+        version = next;
+      }
+    }
+  }
+
+  static Future<String> _canonicalWorkspace(
+    DirectoryRegistry registry,
+    String path,
+  ) async {
+    try {
+      return await registry.canonicalPath(path);
+    } on ArgumentError {
+      throw _invalidWorkspace;
+    } on FileSystemException {
+      throw _invalidWorkspace;
+    }
+  }
+
+  static Future<Map<String, dynamic>?> _getIfPresent(
+    KubernetesReadSession session,
+    String path,
+  ) async {
+    try {
+      return await session.get(path);
+    } on GcmException catch (error) {
+      if (error.code == GcmErrorCode.notFound) return null;
+      rethrow;
+    }
+  }
+
+  Future<KubernetesNamespace> _workspaceNamespace(
+    KubernetesReadSession session,
+    Map<String, dynamic> raw,
+    String name,
+    String workspace,
+  ) async {
+    final selected = await _namespace(session, raw);
+    if (selected.name != name) throw const FormatException();
+    final ownership = selected.ownership;
+    if (ownership.kind == KubernetesOwnershipKind.public ||
+        ownership.kind == KubernetesOwnershipKind.system) {
+      throw _namespaceProtected;
+    }
+    if (ownership.kind == KubernetesOwnershipKind.workspace &&
+        ownership.workspacePath != workspace) {
+      throw const GcmException(
+        GcmErrorCode.conflict,
+        '该 Kubernetes 命名空间已归属其他工作区。',
+      );
+    }
+    if (selected.phase != 'Active' ||
+        _object(raw['metadata'])['deletionTimestamp'] != null) {
+      throw const GcmException(GcmErrorCode.conflict, 'Kubernetes 命名空间当前不可写入。');
+    }
+    return selected;
+  }
+
+  Future<KubernetesNamespace> _assertWorkspaceNamespace(
+    KubernetesReadSession session,
+    String path,
+    String name,
+    String workspace,
+    String uid,
+  ) async {
+    final raw = await _getIfPresent(session, path);
+    if (raw == null || _object(raw['metadata'])['uid'] != uid) {
+      throw _namespaceChanged;
+    }
+    final current = await _workspaceNamespace(session, raw, name, workspace);
+    if (current.ownership.workspacePath != workspace) throw _namespaceChanged;
+    return current;
+  }
 
   Future<({KubernetesTarget target, List<KubernetesNamespace> namespaces})>
   listNamespaces() => _read((session) async {
@@ -173,18 +403,10 @@ class KubernetesService {
     String? expectedTargetId,
     String? expectedNamespaceUid,
   }) async {
-    if (!_namespaceName.hasMatch(namespace)) {
-      throw const GcmException(
-        GcmErrorCode.invalidArgument,
-        'Kubernetes 命名空间名称无效。',
-      );
-    }
+    _checkNamespaceName(namespace);
     return _read((session) async {
       if (expectedTargetId != null && expectedTargetId != session.target.id) {
-        throw const GcmException(
-          GcmErrorCode.conflict,
-          '当前本机 Kubernetes 目标已变更，请刷新命名空间列表。',
-        );
+        throw _targetChanged;
       }
       final namespacePath = '/api/v1/namespaces/$namespace';
       final selected = await _namespace(
@@ -224,6 +446,31 @@ class KubernetesService {
     GcmErrorCode.conflict,
     'Kubernetes 命名空间已变更，请刷新命名空间列表。',
   );
+  static const _targetChanged = GcmException(
+    GcmErrorCode.conflict,
+    '当前本机 Kubernetes 目标已变更，请刷新命名空间列表。',
+  );
+  static const _namespaceProtected = GcmException(
+    GcmErrorCode.conflict,
+    '系统或公共区命名空间不可用于工作区服务写入。',
+  );
+  static const _invalidWorkspace = GcmException(
+    GcmErrorCode.invalidArgument,
+    '管理目录须为现有的本机绝对路径。',
+  );
+  static const _writeUnavailable = GcmException(
+    GcmErrorCode.runtimeUnavailable,
+    '当前本机 Kubernetes 写入不可用。',
+  );
+
+  static void _checkNamespaceName(String namespace) {
+    if (!_namespaceName.hasMatch(namespace)) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Kubernetes 命名空间名称无效。',
+      );
+    }
+  }
 
   Future<T> _read<T>(Future<T> Function(KubernetesReadSession) action) async {
     final session = await open();
@@ -233,6 +480,11 @@ class KubernetesService {
       throw const GcmException(
         GcmErrorCode.runtimeUnavailable,
         '本机 Kubernetes 返回了无法识别的资源数据。',
+      );
+    } on FileSystemException {
+      throw const GcmException(
+        GcmErrorCode.runtimeUnavailable,
+        '无法访问本机 Kubernetes 归属记录。',
       );
     } finally {
       session.close();
@@ -251,9 +503,18 @@ class KubernetesService {
     );
     final ownership = _systemNamespaces.contains(name)
         ? const KubernetesOwnership._(KubernetesOwnershipKind.system)
-        : await lookupOwnership?.call(session.target.id, uid) ??
-              const KubernetesOwnership._(KubernetesOwnershipKind.unassociated);
+        : await _lookup(session.target.id, uid);
     return KubernetesNamespace(name, uid, phase, ownership);
+  }
+
+  Future<KubernetesOwnership> _lookup(String targetId, String uid) async {
+    final owner = await directoryRegistry?.kubernetesNamespaceOwner(
+      targetId,
+      uid,
+    );
+    if (owner != null) return KubernetesOwnership.workspace(owner);
+    return await lookupOwnership?.call(targetId, uid) ??
+        const KubernetesOwnership._(KubernetesOwnershipKind.unassociated);
   }
 
   static Future<List<Map<String, dynamic>>> _list(
@@ -293,20 +554,14 @@ class KubernetesService {
     }).toList();
     final status = _object(item['status'] ?? const <String, dynamic>{});
     final isPod = kind == KubernetesKind.pod;
-    bool? ready;
-    if (isPod) {
-      for (final entry in _array(status['conditions'] ?? const [])) {
-        final condition = _object(entry);
-        if (condition['type'] == 'Ready') {
-          ready = switch (condition['status']) {
-            'True' => true,
-            'False' => false,
-            _ => null,
-          };
-          break;
-        }
-      }
-    }
+    final ready = switch (kind) {
+      KubernetesKind.pod => _condition(status, 'Ready'),
+      KubernetesKind.deployment
+          when metadata['generation'] != null &&
+              metadata['generation'] == status['observedGeneration'] =>
+        _condition(status, 'Available'),
+      _ => null,
+    };
     return KubernetesResource(
       kind: kind,
       name: _text(metadata['name']),
@@ -317,6 +572,20 @@ class KubernetesService {
       reason: isPod ? _podReason(status) : null,
       terminating: isPod && metadata['deletionTimestamp'] != null,
     );
+  }
+
+  static bool? _condition(Map<String, dynamic> status, String type) {
+    for (final entry in _array(status['conditions'] ?? const [])) {
+      final condition = _object(entry);
+      if (condition['type'] == type) {
+        return switch (condition['status']) {
+          'True' => true,
+          'False' => false,
+          _ => null,
+        };
+      }
+    }
+    return null;
   }
 
   static String? _podReason(Map<String, dynamic> status) {

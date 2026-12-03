@@ -65,4 +65,27 @@ void registerKubernetesTools(
       );
     }),
   );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_workspace_services_start',
+    callback: (args, _) => guardToolCall(() async {
+      final result = await service.startWorkspaceServices(
+        directory: args['directory'] as String,
+        files: (args['files'] as List).cast<String>(),
+        expectedTargetId: args['targetId'] as String?,
+        expectedNamespaceUid: args['namespaceUid'] as String?,
+      );
+      return (
+        data: <String, Object?>{
+          'target': result.target.toWire(),
+          'namespace': result.namespace.toWire(),
+          'resources': result.resources
+              .map((resource) => resource.toWire())
+              .toList(),
+        },
+        summary:
+            '已在命名空间 ${result.namespace.name} 应用 ${result.resources.length} 个工作区服务对象。',
+      );
+    }),
+  );
 }
