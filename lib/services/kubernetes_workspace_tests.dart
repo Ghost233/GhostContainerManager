@@ -48,31 +48,17 @@ extension KubernetesWorkspaceTests on KubernetesService {
       registry,
       directory,
     );
-    return _read((session) async {
-      if (session is! KubernetesWriteSession) {
-        throw KubernetesService._writeUnavailable;
-      }
-      if (expectedTargetId != null && session.target.id != expectedTargetId) {
-        throw KubernetesService._targetChanged;
-      }
+    Future<KubernetesTestStatus> start(KubernetesReadSession session) async {
       return registry.withKubernetesWorkspaceLock(workspace, () async {
         for (final previous in await registry.kubernetesTestRuns(workspace)) {
           if (previous.finished || previous.rejected) continue;
-          // Require an explicit status or log request to reconcile an uncertain
-          // submission. A repeated start must never be that acknowledgement.
-          if (previous.jobUid == null ||
-              previous.targetId != session.target.id) {
-            throw _busy(previous);
-          }
-          final KubernetesTestStatus status;
-          try {
-            status = await _testStatus(session, registry, previous);
-          } on GcmException {
-            throw _busy(previous);
-          } on FormatException {
-            throw _busy(previous);
-          }
-          if (!status.run.finished) throw _busy(previous);
+          await _reconcileTestRun(session, registry, previous);
+        }
+        if (session is! KubernetesWriteSession) {
+          throw KubernetesService._writeUnavailable;
+        }
+        if (expectedTargetId != null && session.target.id != expectedTargetId) {
+          throw KubernetesService._targetChanged;
         }
         final config = await KubernetesProjectConfig.load(workspace, [
           file,
@@ -181,7 +167,51 @@ extension KubernetesWorkspaceTests on KubernetesService {
           },
         );
       });
-    });
+    }
+
+    return _read(
+      start,
+      connect: () async {
+        try {
+          return await open();
+        } on GcmException catch (error) {
+          final previous = await registry.withKubernetesWorkspaceLock(
+            workspace,
+            () async =>
+                (await registry.kubernetesTestRuns(workspace))
+                    .where((run) => !run.finished && !run.rejected)
+                    .firstOrNull,
+          );
+          if (previous == null) rethrow;
+          throw _unconfirmed(previous, cause: error);
+        }
+      },
+    );
+  }
+
+  Future<void> _reconcileTestRun(
+    KubernetesReadSession session,
+    DirectoryRegistry registry,
+    KubernetesTestRun run,
+  ) async {
+    final KubernetesTestStatus observed;
+    try {
+      observed = await _observeTestJob(session, registry, run);
+    } on GcmException catch (error) {
+      throw _unconfirmed(run, cause: error);
+    } on FormatException catch (error) {
+      throw _unconfirmed(run, cause: error);
+    } on FileSystemException catch (error) {
+      throw _unconfirmed(run, cause: error);
+    }
+    switch (observed.state) {
+      case KubernetesTestState.succeeded || KubernetesTestState.failed:
+        return;
+      case KubernetesTestState.running:
+        throw _busy(observed.run);
+      default:
+        throw _unconfirmed(run);
+    }
   }
 
   Future<KubernetesTestStatus> workspaceTestStatus(
@@ -192,7 +222,15 @@ extension KubernetesWorkspaceTests on KubernetesService {
     if (run.rejected) {
       return KubernetesTestStatus(run, KubernetesTestState.rejected);
     }
-    return _read((session) => _testStatus(session, registry, run));
+    try {
+      return await _read((session) => _testStatus(session, registry, run));
+    } on GcmException catch (error) {
+      return KubernetesTestStatus(
+        run,
+        KubernetesTestState.unavailable,
+        reason: '$_unconfirmedState ${error.message}',
+      );
+    }
   }
 
   Future<({KubernetesTestRun run, KubernetesResource pod, String logs})>
@@ -265,7 +303,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
     return (registry, run);
   }
 
-  Future<KubernetesTestStatus> _testStatus(
+  Future<KubernetesTestStatus> _observeTestJob(
     KubernetesReadSession session,
     DirectoryRegistry registry,
     KubernetesTestRun run,
@@ -284,45 +322,13 @@ extension KubernetesWorkspaceTests on KubernetesService {
           : KubernetesTestStatus(
               run,
               KubernetesTestState.unavailable,
-              reason: '原生 Job 已不可用。',
+              reason: '$_unconfirmedState 当前读不到原生 Job。',
             );
     }
     final job = _checkedJob(run, raw);
     final native = _object(raw['status'] ?? <String, dynamic>{});
     final completed = KubernetesService._condition(native, 'Complete') == true;
     final failed = KubernetesService._condition(native, 'Failed') == true;
-    final related = await KubernetesService._list(
-      session,
-      '/api/v1/namespaces/${run.namespace}/pods',
-      labelSelector: '${KubernetesTestRun.label}=${run.id}',
-    );
-    final observed = run.recordSubmission(
-      uid: job.uid,
-      finished: completed || failed,
-    );
-    final attempts =
-        [
-          for (final entry in related)
-            (
-              pod: KubernetesService._resource(
-                KubernetesKind.pod,
-                run.namespace,
-                entry,
-              ),
-              created:
-                  _optionalText(
-                    _object(entry['metadata'])['creationTimestamp'],
-                  ) ??
-                  '',
-            ),
-        ].where((entry) => _ownedByRun(entry.pod, observed)).toList()..sort((
-          a,
-          b,
-        ) {
-          final timestamp = a.created.compareTo(b.created);
-          return timestamp == 0 ? a.pod.name.compareTo(b.pod.name) : timestamp;
-        });
-    final pods = attempts.map((entry) => entry.pod).toList();
     await _verifyTestNamespace(session, registry, run);
     final recorded = await registry.recordKubernetesTestSubmission(
       run.id,
@@ -336,11 +342,61 @@ extension KubernetesWorkspaceTests on KubernetesService {
           : failed
           ? KubernetesTestState.failed
           : KubernetesTestState.running,
+    );
+  }
+
+  Future<KubernetesTestStatus> _testStatus(
+    KubernetesReadSession session,
+    DirectoryRegistry registry,
+    KubernetesTestRun run,
+  ) async {
+    final observed = await _observeTestJob(session, registry, run);
+    if (observed.state != KubernetesTestState.running &&
+        observed.state != KubernetesTestState.succeeded &&
+        observed.state != KubernetesTestState.failed) {
+      return observed;
+    }
+    final related = await KubernetesService._list(
+      session,
+      '/api/v1/namespaces/${run.namespace}/pods',
+      labelSelector: '${KubernetesTestRun.label}=${run.id}',
+    );
+    final attempts =
+        [
+            for (final entry in related)
+              (
+                pod: KubernetesService._resource(
+                  KubernetesKind.pod,
+                  run.namespace,
+                  entry,
+                ),
+                created:
+                    _optionalText(
+                      _object(entry['metadata'])['creationTimestamp'],
+                    ) ??
+                    '',
+              ),
+          ].where((entry) => _ownedByRun(entry.pod, observed.run)).toList()
+          ..sort((a, b) {
+            final timestamp = a.created.compareTo(b.created);
+            return timestamp == 0
+                ? a.pod.name.compareTo(b.pod.name)
+                : timestamp;
+          });
+    final pods = attempts.map((entry) => entry.pod).toList();
+    await _verifyTestNamespace(session, registry, run);
+    return KubernetesTestStatus(
+      observed.run,
+      observed.state,
       pods: pods,
-      finalPod: completed || failed
+      finalPod: observed.run.finished
           ? pods
                 .where(
-                  (pod) => pod.phase == (completed ? 'Succeeded' : 'Failed'),
+                  (pod) =>
+                      pod.phase ==
+                      (observed.state == KubernetesTestState.succeeded
+                          ? 'Succeeded'
+                          : 'Failed'),
                 )
                 .lastOrNull
           : null,
@@ -416,14 +472,27 @@ extension KubernetesWorkspaceTests on KubernetesService {
       KubernetesTestStatus(
         run,
         KubernetesTestState.submissionUnknown,
-        reason: 'Job 提交结果尚未确认，已保留本轮。请使用轮次 ID 查看状态。',
+        reason: '$_unconfirmedState Job 提交结果仍待核实。',
+      );
+
+  static const _unconfirmedState = '状态暂无法确认，已保留测试轮次和结果。';
+
+  static GcmException _unconfirmed(KubernetesTestRun run, {Object? cause}) =>
+      GcmException(
+        GcmErrorCode.conflict,
+        _unconfirmedState,
+        hint: _runHint(run),
+        cause: cause,
       );
 
   static GcmException _busy(KubernetesTestRun run) => GcmException(
     GcmErrorCode.conflict,
-    '工作区忙，已有 Kubernetes 测试轮次待确认或正在运行。',
-    hint: '轮次 ${run.id} · Job ${run.namespace}/${run.jobName}',
+    '工作区忙，已有 Kubernetes 测试正在运行。',
+    hint: _runHint(run),
   );
+
+  static String _runHint(KubernetesTestRun run) =>
+      '轮次 ${run.id} · Job ${run.namespace}/${run.jobName}';
 
   static const _testNamespaceRequired = GcmException(
     GcmErrorCode.conflict,

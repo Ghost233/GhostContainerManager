@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/features/kubernetes/kubernetes_page.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
 
 void main() {
@@ -85,6 +86,17 @@ spec:
       expect(session.submitted, isNotNull);
       expect(session.logReads, 0);
 
+      Finder errorText(String message) => find.byWidgetPredicate(
+        (widget) =>
+            widget is SelectableText &&
+            (widget.data?.startsWith(message) ?? false),
+      );
+      await finish(() => tester.tap(find.text('运行')), errorText('工作区忙'));
+      session.disconnected = true;
+      await finish(() => tester.tap(find.text('运行')), errorText('状态暂无法确认'));
+      await finish(() => tester.tap(find.text('查看状态')), find.text('状态暂无法确认'));
+      session.disconnected = false;
+
       session.complete = true;
       await finish(
         () => tester.tap(find.text('查看状态')),
@@ -106,6 +118,7 @@ spec:
 class _Session implements KubernetesWriteSession, KubernetesLogSession {
   Map<String, dynamic>? submitted;
   bool complete = false;
+  bool disconnected = false;
   int logReads = 0;
 
   @override
@@ -169,7 +182,9 @@ class _Session implements KubernetesWriteSession, KubernetesLogSession {
       },
       '/api/v1/namespaces/workspace/pods/test-attempt' => pod,
       _ when uri.path.startsWith('/apis/batch/v1/namespaces/workspace/jobs/') =>
-        job,
+        disconnected
+            ? throw const GcmException(GcmErrorCode.timeout, '测试查询超时。')
+            : job,
       _ => throw StateError(path),
     };
   }
