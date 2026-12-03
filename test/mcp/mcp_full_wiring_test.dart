@@ -9,12 +9,16 @@ import 'package:ghost_container_manager/mcp/mcp_server.dart';
 import 'package:ghost_container_manager/services/compose_service.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
+import 'package:ghost_container_manager/services/errors.dart';
+import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import 'package:ghost_container_manager/services/mount_service.dart';
 import 'package:ghost_container_manager/services/network_service.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 import 'package:ghost_container_manager/services/project_cleanup.dart';
 import 'package:ghost_container_manager/services/registry_service.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
+
+import '../support/kubernetes_fixture.dart';
 
 /// Minimal ProjectCli fake for wiring tests (T7 logic is covered by its own
 /// suites; here we only need construction to succeed).
@@ -91,7 +95,8 @@ void main() {
     );
   });
 
-  GcmMcpServer makeServer() => GcmMcpServer(
+  GcmMcpServer makeServer(KubernetesService kubernetes) => GcmMcpServer(
+    kubernetesService: kubernetes,
     systemService: systemService,
     containerService: containerService,
     imageService: imageService,
@@ -107,7 +112,23 @@ void main() {
   test(
     'tools/list exposes two tools and gcm_help catalogs all business tools',
     () async {
-      final server = makeServer();
+      final reads = <String>[];
+      final fixture = KubernetesFixture(onGet: reads.add);
+      var unavailable = false;
+      final server = makeServer(
+        KubernetesService(
+          open: () async {
+            if (unavailable) {
+              throw const GcmException(
+                GcmErrorCode.runtimeUnavailable,
+                '远程或无法核实为本机的 Kubernetes 目标不受支持。',
+              );
+            }
+            return fixture;
+          },
+          lookupOwnership: fixture.service.lookupOwnership,
+        ),
+      );
       await server.start();
       addTearDown(server.stop);
 
@@ -253,6 +274,8 @@ void main() {
         'registry_status',
         'registry_start',
         'registry_stop',
+        'kubernetes_namespace_list',
+        'kubernetes_resource_list',
       };
       expect(
         catalogNames,
@@ -268,6 +291,94 @@ void main() {
             'unexpected: ${catalogNames.difference(expected)}',
       );
       expect(structured['totalTools'], expected.length);
+      var nextRpcId = 4;
+      Future<Map> call(String name, Map<String, Object?> arguments) async {
+        final (body, _, _) = await rpc(
+          {
+            'jsonrpc': '2.0',
+            'id': nextRpcId++,
+            'method': 'tools/call',
+            'params': {'name': name, 'arguments': arguments},
+          },
+          sessionId: sessionId,
+          protocolVersion: negotiatedVersion,
+        );
+        return (body!['result'] as Map)['structuredContent'] as Map;
+      }
+
+      Future<Map> query(String tool, Map<String, Object?> arguments) =>
+          call('gcm_call', {'tool': tool, 'arguments': arguments});
+      final help = await call('gcm_help', {'domain': 'kubernetes'});
+      expect(help['totalTools'], 2);
+      final detail = await call('gcm_help', {
+        'tool': 'kubernetes_namespace_list',
+      });
+      expect(detail['tool']['annotations'], containsPair('readOnlyHint', true));
+      expect(
+        detail['tool']['annotations'],
+        containsPair('destructiveHint', false),
+      );
+      final invalid = await query('kubernetes_namespace_list', {'limit': 501});
+      expect(invalid['error']['code'], 'INVALID_ARGUMENT');
+      expect(reads, isEmpty);
+      final first = await query('kubernetes_namespace_list', {'limit': 2});
+      expect(first['total'], 4);
+      expect(first['returned'], 2);
+      expect(first['hasMore'], true);
+      expect(first['nextOffset'], 2);
+      expect(first['target']['id'], 'cluster-uid');
+      expect((first['namespaces'] as List).map((item) => item['name']), [
+        'external',
+        'kube-system',
+      ]);
+      expect(first['namespaces'][0]['ownership']['category'], 'unassociated');
+      expect(first['namespaces'][1]['ownership']['category'], 'system');
+      final second = await query('kubernetes_namespace_list', {
+        'limit': 2,
+        'offset': 2,
+      });
+      expect(second['namespaces'][0]['ownership']['category'], 'public');
+      expect(second['namespaces'][1]['ownership']['category'], 'workspace');
+      expect(
+        second['namespaces'][1]['ownership']['workspacePath'],
+        startsWith('/工程/'),
+      );
+      expect(second['hasMore'], false);
+      expect(second['nextOffset'], isNull);
+      final objects = await query('kubernetes_resource_list', {
+        'namespace': 'workspace',
+        'namespaceUid': 'workspace-uid',
+        'targetId': 'cluster-uid',
+      });
+      final byName = {
+        for (final item in objects['resources'] as List) item['name']: item,
+      };
+      expect(
+        byName['web-rs']['ownerReferences'].single['uid'],
+        byName['web']['uid'],
+      );
+      expect(
+        byName['web-pod']['ownerReferences'].single['uid'],
+        byName['web-rs']['uid'],
+      );
+      expect(byName['web-pod']['ready'], true);
+      expect(byName['test-pod']['phase'], 'Succeeded');
+      expect(
+        byName['test-pod']['ownerReferences'].single['uid'],
+        byName['tests']['uid'],
+      );
+      final conflict = await query('kubernetes_resource_list', {
+        'namespace': 'workspace',
+        'namespaceUid': 'replaced-namespace',
+      });
+      expect(conflict['error']['code'], 'CONFLICT');
+      final beforeRejectedTarget = reads.length;
+      unavailable = true;
+      final targetError = await query('kubernetes_namespace_list', {});
+      expect(targetError['error']['code'], 'RUNTIME_UNAVAILABLE');
+      expect(targetError['error']['message'], contains('远程或无法核实为本机'));
+      expect(reads, hasLength(beforeRejectedTarget));
+      expect(fixture.closes, 4);
     },
   );
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/app/app.dart';
 import 'package:ghost_container_manager/app/app_shell.dart';
@@ -10,6 +11,10 @@ import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/features/containers/containers_page.dart';
 import 'package:ghost_container_manager/features/images/images_page.dart';
 import 'package:ghost_container_manager/features/settings/settings_page.dart';
+import 'package:ghost_container_manager/services/errors.dart';
+import 'package:ghost_container_manager/services/kubernetes_service.dart';
+
+import '../support/kubernetes_fixture.dart';
 
 class _AppMenuChannel implements MenuBarChannel {
   _AppMenuChannel(this.preferences);
@@ -54,10 +59,12 @@ Future<void> _pumpApp(
   WidgetTester tester,
   FakeContainerBridge fake, {
   MenuBarChannel? menuBarChannel,
+  KubernetesService? kubernetesService,
 }) async {
   await tester.pumpWidget(
     GhostContainerManagerApp(
       bridge: fake,
+      kubernetesService: kubernetesService,
       enableMcp: false,
       enableLauncher: false,
       menuBarChannel:
@@ -68,13 +75,122 @@ Future<void> _pumpApp(
 }
 
 void main() {
-  testWidgets('ready：三列壳 + 9 个侧栏项 + 默认页空态，无降级横幅', (tester) async {
+  testWidgets(
+    'Kubernetes sidebar opens inventory with ownership and native Pod relationships',
+    (tester) async {
+      tester.view.physicalSize = const Size(1050, 1100);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final fixture = KubernetesFixture();
+      await _pumpApp(
+        tester,
+        FakeContainerBridge(),
+        kubernetesService: fixture.service,
+      );
+      expect(fixture.closes, 0);
+      await tester.tap(find.text('Kubernetes'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('fixture-local · https://127.0.0.1:16443'),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.widgetWithText(ListTile, 'kube-system'),
+          matching: find.text('系统'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('公共区'), findsOneWidget);
+      expect(find.text('未关联'), findsOneWidget);
+      expect(find.textContaining('工作区 · /工程/'), findsOneWidget);
+      await tester.tap(find.text('workspace'));
+      await tester.pumpAndSettle();
+      expect(find.text('Deployment web'), findsOneWidget);
+      expect(find.text('ReplicaSet web-rs'), findsOneWidget);
+      expect(find.text('Pod web-pod'), findsOneWidget);
+      expect(find.text('Job tests'), findsOneWidget);
+      expect(find.text('Pod test-pod'), findsOneWidget);
+      expect(find.text('Running · 就绪'), findsOneWidget);
+      expect(find.text('Succeeded · 未就绪'), findsOneWidget);
+      final deployment = tester.getTopLeft(find.text('Deployment web'));
+      final replicaSet = tester.getTopLeft(find.text('ReplicaSet web-rs'));
+      final servicePod = tester.getTopLeft(find.text('Pod web-pod'));
+      final job = tester.getTopLeft(find.text('Job tests'));
+      final testPod = tester.getTopLeft(find.text('Pod test-pod'));
+      final orphan = tester.getTopLeft(find.text('Pod replacement-orphan'));
+      expect(deployment.dx, lessThan(replicaSet.dx));
+      expect(replicaSet.dx, lessThan(servicePod.dx));
+      expect(job.dx, lessThan(testPod.dx));
+      expect(orphan.dx, job.dx);
+      await tester.tap(find.byTooltip('刷新'));
+      await tester.pumpAndSettle();
+      expect(find.text('Pod test-pod'), findsOneWidget);
+      expect(fixture.closes, 4);
+    },
+  );
+
+  testWidgets(
+    'Kubernetes works with Docker disconnected at 800 × 600 and 200% text',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 600);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final fixture = KubernetesFixture();
+      await _pumpApp(
+        tester,
+        FakeContainerBridge()..statusResult = _stopped(),
+        kubernetesService: fixture.service,
+      );
+      await tester.tap(find.text('Kubernetes'));
+      await tester.pumpAndSettle();
+      expect(find.text('Docker 端点不可达，请检查 context 或引擎状态'), findsNothing);
+      expect(find.textContaining('工作区 · /工程/'), findsOneWidget);
+      final namespace = find.widgetWithText(ListTile, 'workspace');
+      await Scrollable.ensureVisible(tester.element(namespace), alignment: 0.5);
+      await tester.pumpAndSettle();
+      await tester.tap(namespace.hitTestable());
+      await tester.pumpAndSettle();
+      expect(fixture.closes, 2);
+      Focus.of(tester.element(find.byIcon(Icons.refresh))).requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(fixture.closes, 4);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('Kubernetes shows an explicit unavailable target error', (
+    tester,
+  ) async {
+    final service = KubernetesService(
+      open: () async => throw const GcmException(
+        GcmErrorCode.runtimeUnavailable,
+        '远程或无法核实为本机的 Kubernetes 目标不受支持。',
+      ),
+    );
+    await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
+    await tester.tap(find.text('Kubernetes'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('远程或无法核实为本机'), findsOneWidget);
+    expect(find.text('命名空间'), findsNothing);
+    await tester.tap(find.byTooltip('刷新'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('远程或无法核实为本机'), findsOneWidget);
+  });
+  testWidgets('ready：侧栏包含 Kubernetes，默认容器页无降级横幅', (tester) async {
     await _pumpApp(tester, FakeContainerBridge());
 
     for (final item in kSidebarItems) {
       expect(find.text(item), findsOneWidget, reason: '侧栏缺 $item');
     }
-    expect(kSidebarItems.length, 9);
+    expect(find.text('Kubernetes'), findsOneWidget);
+    expect(kSidebarItems.length, 10);
     expect(find.text('暂无容器'), findsOneWidget); // 容器页空态（#17）
     expect(find.text('Docker 端点不可达，请检查 context 或引擎状态'), findsNothing);
   });

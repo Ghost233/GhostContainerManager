@@ -22,6 +22,7 @@ import '../../mcp/tool_audit.dart';
 import '../../services/compose_service.dart';
 import '../../services/container_service.dart';
 import '../../services/image_service.dart';
+import '../../services/kubernetes_service.dart';
 import '../../services/mount_service.dart';
 import '../../services/network_service.dart';
 import '../../services/project_service.dart';
@@ -38,6 +39,7 @@ class McpSettingsController extends ChangeNotifier {
     ComposeService? composeService,
     ProjectService? projectService,
     RegistryService? registryService,
+    KubernetesService? kubernetesService,
     McpToolAuditor? auditor,
   }) : _systemService = systemService,
        _containerService = containerService,
@@ -47,6 +49,7 @@ class McpSettingsController extends ChangeNotifier {
        _composeService = composeService,
        _projectService = projectService,
        _registryService = registryService,
+       _kubernetesService = kubernetesService,
        _auditor = auditor ?? McpToolAuditor(),
        _ownsAuditor = auditor == null {
     _auditorSub = _auditor.changes.listen((_) {
@@ -62,6 +65,7 @@ class McpSettingsController extends ChangeNotifier {
   final ComposeService? _composeService;
   final ProjectService? _projectService;
   final RegistryService? _registryService;
+  final KubernetesService? _kubernetesService;
   final McpToolAuditor _auditor;
 
   /// 缺省自建 auditor 时由本控制器负责释放（E04）。
@@ -117,6 +121,7 @@ class McpSettingsController extends ChangeNotifier {
       composeService: _composeService,
       projectService: _projectService,
       registryService: _registryService,
+      kubernetesService: _kubernetesService,
       port: port,
       auditor: _auditor,
     );

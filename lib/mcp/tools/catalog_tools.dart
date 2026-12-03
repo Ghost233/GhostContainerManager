@@ -21,6 +21,7 @@ import '../../services/compose_service.dart';
 import '../../services/container_service.dart';
 import '../../services/errors.dart';
 import '../../services/image_service.dart';
+import '../../services/kubernetes_service.dart';
 import '../../services/mount_service.dart';
 import '../../services/network_service.dart';
 import '../../services/project_service.dart';
@@ -33,6 +34,7 @@ import '../tool_registry.dart';
 import 'compose_tools.dart';
 import 'container_tools.dart';
 import 'image_tools.dart';
+import 'kubernetes_tools.dart';
 import 'mount_tools.dart';
 import 'network_tools.dart';
 import 'project_tools.dart';
@@ -51,6 +53,7 @@ ToolCallbackRegistry buildBusinessToolRegistry({
   ComposeService? composeService,
   ProjectService? projectService,
   RegistryService? registryService,
+  KubernetesService? kubernetesService,
 }) {
   final registry = ToolCallbackRegistry();
   registerSystemTools(registry, systemService);
@@ -67,6 +70,9 @@ ToolCallbackRegistry buildBusinessToolRegistry({
   if (project != null) registerProjectTools(registry, project);
   final registrySvc = registryService;
   if (registrySvc != null) registerRegistryTools(registry, registrySvc);
+  if (kubernetesService != null) {
+    registerKubernetesTools(registry, kubernetesService);
+  }
   return registry;
 }
 
@@ -92,7 +98,7 @@ void registerCatalogTools(
         '列出本应用提供的全部容器管理工具（按域分组，含参数要点与风险注解）。'
         '先用本工具找到目标工具名与参数，再通过 gcm_call 调用。'
         '三种模式：不带参数返回总目录；domain 过滤单个域'
-        '（system/container/image/mount/network/compose/project/registry）；'
+        '（system/container/image/mount/network/compose/project/registry/kubernetes）；'
         'tool 返回单个工具的完整定义（inputSchema/outputSchema/注解/meta）。'
         'domain 与 tool 互斥，不能同时传入。'
         '响应带 catalogRevision（注册表内容哈希，目录不变则不变）。',
@@ -101,7 +107,7 @@ void registerCatalogTools(
         'domain': const JsonString(
           description:
               '只返回该域的工具（与 tool 互斥）；合法域：system/container/'
-              'image/mount/network/compose/project/registry。'
+              'image/mount/network/compose/project/registry/kubernetes。'
               '不带 enum 约束——未知域由 handler 返回中文结构化错误'
               '（issue #35），不走协议层英文 -32602。',
         ),
@@ -141,6 +147,7 @@ void registerCatalogTools(
         'compose',
         'project',
         'registry',
+        'kubernetes',
       ];
       if (domain != null && !knownDomains.contains(domain)) {
         return _catalogError(

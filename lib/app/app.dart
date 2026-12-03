@@ -22,6 +22,8 @@ import '../services/compose_service.dart';
 import '../services/container_service.dart';
 import '../services/image_deletion_audit.dart';
 import '../services/image_service.dart';
+import '../services/kubernetes_service.dart';
+import '../services/local_kubernetes.dart';
 import '../services/mount_service.dart';
 import '../services/network_service.dart';
 import '../services/project_service.dart';
@@ -34,6 +36,7 @@ class GhostContainerManagerApp extends StatefulWidget {
   const GhostContainerManagerApp({
     super.key,
     this.bridge,
+    this.kubernetesService,
     this.enableMcp = true,
     this.enableLauncher = true,
     this.menuBarChannel,
@@ -41,6 +44,7 @@ class GhostContainerManagerApp extends StatefulWidget {
 
   /// 测试注入点：fake 桥接；缺省用 Docker 适配器。
   final ContainerBridge? bridge;
+  final KubernetesService? kubernetesService;
 
   /// 是否按设置启动 MCP server（测试关闭以避免绑定真实端口）。
   final bool enableMcp;
@@ -66,6 +70,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
   late final ComposeService _composeService;
   late final ProjectService _projectService;
   late final RegistryService _registryService;
+  late final KubernetesService _kubernetesService;
   late final ReadinessController _readiness;
   late final McpSettingsController _mcp;
   late final MenuBarController _menuBar;
@@ -122,6 +127,9 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       images: _imageService,
       cli: BridgeProjectCli(bridge),
     );
+    _kubernetesService =
+        widget.kubernetesService ??
+        KubernetesService(open: const LocalKubernetes().open);
     _mcp = McpSettingsController(
       systemService: _systemService,
       containerService: _containerService,
@@ -131,6 +139,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       composeService: _composeService,
       projectService: _projectService,
       registryService: _registryService,
+      kubernetesService: _kubernetesService,
     );
     unawaited(_readiness.refresh());
     _menuBar = MenuBarController(
@@ -221,6 +230,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
                 networks: _networkService,
                 compose: _composeService,
                 projects: _projectService,
+                kubernetes: _kubernetesService,
                 initialIndex: kSidebarItems.indexOf(startPage),
               );
             },

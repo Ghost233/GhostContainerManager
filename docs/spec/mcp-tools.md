@@ -12,6 +12,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | compose | `compose_list`, `compose_events`, `compose_config`, `compose_up`, `compose_run`, `compose_task_status`, `compose_task_wait`, `compose_task_cancel`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
 | project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute` |
 | registry | `registry_status`, `registry_start`, `registry_stop` |
+| kubernetes | `kubernetes_namespace_list`, `kubernetes_resource_list` |
 
 ## Docker 行为
 
@@ -56,6 +57,14 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 `compose_stop` 按 Compose 原生服务范围停止容器，保留这些容器供后续检查和读日志。
 
 `compose_down` 使用标准 down，removeOrphans 删除孤立容器，不表示保留网络。默认不删除持久卷。
+
+## 本机 Kubernetes 查看
+
+`kubernetes_namespace_list` 返回当前目标的 context、API 地址、目标 ID，以及按名称排序的命名空间。命名空间条目包含 UID、已知阶段与归属类别。`kube-system`、`kube-public`、`kube-node-lease` 归为系统。其他命名空间按目标 ID 和命名空间 UID 查询 GCM 归属，已登记的工作区和公共区分别显示 `workspace` 和 `public`，缺少记录时显示 `unassociated`。
+
+`kubernetes_resource_list` 接受 `namespace`，分页返回 Deployment、ReplicaSet、Job 和 Pod。原生 `ownerReferences` 保留 UID、API 版本、对象类型、名称和控制器标志。Pod 返回可读取的阶段、就绪状态、原因和终止标记。可传上一次查询返回的 `targetId` 与 `namespaceUid`，身份变化时返回 `CONFLICT`。两项查询均采用现有 `limit` / `offset` 分页。
+
+当前版本通过 OrbStack 生成的配置、本机回环监听进程和 TLS 身份核实目标，使用 kubeconfig 当前 context，并直接向已核实的 API 执行 GET。远程目标、转发监听和缺少本机核实依据的目标返回 `RUNTIME_UNAVAILABLE`。页面和 MCP 均使用该验证和读取路径。
 
 ## 镜像归档
 

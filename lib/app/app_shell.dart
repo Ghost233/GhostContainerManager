@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../features/compose/compose_page.dart';
 import '../features/containers/containers_page.dart';
 import '../features/images/images_page.dart';
+import '../features/kubernetes/kubernetes_page.dart';
 import '../features/mounts/mounts_page.dart';
 import '../features/networks/networks_page.dart';
 import '../features/projects/projects_page.dart';
@@ -18,6 +19,7 @@ import '../../services/compose_service.dart';
 import '../../services/container_models.dart';
 import '../../services/container_service.dart';
 import '../../services/image_service.dart';
+import '../services/kubernetes_service.dart';
 import '../../services/mount_service.dart';
 import '../../services/network_service.dart';
 import '../../services/project_service.dart';
@@ -28,7 +30,7 @@ import '../ui/motion.dart';
 import 'menu_bar_controller.dart';
 import 'placeholders.dart';
 
-/// 侧栏项（ui-ia.md #13 回填后的 9 项）。
+/// 主窗口侧栏导航项。
 const List<String> kSidebarItems = [
   '容器',
   '项目',
@@ -39,6 +41,7 @@ const List<String> kSidebarItems = [
   '运行时',
   '设置',
   'MCP',
+  'Kubernetes',
 ];
 
 class AppShell extends StatefulWidget {
@@ -53,6 +56,7 @@ class AppShell extends StatefulWidget {
     required this.networks,
     required this.compose,
     required this.projects,
+    required this.kubernetes,
     this.initialIndex = 0,
   });
 
@@ -75,6 +79,7 @@ class AppShell extends StatefulWidget {
 
   /// T8 项目工作流通路（项目页：镜像列表/构建/回收/registry）。
   final ProjectService projects;
+  final KubernetesService kubernetes;
 
   /// 初始选中项（跳过引导进入设置时使用 kSidebarItems.indexOf('设置')）。
   final int initialIndex;
@@ -145,6 +150,7 @@ class _AppShellState extends State<AppShell> {
                         _sidebarItem(0, badge: runningCount),
                         _sidebarItem(1),
                         _sidebarItem(2),
+                        _sidebarItem(9),
                         const SidebarSection(title: '资源'),
                         _sidebarItem(3),
                         _sidebarItem(4),
@@ -196,7 +202,8 @@ class _AppShellState extends State<AppShell> {
 
   bool get _showDegradedBanner {
     final level = widget.readiness.readiness?.level;
-    return level == ReadinessLevel.serviceNotRunning;
+    return level == ReadinessLevel.serviceNotRunning &&
+        kSidebarItems[_selected] != 'Kubernetes';
   }
 
   Widget _page(BuildContext context) {
@@ -209,6 +216,8 @@ class _AppShellState extends State<AppShell> {
           onOpenRuntime: () =>
               setState(() => _selected = kSidebarItems.indexOf('运行时')),
         );
+      case 'Kubernetes':
+        return KubernetesPage(service: widget.kubernetes);
       case 'Compose 项目':
         return ComposePage(
           service: widget.compose,
