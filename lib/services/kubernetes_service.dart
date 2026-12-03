@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -5,8 +6,10 @@ import 'directory_registry.dart';
 import 'errors.dart';
 import 'kubernetes_project_config.dart';
 import 'kubernetes_test_run.dart';
+export 'kubernetes_test_run.dart' show KubernetesTestCleanup;
 
 part 'kubernetes_workspace_tests.dart';
+part 'kubernetes_test_retention.dart';
 
 enum KubernetesOwnershipKind { workspace, system, public, unassociated }
 
@@ -65,6 +68,15 @@ abstract interface class KubernetesWriteSession
 
 abstract interface class KubernetesLogSession implements KubernetesReadSession {
   Future<String> readLog(String path);
+}
+
+abstract interface class KubernetesTestDeleteSession
+    implements KubernetesReadSession {
+  Future<void> deleteTestObject(
+    String path,
+    String uid,
+    String? resourceVersion,
+  );
 }
 
 class KubernetesNamespace {
@@ -157,15 +169,27 @@ class KubernetesResource {
 }
 
 class KubernetesService {
-  const KubernetesService({
+  KubernetesService({
     required this.open,
     this.lookupOwnership,
     this.directoryRegistry,
+    this.testObservationInterval = const Duration(seconds: 1),
   });
 
   final Future<KubernetesReadSession> Function() open;
   final KubernetesOwnershipLookup? lookupOwnership;
   final DirectoryRegistry? directoryRegistry;
+  final Duration testObservationInterval;
+  final _testObservers = <String, Timer>{};
+  bool _disposed = false;
+
+  void dispose() {
+    _disposed = true;
+    for (final timer in _testObservers.values) {
+      timer.cancel();
+    }
+    _testObservers.clear();
+  }
 
   bool get canStartWorkspaceServices => directoryRegistry != null;
 

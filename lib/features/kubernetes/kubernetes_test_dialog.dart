@@ -31,6 +31,7 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
   String? _error;
   ({KubernetesResource pod, String text})? _logs;
   bool _busy = false;
+  bool _keep = false;
 
   @override
   void dispose() {
@@ -76,6 +77,7 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
         ? await widget.service.startWorkspaceTest(
             directory: directory,
             file: file,
+            keep: _keep,
             expectedTargetId: widget.target.id,
             observedNamespaceUids: widget.observedNamespaceUids,
           )
@@ -123,6 +125,14 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
             _field(_directory, '管理目录', autofocus: true),
             const SizedBox(height: 12),
             _field(_file, 'Job 配置文件'),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('保留本轮测试结果'),
+              value: _keep,
+              onChanged: _busy
+                  ? null
+                  : (value) => setState(() => _keep = value!),
+            ),
             const SizedBox(height: 12),
             _field(_runId, '轮次 ID', hint: '留空查看最近一轮'),
             if (_busy) ...[
@@ -153,6 +163,13 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
                 style: monoTextStyle(context),
               ),
               if (status.reason case final reason?) SelectableText(reason),
+              if (status.run.keep) const Text('此轮已设为保留'),
+              if (status.run.cleanup case final state?)
+                Text(_cleanupLabel(state)),
+              for (final item in status.cleanup)
+                SelectableText(
+                  '${item.jobName} · ${_cleanupLabel(item.state)}',
+                ),
               if (status.pods.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 _field(_container, '日志容器', hint: '单容器 Pod 可留空'),
@@ -231,5 +248,13 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
     KubernetesTestState.failed => '测试失败',
     KubernetesTestState.rejected => '提交被拒绝',
     KubernetesTestState.unavailable => '状态暂无法确认',
+  };
+
+  String _cleanupLabel(KubernetesTestCleanup state) => switch (state) {
+    KubernetesTestCleanup.accepted => '回收请求已受理',
+    KubernetesTestCleanup.deleting => '删除中',
+    KubernetesTestCleanup.gone => '原对象已不存在',
+    KubernetesTestCleanup.protected => '结果继续保留',
+    KubernetesTestCleanup.unavailable => '暂无法核实回收状态',
   };
 }

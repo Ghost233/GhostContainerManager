@@ -288,7 +288,7 @@ class _RegistryData {
     if (kubernetes.isNotEmpty) 'kubernetes': kubernetes,
     if (testRuns.isNotEmpty)
       'kubernetesTestRuns': testRuns.map(
-        (id, run) => MapEntry(id, run.toWire()),
+        (id, run) => MapEntry(id, run.toJson()),
       ),
   };
 }
@@ -582,6 +582,9 @@ class DirectoryRegistry {
     String? uid,
     bool rejected = false,
     bool finished = false,
+    bool executed = false,
+    Map<String, String>? podUids,
+    KubernetesTestCleanup? cleanup,
   }) => _locked('.lock', () async {
     final data = await _read();
     final run = data.testRuns[id]!;
@@ -595,13 +598,19 @@ class DirectoryRegistry {
     }
     if ((uid == null || run.jobUid == uid) &&
         (!rejected || run.rejected) &&
-        (!finished || run.finished)) {
+        (!finished || run.finished) &&
+        (!executed || run.executed) &&
+        (podUids == null || run.podUids != null) &&
+        (cleanup == null || cleanup == run.cleanup)) {
       return run;
     }
     final updated = run.recordSubmission(
       uid: run.jobUid ?? uid,
       rejected: run.rejected || rejected,
       finished: run.finished || finished,
+      executed: executed,
+      podUids: podUids,
+      cleanup: cleanup,
     );
     data.testRuns[id] = updated;
     await _write(data);

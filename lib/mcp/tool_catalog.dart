@@ -1957,6 +1957,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
       properties: {
         'directory': JsonString(description: '绝对管理目录', minLength: 1),
         'file': JsonString(description: '管理目录内的 Job 配置绝对路径', minLength: 1),
+        'keep': JsonBoolean(description: '显式保留此轮 Job 和测试 Pod，默认 false'),
         'targetId': JsonString(
           description: '预期 Kubernetes 目标 ID',
           minLength: 1,
@@ -2023,6 +2024,10 @@ const _kubernetesTestOutput = JsonObject(
     'jobUid': JsonString(),
     'rejected': JsonBoolean(),
     'finished': JsonBoolean(),
+    'keep': JsonBoolean(),
+    'executed': JsonBoolean(),
+    'cleanupState': JsonString(),
+    'cleanup': JsonArray(items: JsonObject()),
     'state': JsonString(),
     'pods': JsonArray(items: JsonObject()),
     'finalPod': JsonObject(),

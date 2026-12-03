@@ -1,0 +1,410 @@
+part of 'kubernetes_service.dart';
+
+typedef _TestAttempt = ({
+  KubernetesResource pod,
+  Map<String, dynamic> raw,
+  String created,
+});
+
+extension KubernetesTestRetention on KubernetesService {
+  // Only work submitted or reconciled by an execution starts an observer.
+  void _watchTest(KubernetesTestRun run) {
+    _testObservers.remove(run.workspace)?.cancel();
+    if (_disposed) return;
+    late final Timer timer;
+    timer = Timer(testObservationInterval, () async {
+      final registry = directoryRegistry!;
+      var pending = true;
+      try {
+        pending = await registry.withKubernetesWorkspaceLock(
+          run.workspace,
+          () async {
+            if (_disposed || _testObservers[run.workspace] != timer) {
+              return false;
+            }
+            final runs = await registry.kubernetesTestRuns(run.workspace);
+            final current = runs.where((item) => !item.rejected).firstOrNull;
+            if (current?.id != run.id) return false;
+            return _read((session) async {
+              if (session is! KubernetesTestDeleteSession) return true;
+              return _advanceRetention(session, registry, current!, runs);
+            });
+          },
+        );
+      } on GcmException {
+        // The next observation rechecks the active target and stored identity.
+      } on FileSystemException {
+        // The registry may be temporarily unavailable.
+      } on FormatException {
+        // Invalid ownership records cannot authorize reclamation.
+      }
+      if (_testObservers[run.workspace] != timer) return;
+      _testObservers.remove(run.workspace);
+      if (pending) _watchTest(run);
+    });
+    _testObservers[run.workspace] = timer;
+  }
+
+  Future<void> _resumeTestRetention(
+    KubernetesTestDeleteSession session,
+    DirectoryRegistry registry,
+    String workspace,
+  ) async {
+    final runs = await registry.kubernetesTestRuns(workspace);
+    final current = runs.where((item) => !item.rejected).firstOrNull;
+    if (current == null ||
+        !current.finished ||
+        current.targetId != session.target.id) {
+      return;
+    }
+    try {
+      if (await _advanceRetention(session, registry, current, runs)) {
+        _watchTest(current);
+      }
+    } on GcmException {
+      // An unverified result may remain while a new round is submitted.
+    } on FormatException {
+      // Malformed native data cannot authorize reclamation.
+    }
+  }
+
+  Future<bool> _advanceRetention(
+    KubernetesTestDeleteSession session,
+    DirectoryRegistry registry,
+    KubernetesTestRun current,
+    List<KubernetesTestRun> runs,
+  ) async {
+    final observed = await _observeTestJob(session, registry, current);
+    if (observed.state != KubernetesTestState.succeeded &&
+        observed.state != KubernetesTestState.failed) {
+      return true;
+    }
+    final attempts = await _testPods(session, observed.run);
+    final result = KubernetesWorkspaceTests._finalAttempt(
+      observed.state,
+      attempts,
+    );
+    if (result == null) return true;
+    if (result.pod.terminating ||
+        !_retirablePod(result, observed.run) ||
+        !_testProgramExecuted(result.raw)) {
+      return false;
+    }
+    if (current.podUids case final known?) {
+      if (known[result.pod.name] != result.pod.uid) return false;
+    }
+    if (!await _verifyRetentionResult(
+      session,
+      observed.run,
+      observed.state,
+      result,
+    )) {
+      return true;
+    }
+    await _verifyRetentionNamespace(session, registry, observed.run);
+    await registry.recordKubernetesTestSubmission(
+      current.id,
+      executed: true,
+      podUids: _podIdentities(attempts),
+    );
+    var pending = false;
+    for (final older
+        in runs.skipWhile((item) => item.id != current.id).skip(1)) {
+      if (!older.finished ||
+          older.targetId != current.targetId ||
+          older.cleanup == KubernetesTestCleanup.gone ||
+          older.jobUid == null) {
+        continue;
+      }
+      final state = older.keep
+          ? KubernetesTestCleanup.protected
+          : await _retireTestRun(session, registry, older);
+      await registry.recordKubernetesTestSubmission(older.id, cleanup: state);
+      pending |=
+          state == KubernetesTestCleanup.accepted ||
+          state == KubernetesTestCleanup.deleting;
+    }
+    return pending;
+  }
+
+  static bool _testProgramExecuted(Map<String, dynamic> pod) {
+    final spec = _object(pod['spec'] ?? const <String, dynamic>{});
+    final status = _object(pod['status']);
+    final names = _array(spec['containers'] ?? const [])
+        .map((entry) => _text(_object(entry)['name']))
+        .toSet();
+    return _array(status['containerStatuses'] ?? const []).any((entry) {
+      final container = _object(entry);
+      if (!names.contains(container['name'])) return false;
+      for (final key in ['state', 'lastState']) {
+        final state = _object(container[key] ?? const <String, dynamic>{});
+        final terminated = state['terminated'];
+        if (terminated == null) continue;
+        final termination = _object(terminated);
+        final start = DateTime.tryParse(
+          _optionalText(termination['startedAt']) ?? '',
+        );
+        final end = DateTime.tryParse(
+          _optionalText(termination['finishedAt']) ?? '',
+        );
+        if (start != null &&
+            start.year > 1 &&
+            end != null &&
+            !end.isBefore(start) &&
+            _optionalText(termination['containerID']) != null &&
+            termination['exitCode'] is int &&
+            !const {
+              'StartError',
+              'ContainerCannotRun',
+              'ContainerStatusUnknown',
+              'RunContainerError',
+            }.contains(termination['reason'])) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }
+
+  static Map<String, String> _podIdentities(List<_TestAttempt> attempts) => {
+    for (final attempt in attempts) attempt.pod.name: attempt.pod.uid,
+  };
+
+  Future<KubernetesTestCleanup> _retireTestRun(
+    KubernetesTestDeleteSession session,
+    DirectoryRegistry registry,
+    KubernetesTestRun run,
+  ) async {
+    try {
+      return await registry.withKubernetesNamespaceLock(
+        run.targetId,
+        run.namespace,
+        () async {
+          await _verifyRetentionNamespace(session, registry, run);
+          final jobPath =
+              '${KubernetesWorkspaceTests._jobCollection(run)}/${run.jobName}';
+          final raw = await KubernetesService._getIfPresent(session, jobPath);
+          if (raw == null || _object(raw['metadata'])['uid'] != run.jobUid) {
+            return KubernetesTestCleanup.gone;
+          }
+          if (_object(raw['metadata'])['deletionTimestamp'] != null) {
+            return KubernetesTestCleanup.deleting;
+          }
+          final state = _terminalJob(run, raw);
+          if (state == null) return KubernetesTestCleanup.protected;
+          final attempts = await _testPods(session, run, all: true);
+          var known = run.podUids;
+          if (!run.executed) {
+            final result = KubernetesWorkspaceTests._finalAttempt(
+              state,
+              attempts,
+            );
+            if (result == null ||
+                result.pod.terminating ||
+                !_retirablePod(result, run) ||
+                !_testProgramExecuted(result.raw)) {
+              return KubernetesTestCleanup.protected;
+            }
+            final recorded = await registry.recordKubernetesTestSubmission(
+              run.id,
+              executed: true,
+              podUids: _podIdentities(attempts),
+            );
+            known = recorded.podUids;
+          }
+          if (known == null ||
+              attempts.any(
+                (entry) =>
+                    known![entry.pod.name] != entry.pod.uid ||
+                    !_retirablePod(entry, run),
+              )) {
+            return KubernetesTestCleanup.protected;
+          }
+          final candidates = <String, Map<String, dynamic>>{};
+          for (final attempt in attempts) {
+            final path =
+                '/api/v1/namespaces/${run.namespace}/pods/${Uri.encodeComponent(attempt.pod.name)}';
+            final pod = await _currentRetirablePod(
+              session,
+              run,
+              path,
+              attempt.pod,
+            );
+            if (pod != null) candidates[path] = pod;
+          }
+          for (final candidate in candidates.entries) {
+            final outcome = await _deleteTestObject(
+              session,
+              registry,
+              run,
+              candidate.key,
+              candidate.value,
+            );
+            if (outcome != KubernetesTestCleanup.gone) return outcome;
+          }
+          final current = await KubernetesService._getIfPresent(
+            session,
+            jobPath,
+          );
+          if (current == null ||
+              _object(current['metadata'])['uid'] != run.jobUid) {
+            return KubernetesTestCleanup.gone;
+          }
+          if (_terminalJob(run, current) == null ||
+              (await _testPods(session, run, all: true)).isNotEmpty) {
+            return KubernetesTestCleanup.protected;
+          }
+          return _deleteTestObject(session, registry, run, jobPath, current);
+        },
+      );
+    } on GcmException {
+      return KubernetesTestCleanup.unavailable;
+    } on FormatException {
+      return KubernetesTestCleanup.unavailable;
+    }
+  }
+
+  Future<bool> _verifyRetentionResult(
+    KubernetesReadSession session,
+    KubernetesTestRun run,
+    KubernetesTestState state,
+    _TestAttempt expected,
+  ) async {
+    final raw = await KubernetesService._getIfPresent(
+      session,
+      '${KubernetesWorkspaceTests._jobCollection(run)}/${run.jobName}',
+    );
+    if (raw == null ||
+        _object(raw['metadata'])['deletionTimestamp'] != null ||
+        _terminalJob(run, raw) != state) {
+      return false;
+    }
+    final path =
+        '/api/v1/namespaces/${run.namespace}/pods/${Uri.encodeComponent(expected.pod.name)}';
+    final pod = await KubernetesService._getIfPresent(session, path);
+    if (pod == null) return false;
+    final current = KubernetesService._resource(
+      KubernetesKind.pod,
+      run.namespace,
+      pod,
+    );
+    return current.uid == expected.pod.uid &&
+        current.name == expected.pod.name &&
+        current.phase == expected.pod.phase &&
+        !current.terminating &&
+        KubernetesWorkspaceTests._ownedByRun(current, run) &&
+        _retirablePod((pod: current, raw: pod, created: ''), run) &&
+        _testProgramExecuted(pod);
+  }
+
+  static KubernetesTestState? _terminalJob(
+    KubernetesTestRun run,
+    Map<String, dynamic> raw,
+  ) {
+    if (KubernetesWorkspaceTests._checkedJob(run, raw).owners.isNotEmpty) {
+      return null;
+    }
+    final status = _object(raw['status'] ?? const <String, dynamic>{});
+    if (KubernetesService._condition(status, 'Complete') == true) {
+      return KubernetesTestState.succeeded;
+    }
+    if (KubernetesService._condition(status, 'Failed') == true) {
+      return KubernetesTestState.failed;
+    }
+    return null;
+  }
+
+  static bool _retirablePod(_TestAttempt entry, KubernetesTestRun run) =>
+      (entry.pod.phase == 'Succeeded' || entry.pod.phase == 'Failed') &&
+      entry.pod.owners.length == 1 &&
+      _object(
+            _object(entry.raw['metadata'])['labels'] ??
+                const <String, dynamic>{},
+          )[KubernetesTestRun.label] ==
+          run.id;
+
+  Future<Map<String, dynamic>?> _currentRetirablePod(
+    KubernetesTestDeleteSession session,
+    KubernetesTestRun run,
+    String path,
+    KubernetesResource previous,
+  ) async {
+    final raw = await KubernetesService._getIfPresent(session, path);
+    if (raw == null || _object(raw['metadata'])['uid'] != previous.uid) {
+      return null;
+    }
+    final pod = KubernetesService._resource(
+      KubernetesKind.pod,
+      run.namespace,
+      raw,
+    );
+    if (pod.name != previous.name ||
+        !KubernetesWorkspaceTests._ownedByRun(pod, run) ||
+        !_retirablePod((pod: pod, raw: raw, created: ''), run)) {
+      throw const GcmException(GcmErrorCode.conflict, '测试 Pod 身份或状态已变更。');
+    }
+    final services = await KubernetesService._list(
+      session,
+      '/api/v1/namespaces/${run.namespace}/services',
+    );
+    final labels = _object(_object(raw['metadata'])['labels']);
+    for (final service in services) {
+      final spec = _object(service['spec']);
+      final selector = _object(spec['selector'] ?? const <String, dynamic>{});
+      if (selector.isNotEmpty &&
+          selector.entries.every((entry) => labels[entry.key] == entry.value)) {
+        throw const GcmException(GcmErrorCode.conflict, '测试 Pod 被工作区服务引用。');
+      }
+    }
+    return raw;
+  }
+
+  Future<KubernetesTestCleanup> _deleteTestObject(
+    KubernetesTestDeleteSession session,
+    DirectoryRegistry registry,
+    KubernetesTestRun run,
+    String path,
+    Map<String, dynamic> raw,
+  ) async {
+    final metadata = _object(raw['metadata']);
+    final uid = _text(metadata['uid']);
+    await _verifyRetentionNamespace(session, registry, run);
+    if (metadata['deletionTimestamp'] != null) {
+      return KubernetesTestCleanup.deleting;
+    }
+    try {
+      await session.deleteTestObject(
+        path,
+        uid,
+        _optionalText(metadata['resourceVersion']),
+      );
+    } on GcmException catch (error) {
+      if (error.code != GcmErrorCode.notFound &&
+          error.code != GcmErrorCode.conflict) {
+        rethrow;
+      }
+      final existing = await KubernetesService._getIfPresent(session, path);
+      if (existing == null || _object(existing['metadata'])['uid'] != uid) {
+        return KubernetesTestCleanup.gone;
+      }
+      rethrow;
+    }
+    return KubernetesTestCleanup.accepted;
+  }
+
+  Future<void> _verifyRetentionNamespace(
+    KubernetesReadSession session,
+    DirectoryRegistry registry,
+    KubernetesTestRun run,
+  ) async {
+    await _verifyTestNamespace(session, registry, run);
+    final ownership = await lookupOwnership?.call(
+      run.targetId,
+      run.namespaceUid,
+    );
+    if (ownership?.kind == KubernetesOwnershipKind.public ||
+        ownership?.kind == KubernetesOwnershipKind.system) {
+      throw KubernetesService._namespaceProtected;
+    }
+  }
+}

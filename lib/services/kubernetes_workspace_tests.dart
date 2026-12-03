@@ -17,6 +17,7 @@ class KubernetesTestStatus {
     this.pods = const [],
     this.finalPod,
     this.reason,
+    this.cleanup = const [],
   });
 
   final KubernetesTestRun run;
@@ -24,6 +25,8 @@ class KubernetesTestStatus {
   final List<KubernetesResource> pods;
   final KubernetesResource? finalPod;
   final String? reason;
+  final List<({String runId, String jobName, KubernetesTestCleanup state})>
+  cleanup;
 
   Map<String, Object?> toWire() => {
     ...run.toWire(),
@@ -31,6 +34,15 @@ class KubernetesTestStatus {
     'pods': pods.map((pod) => pod.toWire()).toList(),
     'finalPod': ?finalPod?.toWire(),
     'reason': ?reason,
+    if (cleanup.isNotEmpty)
+      'cleanup': [
+        for (final item in cleanup)
+          {
+            'runId': item.runId,
+            'jobName': item.jobName,
+            'state': item.state.name,
+          },
+      ],
   };
 }
 
@@ -38,6 +50,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
   Future<KubernetesTestStatus> startWorkspaceTest({
     required String directory,
     required String file,
+    bool keep = false,
     String? expectedTargetId,
     String? expectedNamespaceUid,
     Map<String, String> observedNamespaceUids = const {},
@@ -67,6 +80,13 @@ extension KubernetesWorkspaceTests on KubernetesService {
         KubernetesService._checkNamespaceName(name);
         if (KubernetesService._systemNamespaces.contains(name)) {
           throw KubernetesService._namespaceProtected;
+        }
+        if (session is KubernetesTestDeleteSession) {
+          await _resumeTestRetention(
+            session as KubernetesTestDeleteSession,
+            registry,
+            workspace,
+          );
         }
         return registry.withKubernetesNamespaceLock(
           session.target.id,
@@ -116,6 +136,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
               namespace: name,
               namespaceUid: namespace.uid,
               jobName: 'gcm-test-$id',
+              keep: keep,
             );
             metadata['name'] = run.jobName;
             metadata['namespace'] = name;
@@ -145,13 +166,16 @@ extension KubernetesWorkspaceTests on KubernetesService {
                 id,
                 uid: job.uid,
               );
+              if (session is KubernetesTestDeleteSession) _watchTest(submitted);
               return KubernetesTestStatus(
                 submitted,
                 KubernetesTestState.submitted,
               );
             } on FormatException {
+              if (session is KubernetesTestDeleteSession) _watchTest(run);
               return _submissionUnknown(run);
             } on FileSystemException {
+              if (session is KubernetesTestDeleteSession) _watchTest(run);
               return _submissionUnknown(run);
             } on GcmException catch (error) {
               if (error.code == GcmErrorCode.invalidArgument ||
@@ -162,6 +186,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
                 );
                 rethrow;
               }
+              if (session is KubernetesTestDeleteSession) _watchTest(run);
               return _submissionUnknown(run);
             }
           },
@@ -322,7 +347,9 @@ extension KubernetesWorkspaceTests on KubernetesService {
           : KubernetesTestStatus(
               run,
               KubernetesTestState.unavailable,
-              reason: '$_unconfirmedState 当前读不到原生 Job。',
+              reason: run.cleanup == KubernetesTestCleanup.gone
+                  ? '原 Job 已不存在。'
+                  : '$_unconfirmedState 当前读不到原生 Job。',
             );
     }
     final job = _checkedJob(run, raw);
@@ -356,51 +383,78 @@ extension KubernetesWorkspaceTests on KubernetesService {
         observed.state != KubernetesTestState.failed) {
       return observed;
     }
+    final attempts = await _testPods(session, observed.run);
+    final pods = attempts.map((entry) => entry.pod).toList();
+    await _verifyTestNamespace(session, registry, run);
+    final result = _finalAttempt(observed.state, attempts);
+    final recorded =
+        result != null &&
+            KubernetesTestRetention._retirablePod(result, observed.run) &&
+            !result.pod.terminating &&
+            KubernetesTestRetention._testProgramExecuted(result.raw)
+        ? await registry.recordKubernetesTestSubmission(
+            run.id,
+            executed: true,
+            podUids: KubernetesTestRetention._podIdentities(attempts),
+          )
+        : observed.run;
+    final older = (await registry.kubernetesTestRuns(run.workspace))
+        .skipWhile((record) => record.id != run.id)
+        .skip(1);
+    return KubernetesTestStatus(
+      recorded,
+      observed.state,
+      pods: pods,
+      finalPod: result?.pod,
+      cleanup: [
+        for (final record in older)
+          if (record.cleanup case final state?)
+            (runId: record.id, jobName: record.jobName, state: state),
+      ],
+    );
+  }
+
+  Future<List<_TestAttempt>> _testPods(
+    KubernetesReadSession session,
+    KubernetesTestRun run, {
+    bool all = false,
+  }) async {
     final related = await KubernetesService._list(
       session,
       '/api/v1/namespaces/${run.namespace}/pods',
-      labelSelector: '${KubernetesTestRun.label}=${run.id}',
+      labelSelector: all ? null : '${KubernetesTestRun.label}=${run.id}',
     );
-    final attempts =
-        [
-            for (final entry in related)
-              (
-                pod: KubernetesService._resource(
-                  KubernetesKind.pod,
-                  run.namespace,
-                  entry,
-                ),
-                created:
-                    _optionalText(
-                      _object(entry['metadata'])['creationTimestamp'],
-                    ) ??
-                    '',
-              ),
-          ].where((entry) => _ownedByRun(entry.pod, observed.run)).toList()
-          ..sort((a, b) {
-            final timestamp = a.created.compareTo(b.created);
-            return timestamp == 0
-                ? a.pod.name.compareTo(b.pod.name)
-                : timestamp;
-          });
-    final pods = attempts.map((entry) => entry.pod).toList();
-    await _verifyTestNamespace(session, registry, run);
-    return KubernetesTestStatus(
-      observed.run,
-      observed.state,
-      pods: pods,
-      finalPod: observed.run.finished
-          ? pods
-                .where(
-                  (pod) =>
-                      pod.phase ==
-                      (observed.state == KubernetesTestState.succeeded
-                          ? 'Succeeded'
-                          : 'Failed'),
-                )
-                .lastOrNull
-          : null,
-    );
+    return <_TestAttempt>[
+      for (final entry in related)
+        (
+          raw: entry,
+          pod: KubernetesService._resource(
+            KubernetesKind.pod,
+            run.namespace,
+            entry,
+          ),
+          created:
+              _optionalText(_object(entry['metadata'])['creationTimestamp']) ??
+              '',
+        ),
+    ].where((entry) => _ownedByRun(entry.pod, run)).toList()..sort((a, b) {
+      final timestamp = a.created.compareTo(b.created);
+      return timestamp == 0 ? a.pod.name.compareTo(b.pod.name) : timestamp;
+    });
+  }
+
+  static _TestAttempt? _finalAttempt(
+    KubernetesTestState state,
+    List<_TestAttempt> attempts,
+  ) {
+    final phase = switch (state) {
+      KubernetesTestState.succeeded => 'Succeeded',
+      KubernetesTestState.failed => 'Failed',
+      _ => null,
+    };
+    return phase == null
+        ? null
+        : attempts.where((entry) => entry.pod.phase == phase).lastOrNull;
   }
 
   Future<void> _verifyTestNamespace(
