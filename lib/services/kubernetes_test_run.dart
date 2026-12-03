@@ -1,5 +1,7 @@
 enum KubernetesTestCleanup { accepted, deleting, gone, protected, unavailable }
 
+enum KubernetesTestCancellation { requested, confirmed }
+
 /// The identity reserved before submitting a native Kubernetes Job.
 class KubernetesTestRun {
   const KubernetesTestRun({
@@ -17,6 +19,7 @@ class KubernetesTestRun {
     this.startupFailure,
     this.podUids,
     this.cleanup,
+    this.cancellation,
     this.finalPodUid,
     this.retryPodCleanup = const {},
   });
@@ -37,6 +40,7 @@ class KubernetesTestRun {
   final String? startupFailure;
   final Map<String, String>? podUids;
   final KubernetesTestCleanup? cleanup;
+  final KubernetesTestCancellation? cancellation;
   final String? finalPodUid;
   final Map<String, KubernetesTestCleanup> retryPodCleanup;
 
@@ -53,6 +57,7 @@ class KubernetesTestRun {
     'keep': keep,
     'executed': executed,
     'cleanupState': ?cleanup?.name,
+    'cancellation': ?cancellation?.name,
   };
 
   Map<String, Object?> toJson() => {
@@ -74,6 +79,7 @@ class KubernetesTestRun {
     String? startupFailure,
     Map<String, String>? podUids,
     KubernetesTestCleanup? cleanup,
+    KubernetesTestCancellation? cancellation,
     String? finalPodUid,
     Map<String, KubernetesTestCleanup> retryPodCleanup = const {},
   }) => KubernetesTestRun(
@@ -91,6 +97,7 @@ class KubernetesTestRun {
     startupFailure: this.startupFailure ?? startupFailure,
     podUids: this.podUids ?? podUids,
     cleanup: cleanup ?? this.cleanup,
+    cancellation: cancellation ?? this.cancellation,
     finalPodUid: this.finalPodUid ?? finalPodUid,
     retryPodCleanup: {...this.retryPodCleanup, ...retryPodCleanup},
   );
@@ -120,6 +127,17 @@ class KubernetesTestRun {
       final executed = raw['executed'] ?? false;
       final startupFailure = raw['startupFailure'];
       final cleanup = raw['cleanupState'];
+      final cancellation = switch (raw['cancellation']) {
+        null => null,
+        'requested' => KubernetesTestCancellation.requested,
+        'confirmed' when finished => KubernetesTestCancellation.confirmed,
+        _ => throw const FormatException(
+          'Invalid Kubernetes test cancellation',
+        ),
+      };
+      if (cancellation != null && (uid == null || rejected)) {
+        throw const FormatException('Invalid Kubernetes cancellation identity');
+      }
       final podUids = raw['podUids'];
       final finalPodUid = raw['finalPodUid'];
       final retryPodCleanup =
@@ -174,6 +192,7 @@ class KubernetesTestRun {
           startupFailure: startupFailure as String?,
           podUids: identities,
           cleanup: cleanup == null ? null : _cleanupState(cleanup),
+          cancellation: cancellation,
           finalPodUid: finalPodUid as String?,
           retryPodCleanup: retryPodCleanup.map(
             (name, state) => MapEntry(name, _cleanupState(state)),

@@ -122,6 +122,22 @@ void registerKubernetesTools(
   );
   registerCatalogTool(
     registrar,
+    'kubernetes_workspace_test_cancel',
+    callback: (args, _) => guardToolCall(() async {
+      final status = await service.cancelWorkspaceTest(
+        directory: args['directory'] as String,
+        runId: args['runId'] as String,
+      );
+      return (
+        data: status.toWire(),
+        summary: status.state == KubernetesTestState.cancelled
+            ? '已取消测试轮次 ${status.run.id}。'
+            : status.reason ?? '测试轮次 ${status.run.id} · ${status.state.name}',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
     'kubernetes_workspace_test_logs',
     callback: (args, _) => guardToolCall(() async {
       final result = await service.workspaceTestLogs(

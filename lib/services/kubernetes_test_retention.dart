@@ -77,6 +77,14 @@ extension KubernetesTestRetention on KubernetesService {
     final observed = current.startupFailure == null
         ? await _observeTestJob(session, registry, current)
         : KubernetesWorkspaceTests._startupFailedStatus(current);
+    if (observed.state == KubernetesTestState.cancelled) {
+      final record = await registry.withKubernetesNamespaceLock(
+        current.targetId,
+        current.namespace,
+        () => _cleanupCancelledTest(session, registry, observed.run),
+      );
+      return KubernetesTestCancellationOperations._cancelCleanupPending(record);
+    }
     if (observed.run.startupFailure != null || observed._failedJob != null) {
       final startup = await _reclaimStartupFailure(
         session,
@@ -141,6 +149,17 @@ extension KubernetesTestRetention on KubernetesService {
           (older.cleanup == KubernetesTestCleanup.gone &&
               older.podUids == null) ||
           older.jobUid == null) {
+        continue;
+      }
+      if (older.cancellation == KubernetesTestCancellation.confirmed) {
+        final record = await registry.withKubernetesNamespaceLock(
+          older.targetId,
+          older.namespace,
+          () => _cleanupCancelledTest(session, registry, older),
+        );
+        pending |= KubernetesTestCancellationOperations._cancelCleanupPending(
+          record,
+        );
         continue;
       }
       if (older.startupFailure != null) {
@@ -770,6 +789,14 @@ extension KubernetesTestRetention on KubernetesService {
       session,
       '/api/v1/namespaces/${run.namespace}/services',
     );
+    _verifyTestPodProtection(raw, services);
+    return raw;
+  }
+
+  static void _verifyTestPodProtection(
+    Map<String, dynamic> raw,
+    List<Map<String, dynamic>> services,
+  ) {
     final spec = _object(raw['spec'] ?? const <String, dynamic>{});
     if (_array(spec['volumes'] ?? const [])
         .any((volume) => _object(volume)['ephemeral'] != null)) {
@@ -789,7 +816,6 @@ extension KubernetesTestRetention on KubernetesService {
         throw const GcmException(GcmErrorCode.conflict, '测试 Pod 被工作区服务引用。');
       }
     }
-    return raw;
   }
 
   Future<KubernetesTestCleanup> _deleteTestObject(

@@ -1987,6 +1987,26 @@ final List<ToolCatalogEntry> kToolCatalog = [
     outputSchema: _kubernetesTestOutput,
   ),
   ToolCatalogEntry(
+    name: 'kubernetes_workspace_test_cancel',
+    domain: 'kubernetes',
+    title: 'Cancel Local Kubernetes Workspace Test',
+    description: '请求停止当前工作区的指定测试轮次。只有核实停止后才报告已取消并回收可核实的本轮对象。保留上一轮结果。原生挂起会由 Job 控制器终止活动 Pod。keep 保护停止后仍存在的 Job 和已结束的 Pod，可按需查看其可用日志。',
+    inputSchema: const JsonObject(
+      properties: {
+        'directory': JsonString(description: '绝对管理目录', minLength: 1),
+        'runId': JsonString(description: '当前测试轮次 ID', minLength: 1),
+      },
+      required: ['directory', 'runId'],
+      additionalProperties: false,
+    ),
+    annotations: _annotations(
+      'Cancel Local Kubernetes Workspace Test',
+      destructive: true,
+      idempotent: true,
+    ),
+    outputSchema: _kubernetesTestOutput,
+  ),
+  ToolCatalogEntry(
     name: 'kubernetes_workspace_test_logs',
     domain: 'kubernetes',
     title: 'Read Local Kubernetes Workspace Test Logs',
@@ -2027,6 +2047,9 @@ const _kubernetesTestOutput = JsonObject(
     'keep': JsonBoolean(),
     'executed': JsonBoolean(),
     'cleanupState': JsonString(description: '本轮对象的 Kubernetes API 回收状态'),
+    'cancellation': JsonString(
+      description: 'requested 表示已记录停止意图，confirmed 表示已核实停止。',
+    ),
     'cleanup': JsonArray(items: JsonObject()),
     'nodeResourceState': JsonString(
       description: '回收反馈仅反映 Kubernetes API。unverified 表示节点容器和磁盘状态未核实。',
