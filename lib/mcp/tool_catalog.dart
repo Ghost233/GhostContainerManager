@@ -1948,7 +1948,100 @@ final List<ToolCatalogEntry> kToolCatalog = [
       idempotent: true,
     ),
   ),
+  ToolCatalogEntry(
+    name: 'kubernetes_workspace_test_start',
+    domain: 'kubernetes',
+    title: 'Start Local Kubernetes Workspace Test',
+    description:
+        '按项目清单在工作区命名空间提交一次性 Job。首次运行可明确指定一个既有且允许关联的命名空间。返回轮次 ID、Job 身份和提交状态。',
+    inputSchema: const JsonObject(
+      properties: {
+        'directory': JsonString(description: '绝对管理目录', minLength: 1),
+        'file': JsonString(description: '管理目录内的 Job 配置绝对路径', minLength: 1),
+        'targetId': JsonString(
+          description: '预期 Kubernetes 目标 ID',
+          minLength: 1,
+        ),
+        'namespaceUid': JsonString(description: '预期命名空间 UID', minLength: 1),
+      },
+      required: ['directory', 'file'],
+      additionalProperties: false,
+    ),
+    annotations: _annotations('Start Local Kubernetes Workspace Test'),
+    outputSchema: _kubernetesTestOutput,
+  ),
+  ToolCatalogEntry(
+    name: 'kubernetes_workspace_test_status',
+    domain: 'kubernetes',
+    title: 'Get Local Kubernetes Workspace Test Status',
+    description: '读取工作区测试轮次的 Job 状态、原生 Pod 和最终测试 Pod。省略轮次 ID 时查看最近一轮。',
+    inputSchema: const JsonObject(
+      properties: {
+        'directory': JsonString(description: '绝对管理目录', minLength: 1),
+        'runId': JsonString(description: '测试轮次 ID', minLength: 1),
+      },
+      required: ['directory'],
+      additionalProperties: false,
+    ),
+    annotations: _readOnly('Get Local Kubernetes Workspace Test Status'),
+    outputSchema: _kubernetesTestOutput,
+  ),
+  ToolCatalogEntry(
+    name: 'kubernetes_workspace_test_logs',
+    domain: 'kubernetes',
+    title: 'Read Local Kubernetes Workspace Test Logs',
+    description: '按需读取测试 Pod 的原生日志，最多 1000 行、256 KiB。省略 Pod UID 时选择最终或最新 Pod。多个容器时可指定容器名。',
+    inputSchema: const JsonObject(
+      properties: {
+        'directory': JsonString(description: '绝对管理目录', minLength: 1),
+        'runId': JsonString(description: '测试轮次 ID', minLength: 1),
+        'podUid': JsonString(description: '测试 Pod UID', minLength: 1),
+        'container': JsonString(description: '容器名', minLength: 1),
+      },
+      required: ['directory', 'runId'],
+      additionalProperties: false,
+    ),
+    annotations: _readOnly('Read Local Kubernetes Workspace Test Logs'),
+    outputSchema: const JsonObject(
+      properties: {
+        'runId': JsonString(),
+        'pod': JsonObject(),
+        'logs': JsonString(),
+      },
+      required: ['runId', 'pod', 'logs'],
+    ),
+  ),
 ];
+
+const _kubernetesTestOutput = JsonObject(
+  properties: {
+    'id': JsonString(),
+    'workspace': JsonString(),
+    'targetId': JsonString(),
+    'namespace': JsonString(),
+    'namespaceUid': JsonString(),
+    'jobName': JsonString(),
+    'jobUid': JsonString(),
+    'rejected': JsonBoolean(),
+    'finished': JsonBoolean(),
+    'state': JsonString(),
+    'pods': JsonArray(items: JsonObject()),
+    'finalPod': JsonObject(),
+    'reason': JsonString(),
+  },
+  required: [
+    'id',
+    'workspace',
+    'targetId',
+    'namespace',
+    'namespaceUid',
+    'jobName',
+    'rejected',
+    'finished',
+    'state',
+    'pods',
+  ],
+);
 
 /// 按域名分组（保持注册表声明顺序）。
 Map<String, List<ToolCatalogEntry>> catalogByDomain() {

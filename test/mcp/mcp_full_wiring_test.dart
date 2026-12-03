@@ -331,6 +331,9 @@ void main() {
         'kubernetes_namespace_list',
         'kubernetes_resource_list',
         'kubernetes_workspace_services_start',
+        'kubernetes_workspace_test_start',
+        'kubernetes_workspace_test_status',
+        'kubernetes_workspace_test_logs',
       };
       expect(
         catalogNames,
@@ -364,7 +367,7 @@ void main() {
       Future<Map> query(String tool, Map<String, Object?> arguments) =>
           call('gcm_call', {'tool': tool, 'arguments': arguments});
       final help = await call('gcm_help', {'domain': 'kubernetes'});
-      expect(help['totalTools'], 3);
+      expect(help['totalTools'], 6);
       const startTool = 'kubernetes_workspace_services_start';
       final startHelp = await call('gcm_help', {'tool': startTool});
       final startDefinition = startHelp['tool'] as Map;

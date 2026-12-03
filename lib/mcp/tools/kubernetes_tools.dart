@@ -88,4 +88,55 @@ void registerKubernetesTools(
       );
     }),
   );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_workspace_test_start',
+    callback: (args, _) => guardToolCall(() async {
+      final status = await service.startWorkspaceTest(
+        directory: args['directory'] as String,
+        file: args['file'] as String,
+        expectedTargetId: args['targetId'] as String?,
+        expectedNamespaceUid: args['namespaceUid'] as String?,
+      );
+      return (
+        data: status.toWire(),
+        summary: status.reason ?? '已提交测试轮次 ${status.run.id}。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_workspace_test_status',
+    callback: (args, _) => guardToolCall(() async {
+      final status = await service.workspaceTestStatus(
+        args['directory'] as String,
+        runId: args['runId'] as String?,
+      );
+      return (
+        data: status.toWire(),
+        summary:
+            status.reason ?? '测试轮次 ${status.run.id} · ${status.state.name}',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_workspace_test_logs',
+    callback: (args, _) => guardToolCall(() async {
+      final result = await service.workspaceTestLogs(
+        args['directory'] as String,
+        runId: args['runId'] as String,
+        podUid: args['podUid'] as String?,
+        container: args['container'] as String?,
+      );
+      return (
+        data: <String, Object?>{
+          'runId': result.run.id,
+          'pod': result.pod.toWire(),
+          'logs': result.logs,
+        },
+        summary: '测试 Pod ${result.pod.name} 的原生日志。',
+      );
+    }),
+  );
 }

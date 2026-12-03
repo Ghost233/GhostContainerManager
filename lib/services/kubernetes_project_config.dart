@@ -18,8 +18,9 @@ class KubernetesProjectConfig {
 
   static Future<KubernetesProjectConfig> load(
     String directory,
-    List<String> files,
-  ) async {
+    List<String> files, {
+    bool testJob = false,
+  }) async {
     if (files.isEmpty) {
       throw const GcmException(
         GcmErrorCode.invalidArgument,
@@ -46,6 +47,12 @@ class KubernetesProjectConfig {
           final body = _jsonValue(document.contents.value);
           if (body is! Map<String, dynamic>) throw const FormatException();
           final kind = switch (body) {
+            {'apiVersion': 'batch/v1', 'kind': 'Job'} when testJob =>
+              KubernetesKind.job,
+            _ when testJob => throw const GcmException(
+              GcmErrorCode.invalidArgument,
+              '测试配置仅接受一个原生 batch/v1 Job。',
+            ),
             {'apiVersion': 'apps/v1', 'kind': 'Deployment'} =>
               KubernetesKind.deployment,
             {'apiVersion': 'v1', 'kind': 'Service'} => KubernetesKind.service,
@@ -81,10 +88,20 @@ class KubernetesProjectConfig {
           manifests.add((kind: kind, name: name, body: body));
         }
       } on FormatException {
-        throw _invalidFile;
+        throw _invalidFile(testJob);
       } on FileSystemException {
-        throw _invalidFile;
+        throw _invalidFile(testJob);
       }
+    }
+    if (testJob) {
+      if (manifests.length != 1) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          '测试配置须包含一个原生 batch/v1 Job。',
+        );
+      }
+      _checkJob(manifests.single.body);
+      return KubernetesProjectConfig._(manifests);
     }
     if (manifests.isEmpty ||
         manifests.map((item) => (item.kind, item.name)).toSet().length !=
@@ -97,10 +114,37 @@ class KubernetesProjectConfig {
     return KubernetesProjectConfig._(manifests);
   }
 
-  static const _invalidFile = GcmException(
+  static GcmException _invalidFile(bool testJob) => GcmException(
     GcmErrorCode.invalidArgument,
-    '无法读取 Kubernetes 服务配置。请检查文件位于管理目录内，且内容为有效清单。',
+    '无法读取 Kubernetes ${testJob ? '测试' : '服务'}配置。请检查文件位于管理目录内，且内容为有效清单。',
   );
+
+  static void _checkJob(Map<String, dynamic> body) {
+    final spec = body['spec'] as Map<String, dynamic>;
+    if (spec['ttlSecondsAfterFinished'] != null) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'ttlSecondsAfterFinished 会自动删除 Job 和测试 Pod，与测试结果留存冲突。',
+      );
+    }
+    if (spec['selector'] != null ||
+        spec['manualSelector'] == true ||
+        (spec['managedBy'] != null &&
+            spec['managedBy'] != 'kubernetes.io/job-controller') ||
+        spec['suspend'] == true ||
+        (spec['parallelism'] ?? 1) != 1 ||
+        (spec['completions'] ?? 1) != 1) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        '测试 Job 须由 Kubernetes 管理、立即启动，且每次只运行一个测试 Pod。',
+      );
+    }
+    final template = spec['template'];
+    if (template is! Map<String, dynamic> ||
+        template['spec'] is! Map<String, dynamic>) {
+      throw _invalidFile(true);
+    }
+  }
 
   String namespaceFor(String fallback) {
     final names = {

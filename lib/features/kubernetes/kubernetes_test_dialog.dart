@@ -1,0 +1,235 @@
+import 'package:flutter/material.dart';
+
+import '../../services/errors.dart';
+import '../../services/kubernetes_service.dart';
+import '../../ui/text.dart';
+
+class KubernetesTestDialog extends StatefulWidget {
+  const KubernetesTestDialog({
+    super.key,
+    required this.service,
+    required this.target,
+    required this.observedNamespaceUids,
+    this.workspace,
+  });
+
+  final KubernetesService service;
+  final KubernetesTarget target;
+  final Map<String, String> observedNamespaceUids;
+  final String? workspace;
+
+  @override
+  State<KubernetesTestDialog> createState() => _KubernetesTestDialogState();
+}
+
+class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
+  late final _directory = TextEditingController(text: widget.workspace);
+  final _file = TextEditingController();
+  final _runId = TextEditingController();
+  final _container = TextEditingController();
+  KubernetesTestStatus? _status;
+  String? _error;
+  ({KubernetesResource pod, String text})? _logs;
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _directory.dispose();
+    _file.dispose();
+    _runId.dispose();
+    _container.dispose();
+    super.dispose();
+  }
+
+  Future<void> _execute(Future<void> Function() action) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await action();
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _error = error is GcmException
+              ? [error.message, ?error.hint].join('\n')
+              : '无法处理 Kubernetes 测试请求。';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _query({bool start = false}) => _execute(() async {
+    final directory = _directory.text.trim();
+    final file = _file.text.trim();
+    if (!directory.startsWith('/') || (start && !file.startsWith('/'))) {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        start ? '请输入管理目录和 Job 配置文件的绝对路径。' : '请输入管理目录的绝对路径。',
+      );
+    }
+    final id = _runId.text.trim();
+    final status = start
+        ? await widget.service.startWorkspaceTest(
+            directory: directory,
+            file: file,
+            expectedTargetId: widget.target.id,
+            observedNamespaceUids: widget.observedNamespaceUids,
+          )
+        : await widget.service.workspaceTestStatus(
+            directory,
+            runId: id.isEmpty ? null : id,
+          );
+    if (!mounted) return;
+    setState(() {
+      if (_status?.run.id != status.run.id) _logs = null;
+      _runId.text = status.run.id;
+      _status = status;
+    });
+  });
+
+  Future<void> _readLogs(KubernetesTestStatus status, KubernetesResource pod) =>
+      _execute(() async {
+        setState(() => _logs = null);
+        final container = _container.text.trim();
+        final logs = await widget.service.workspaceTestLogs(
+          status.run.workspace,
+          runId: status.run.id,
+          podUid: pod.uid,
+          container: container.isEmpty ? null : container,
+        );
+        if (mounted) setState(() => _logs = (pod: logs.pod, text: logs.logs));
+      });
+
+  @override
+  Widget build(BuildContext context) {
+    final status = _status;
+    final logs = _logs;
+    final theme = Theme.of(context);
+    return PopScope(
+      canPop: !_busy,
+      child: AlertDialog(
+        constraints: const BoxConstraints(maxWidth: 480),
+        insetPadding: const EdgeInsets.all(24),
+        scrollable: true,
+        title: const Text('工作区测试'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _field(_directory, '管理目录', autofocus: true),
+            const SizedBox(height: 12),
+            _field(_file, 'Job 配置文件'),
+            const SizedBox(height: 12),
+            _field(_runId, '轮次 ID', hint: '留空查看最近一轮'),
+            if (_busy) ...[
+              const SizedBox(height: 12),
+              const LinearProgressIndicator(),
+            ],
+            if (_error case final error?) ...[
+              const SizedBox(height: 12),
+              Semantics(
+                liveRegion: true,
+                child: SelectableText(
+                  error,
+                  style: TextStyle(color: theme.colorScheme.error),
+                ),
+              ),
+            ],
+            if (status != null) ...[
+              const SizedBox(height: 24),
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  _stateLabel(status.state),
+                  style: theme.textTheme.titleSmall,
+                ),
+              ),
+              SelectableText(
+                '${status.run.namespace}/${status.run.jobName}',
+                style: monoTextStyle(context),
+              ),
+              if (status.reason case final reason?) SelectableText(reason),
+              if (status.pods.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                _field(_container, '日志容器', hint: '单容器 Pod 可留空'),
+                for (final pod in status.pods)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SelectableText(pod.name, style: monoTextStyle(context)),
+                        Text(
+                          [
+                            if (pod.uid == status.finalPod?.uid) '最终 Pod',
+                            pod.phase ?? '状态未知',
+                            ?pod.reason,
+                          ].join(' · '),
+                        ),
+                        TextButton(
+                          onPressed: _busy
+                              ? null
+                              : () => _readLogs(status, pod),
+                          child: const Text('查看日志'),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ],
+            if (logs != null) ...[
+              const SizedBox(height: 12),
+              Text('原生日志', style: theme.textTheme.titleSmall),
+              SelectableText(logs.pod.name, style: monoTextStyle(context)),
+              SelectableText(
+                logs.text.isEmpty ? '当前日志为空。' : logs.text,
+                style: monoTextStyle(context),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: _busy ? null : () => Navigator.pop(context),
+            child: const Text('关闭'),
+          ),
+          OutlinedButton(
+            onPressed: _busy ? null : () => _query(),
+            child: const Text('查看状态'),
+          ),
+          FilledButton(
+            onPressed: _busy ? null : () => _query(start: true),
+            child: const Text('运行'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _field(
+    TextEditingController controller,
+    String label, {
+    String? hint,
+    bool autofocus = false,
+  }) => TextField(
+    controller: controller,
+    readOnly: _busy,
+    autofocus: autofocus,
+    style: monoTextStyle(context),
+    decoration: InputDecoration(labelText: label, hintText: hint),
+  );
+
+  String _stateLabel(KubernetesTestState state) => switch (state) {
+    KubernetesTestState.submissionUnknown => '提交待确认',
+    KubernetesTestState.submitted => '已提交',
+    KubernetesTestState.running => '运行中',
+    KubernetesTestState.succeeded => '测试成功',
+    KubernetesTestState.failed => '测试失败',
+    KubernetesTestState.rejected => '提交被拒绝',
+    KubernetesTestState.unavailable => 'Job 不可用',
+  };
+}

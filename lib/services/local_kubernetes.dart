@@ -236,6 +236,16 @@ class LocalKubernetes {
     String path,
     String method, {
     Map<String, dynamic>? body,
+  }) async =>
+      _jsonObject(await _response(client, server, path, method, body: body));
+
+  static Future<String> _response(
+    HttpClient client,
+    Uri server,
+    String path,
+    String method, {
+    Map<String, dynamic>? body,
+    bool plainText = false,
   }) async {
     final relative = Uri.parse(path);
     if (relative.hasScheme ||
@@ -253,7 +263,9 @@ class LocalKubernetes {
           server.resolveUri(relative),
         );
         request.followRedirects = false;
-        request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+        if (!plainText) {
+          request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+        }
         if (body != null) {
           request.headers.set(
             HttpHeaders.contentTypeHeader,
@@ -280,7 +292,11 @@ class LocalKubernetes {
             '本机 Kubernetes$action失败（HTTP ${response.statusCode}）：${relative.path}',
           );
         }
-        return _jsonObject(await utf8.decoder.bind(response).join());
+        return await (plainText
+                ? const Utf8Decoder(allowMalformed: true)
+                : utf8.decoder)
+            .bind(response)
+            .join();
       })().timeout(_timeout);
     } on TimeoutException {
       throw const GcmException(GcmErrorCode.timeout, '本机 Kubernetes API 请求超时。');
@@ -302,7 +318,7 @@ class LocalKubernetes {
   }
 }
 
-class _LocalSession implements KubernetesWriteSession {
+class _LocalSession implements KubernetesWriteSession, KubernetesLogSession {
   _LocalSession(this._client, this.target, this.defaultNamespace);
   final HttpClient _client;
   @override
@@ -313,6 +329,15 @@ class _LocalSession implements KubernetesWriteSession {
   @override
   Future<Map<String, dynamic>> get(String path) =>
       LocalKubernetes._get(_client, target.server, path);
+
+  @override
+  Future<String> readLog(String path) => LocalKubernetes._response(
+    _client,
+    target.server,
+    path,
+    'GET',
+    plainText: true,
+  );
 
   @override
   Future<Map<String, dynamic>> post(String path, Map<String, dynamic> body) =>

@@ -7,6 +7,7 @@ import 'dart:isolate';
 import 'package:crypto/crypto.dart';
 
 import 'errors.dart';
+import 'kubernetes_test_run.dart';
 
 // macOS flock locks open file descriptions, unlike process-scoped fcntl locks.
 // Isolates can therefore contend safely even inside the same process.
@@ -261,19 +262,34 @@ final _taskNamePattern = RegExp(r'^gcm-task-[0-9a-f]{32}$');
 const composeTaskLabel = 'io.ghostcontainermanager.compose.task';
 
 class _RegistryData {
-  _RegistryData(this.entries, this.intents, this.retained, this.kubernetes);
+  _RegistryData(
+    this.entries,
+    this.intents,
+    this.retained,
+    this.kubernetes,
+    this.testRuns,
+  );
   final Map<String, List<String>> entries;
   final Map<String, CreationIntent> intents;
   final Map<String, RetainedContainer> retained;
   final Map<String, Map<String, String>> kubernetes;
+  final Map<String, KubernetesTestRun> testRuns;
 
   Map<String, Object> toJson() => {
-    'version': kubernetes.isNotEmpty ? 3 : (retained.isEmpty ? 1 : 2),
+    'version': testRuns.isNotEmpty
+        ? 4
+        : kubernetes.isNotEmpty
+        ? 3
+        : (retained.isEmpty ? 1 : 2),
     'entries': entries,
     'intents': intents.map((key, value) => MapEntry(key, value.toJson())),
     if (retained.isNotEmpty || kubernetes.isNotEmpty)
       'retained': retained.map((key, value) => MapEntry(key, value.toJson())),
     if (kubernetes.isNotEmpty) 'kubernetes': kubernetes,
+    if (testRuns.isNotEmpty)
+      'kubernetesTestRuns': testRuns.map(
+        (id, run) => MapEntry(id, run.toWire()),
+      ),
   };
 }
 
@@ -343,7 +359,7 @@ class DirectoryRegistry {
       if (error.osError?.errorCode == 2 &&
           await FileSystemEntity.type(storage.path, followLinks: false) ==
               FileSystemEntityType.notFound) {
-        return _RegistryData({}, {}, {}, {});
+        return _RegistryData({}, {}, {}, {}, {});
       }
       rethrow;
     }
@@ -356,10 +372,11 @@ class DirectoryRegistry {
     final Map<String, dynamic> rawIntents;
     final Map<String, dynamic> rawRetained;
     var kubernetes = <String, Map<String, String>>{};
+    var testRuns = <String, KubernetesTestRun>{};
     if (data.containsKey('version')) {
       final version = data['version'];
       if (version is! int ||
-          (version != 1 && version != 2 && version != 3) ||
+          (version < 1 || version > 4) ||
           data.length != version + 2 ||
           (version >= 2 && data['retained'] is! Map<String, dynamic>) ||
           data['entries'] is! Map<String, dynamic> ||
@@ -371,7 +388,7 @@ class DirectoryRegistry {
       rawRetained = version >= 2
           ? data['retained'] as Map<String, dynamic>
           : {};
-      if (version == 3) {
+      if (version >= 3) {
         final raw = data['kubernetes'];
         if (raw is! Map<String, dynamic>) {
           throw const FormatException('Invalid Kubernetes registry');
@@ -391,6 +408,21 @@ class DirectoryRegistry {
               return MapEntry(uid, path);
             }),
           );
+        });
+      }
+      if (version == 4) {
+        final raw = data['kubernetesTestRuns'];
+        if (raw is! Map<String, dynamic>) {
+          throw const FormatException('Invalid Kubernetes test runs');
+        }
+        testRuns = raw.map((id, value) {
+          final run = KubernetesTestRun.fromJson(id, value);
+          if (kubernetes[run.targetId]?[run.namespaceUid] != run.workspace) {
+            throw const FormatException(
+              'Missing Kubernetes test namespace ownership',
+            );
+          }
+          return MapEntry(id, run);
         });
       }
     } else {
@@ -439,7 +471,7 @@ class DirectoryRegistry {
       }
       return MapEntry(id, RetainedContainer.fromJson(id, value));
     });
-    return _RegistryData(entries, intents, retained, kubernetes);
+    return _RegistryData(entries, intents, retained, kubernetes, testRuns);
   }
 
   Future<T> _locked<T>(String suffix, Future<T> Function() action) async {
@@ -515,6 +547,66 @@ class DirectoryRegistry {
 
   Future<String?> kubernetesNamespaceOwner(String targetId, String uid) async =>
       (await _read()).kubernetes[targetId]?[uid];
+
+  Future<T> withKubernetesWorkspaceLock<T>(
+    String workspace,
+    Future<T> Function() action,
+  ) => _locked(
+    '.kubernetes-test-${sha256.convert(utf8.encode(workspace))}.lock',
+    action,
+  );
+
+  Future<List<KubernetesTestRun>> kubernetesTestRuns(String workspace) async =>
+      (await _read()).testRuns.values
+          .where((run) => run.workspace == workspace)
+          .toList()
+          .reversed
+          .toList();
+
+  Future<void> reserveKubernetesTestRun(KubernetesTestRun run) =>
+      _locked('.lock', () async {
+        final data = await _read();
+        if (data.kubernetes[run.targetId]?[run.namespaceUid] != run.workspace ||
+            data.testRuns.containsKey(run.id)) {
+          throw const GcmException(
+            GcmErrorCode.conflict,
+            'Kubernetes 测试轮次归属已变更。',
+          );
+        }
+        data.testRuns[run.id] = run;
+        await _write(data);
+      });
+
+  Future<KubernetesTestRun> recordKubernetesTestSubmission(
+    String id, {
+    String? uid,
+    bool rejected = false,
+    bool finished = false,
+  }) => _locked('.lock', () async {
+    final data = await _read();
+    final run = data.testRuns[id]!;
+    if ((run.jobUid != null && uid != null && run.jobUid != uid) ||
+        (rejected && run.jobUid != null) ||
+        (run.rejected && uid != null)) {
+      throw const GcmException(
+        GcmErrorCode.conflict,
+        'Kubernetes 测试 Job 身份已变更。',
+      );
+    }
+    if ((uid == null || run.jobUid == uid) &&
+        (!rejected || run.rejected) &&
+        (!finished || run.finished)) {
+      return run;
+    }
+    final updated = run.recordSubmission(
+      uid: run.jobUid ?? uid,
+      rejected: run.rejected || rejected,
+      finished: run.finished || finished,
+    );
+    data.testRuns[id] = updated;
+    await _write(data);
+    return updated;
+  });
 
   Future<void> registerKubernetesNamespace(
     String directory,
