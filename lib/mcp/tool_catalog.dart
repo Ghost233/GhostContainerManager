@@ -1855,6 +1855,61 @@ final List<ToolCatalogEntry> kToolCatalog = [
       idempotent: true,
     ),
   ),
+  ToolCatalogEntry(
+    name: 'kubernetes_namespace_list',
+    domain: 'kubernetes',
+    title: 'List Local Kubernetes Namespaces',
+    description: '列出当前已核实的本机 Kubernetes 命名空间及归属。远程或无法核实的目标会被拒绝。',
+    inputSchema: const JsonObject(
+      properties: _listPageInputProperties,
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {
+        'target': JsonObject(),
+        'namespaces': JsonArray(items: JsonObject()),
+        ..._listPageOutputProperties,
+      },
+      required: ['target', 'namespaces', ..._listPageRequired],
+    ),
+    annotations: _readOnly('List Local Kubernetes Namespaces'),
+  ),
+  ToolCatalogEntry(
+    name: 'kubernetes_resource_list',
+    domain: 'kubernetes',
+    title: 'List Local Kubernetes Resources',
+    description: '读取命名空间中的 Deployment、ReplicaSet、Job、Pod 状态和原生 ownerReferences。按类型及名称排序。',
+    inputSchema: const JsonObject(
+      properties: {
+        'namespace': JsonString(
+          description: '命名空间名称',
+          minLength: 1,
+          maxLength: 63,
+        ),
+        'targetId': JsonString(
+          description: '命名空间列表返回的目标 ID，可用于校验目标连续性',
+          minLength: 1,
+        ),
+        'namespaceUid': JsonString(
+          description: '命名空间列表返回的 UID，可用于校验对象连续性',
+          minLength: 1,
+        ),
+        ..._listPageInputProperties,
+      },
+      required: ['namespace'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {
+        'target': JsonObject(),
+        'namespace': JsonObject(),
+        'resources': JsonArray(items: JsonObject()),
+        ..._listPageOutputProperties,
+      },
+      required: ['target', 'namespace', 'resources', ..._listPageRequired],
+    ),
+    annotations: _readOnly('List Local Kubernetes Resources'),
+  ),
 ];
 
 /// 按域名分组（保持注册表声明顺序）。

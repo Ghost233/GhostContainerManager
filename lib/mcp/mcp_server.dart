@@ -16,6 +16,7 @@ import '../services/app_constants.dart';
 import '../services/compose_service.dart';
 import '../services/container_service.dart';
 import '../services/image_service.dart';
+import '../services/kubernetes_service.dart';
 import '../services/mount_service.dart';
 import '../services/network_service.dart';
 import '../services/project_service.dart';
@@ -37,6 +38,7 @@ class GcmMcpServer {
     ComposeService? composeService,
     ProjectService? projectService,
     RegistryService? registryService,
+    KubernetesService? kubernetesService,
     this.host = '127.0.0.1',
     this.port = defaultPort,
     this.path = '/mcp',
@@ -51,6 +53,7 @@ class GcmMcpServer {
        _composeService = composeService,
        _projectService = projectService,
        _registryService = registryService,
+       _kubernetesService = kubernetesService,
        auditor = auditor ?? McpToolAuditor();
 
   /// Default MCP HTTP port (settings page default, issue #16 验收 4).
@@ -79,6 +82,7 @@ class GcmMcpServer {
   final ComposeService? _composeService;
   final ProjectService? _projectService;
   final RegistryService? _registryService;
+  final KubernetesService? _kubernetesService;
 
   /// Bounded record of tool calls, shared across transport sessions so the
   /// settings page keeps a stable short history (issue #16).
@@ -164,6 +168,7 @@ class GcmMcpServer {
       composeService: _composeService,
       projectService: _projectService,
       registryService: _registryService,
+      kubernetesService: _kubernetesService,
     );
     final audited = ToolCallbackRegistry();
     for (final tool in raw.tools.values) {
