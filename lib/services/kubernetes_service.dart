@@ -4,13 +4,16 @@ import 'dart:math';
 
 import 'directory_registry.dart';
 import 'errors.dart';
+import 'kubernetes_joint_test.dart';
 import 'kubernetes_project_config.dart';
 import 'kubernetes_test_run.dart';
+export 'kubernetes_joint_test.dart';
 export 'kubernetes_test_run.dart' show KubernetesTestCleanup;
 
 part 'kubernetes_workspace_tests.dart';
 part 'kubernetes_test_retention.dart';
 part 'kubernetes_test_cancellation.dart';
+part 'kubernetes_joint_tests.dart';
 
 enum KubernetesOwnershipKind { workspace, system, public, unassociated }
 
@@ -276,6 +279,7 @@ class KubernetesService {
             workspace,
             session.target.id,
             selected.uid,
+            name: name,
           );
           final resources = <KubernetesResource>[];
           // The namespace lock serializes GCM calls. Native controllers may

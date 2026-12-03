@@ -167,6 +167,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
               workspace,
               session.target.id,
               namespace.uid,
+              name: name,
             );
             await _assertWorkspaceNamespace(
               session,

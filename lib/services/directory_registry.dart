@@ -7,6 +7,7 @@ import 'dart:isolate';
 import 'package:crypto/crypto.dart';
 
 import 'errors.dart';
+import 'kubernetes_joint_test.dart';
 import 'kubernetes_test_run.dart';
 
 // macOS flock locks open file descriptions, unlike process-scoped fcntl locks.
@@ -268,27 +269,36 @@ class _RegistryData {
     this.retained,
     this.kubernetes,
     this.testRuns,
+    this.jointTests,
   );
   final Map<String, List<String>> entries;
   final Map<String, CreationIntent> intents;
   final Map<String, RetainedContainer> retained;
   final Map<String, Map<String, String>> kubernetes;
   final Map<String, KubernetesTestRun> testRuns;
+  final Map<String, JointTestGroup> jointTests;
 
   Map<String, Object> toJson() => {
-    'version': testRuns.isNotEmpty
+    'version': jointTests.isNotEmpty
+        ? 5
+        : testRuns.isNotEmpty
         ? 4
         : kubernetes.isNotEmpty
         ? 3
         : (retained.isEmpty ? 1 : 2),
     'entries': entries,
     'intents': intents.map((key, value) => MapEntry(key, value.toJson())),
-    if (retained.isNotEmpty || kubernetes.isNotEmpty)
+    if (retained.isNotEmpty || kubernetes.isNotEmpty || jointTests.isNotEmpty)
       'retained': retained.map((key, value) => MapEntry(key, value.toJson())),
-    if (kubernetes.isNotEmpty) 'kubernetes': kubernetes,
-    if (testRuns.isNotEmpty)
+    if (kubernetes.isNotEmpty || jointTests.isNotEmpty)
+      'kubernetes': kubernetes,
+    if (testRuns.isNotEmpty || jointTests.isNotEmpty)
       'kubernetesTestRuns': testRuns.map(
         (id, run) => MapEntry(id, run.toJson()),
+      ),
+    if (jointTests.isNotEmpty)
+      'kubernetesJointTests': jointTests.map(
+        (name, group) => MapEntry(name, group.toJson()),
       ),
   };
 }
@@ -359,7 +369,7 @@ class DirectoryRegistry {
       if (error.osError?.errorCode == 2 &&
           await FileSystemEntity.type(storage.path, followLinks: false) ==
               FileSystemEntityType.notFound) {
-        return _RegistryData({}, {}, {}, {}, {});
+        return _RegistryData({}, {}, {}, {}, {}, {});
       }
       rethrow;
     }
@@ -373,10 +383,11 @@ class DirectoryRegistry {
     final Map<String, dynamic> rawRetained;
     var kubernetes = <String, Map<String, String>>{};
     var testRuns = <String, KubernetesTestRun>{};
+    var jointTests = <String, JointTestGroup>{};
     if (data.containsKey('version')) {
       final version = data['version'];
       if (version is! int ||
-          (version < 1 || version > 4) ||
+          (version < 1 || version > 5) ||
           data.length != version + 2 ||
           (version >= 2 && data['retained'] is! Map<String, dynamic>) ||
           data['entries'] is! Map<String, dynamic> ||
@@ -410,7 +421,7 @@ class DirectoryRegistry {
           );
         });
       }
-      if (version == 4) {
+      if (version >= 4) {
         final raw = data['kubernetesTestRuns'];
         if (raw is! Map<String, dynamic>) {
           throw const FormatException('Invalid Kubernetes test runs');
@@ -424,6 +435,15 @@ class DirectoryRegistry {
           }
           return MapEntry(id, run);
         });
+      }
+      if (version >= 5) {
+        final raw = data['kubernetesJointTests'];
+        if (raw is! Map<String, dynamic>) {
+          throw const FormatException('Invalid Kubernetes joint tests');
+        }
+        jointTests = raw.map(
+          (name, group) => MapEntry(name, JointTestGroup.fromJson(name, group)),
+        );
       }
     } else {
       rawEntries = data;
@@ -471,7 +491,14 @@ class DirectoryRegistry {
       }
       return MapEntry(id, RetainedContainer.fromJson(id, value));
     });
-    return _RegistryData(entries, intents, retained, kubernetes, testRuns);
+    return _RegistryData(
+      entries,
+      intents,
+      retained,
+      kubernetes,
+      testRuns,
+      jointTests,
+    );
   }
 
   Future<T> _locked<T>(String suffix, Future<T> Function() action) async {
@@ -547,6 +574,29 @@ class DirectoryRegistry {
 
   Future<String?> kubernetesNamespaceOwner(String targetId, String uid) async =>
       (await _read()).kubernetes[targetId]?[uid];
+
+  Future<List<String>> kubernetesJointTestGroups() async =>
+      (await _read()).jointTests.keys.toList()..sort();
+
+  Future<JointTestGroup?> kubernetesJointTestGroup(String name) async =>
+      (await _read()).jointTests[name];
+
+  Future<JointTestGroup> bindKubernetesJointTestMember(
+    String name,
+    String targetId,
+    JointTestMember member,
+  ) => _locked('.lock', () async {
+    final data = await _read();
+    final existing = data.jointTests[name];
+    final group = existing == null
+        ? JointTestGroup(name, targetId, [member])
+        : existing.bind(targetId, member);
+    if (!identical(group, existing)) {
+      data.jointTests[name] = group;
+      await _write(data);
+    }
+    return group;
+  });
 
   Future<T> withKubernetesWorkspaceLock<T>(
     String workspace,
@@ -639,8 +689,9 @@ class DirectoryRegistry {
   Future<void> registerKubernetesNamespace(
     String directory,
     String targetId,
-    String uid,
-  ) async {
+    String uid, {
+    String? name,
+  }) async {
     final identity = await canonicalPath(directory);
     if (identity != directory || targetId.isEmpty || uid.isEmpty) {
       throw const GcmException(GcmErrorCode.conflict, 'Kubernetes 归属身份已变更。');
@@ -649,15 +700,34 @@ class DirectoryRegistry {
       final data = await _read();
       final namespaces = data.kubernetes.putIfAbsent(targetId, () => {});
       final existing = namespaces[uid];
-      if (existing == identity) return;
-      if (existing != null) {
+      if (existing != null && existing != identity) {
         throw const GcmException(
           GcmErrorCode.conflict,
           '该 Kubernetes 命名空间已归属其他工作区。',
         );
       }
+      if (existing == identity && name == null) return;
       namespaces[uid] = identity;
-      await _write(data);
+      var changed = existing == null;
+      if (name != null) {
+        // Pin pending memberships in the same transaction as ownership.
+        // Status queries cannot adopt namespaces by name.
+        for (final entry in data.jointTests.entries) {
+          final group = entry.value;
+          if (group.targetId != targetId) continue;
+          bool pending(JointTestMember member) =>
+              member.directory == identity &&
+              member.namespace == name &&
+              member.namespaceUid == null;
+          if (!group.members.any(pending)) continue;
+          data.jointTests[entry.key] = JointTestGroup(group.name, targetId, [
+            for (final member in group.members)
+              pending(member) ? member.pinNamespace(uid) : member,
+          ]);
+          changed = true;
+        }
+      }
+      if (changed) await _write(data);
     });
   }
 

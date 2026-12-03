@@ -53,8 +53,8 @@ void main() {
   });
 
   group('tool catalog', () {
-    test('59 entries across nine domains', () {
-      expect(kToolCatalog, hasLength(59));
+    test('62 entries across nine domains', () {
+      expect(kToolCatalog, hasLength(62));
       final byDomain = catalogByDomain();
       expect(byDomain.keys, <String>[
         'system',
@@ -75,7 +75,7 @@ void main() {
       expect(byDomain['compose'], hasLength(12));
       expect(byDomain['project'], hasLength(12));
       expect(byDomain['registry'], hasLength(3));
-      expect(byDomain['kubernetes'], hasLength(7));
+      expect(byDomain['kubernetes'], hasLength(10));
     });
 
     test('catalogEntryByName resolves known and rejects unknown', () {
@@ -234,6 +234,9 @@ void main() {
         'kubernetes_namespace_list': true,
         'kubernetes_resource_list': true,
         'kubernetes_workspace_services_start': true,
+        'kubernetes_joint_test_bind': true,
+        'kubernetes_joint_test_list': true,
+        'kubernetes_joint_test_status': true,
         'kubernetes_workspace_test_start': false,
         'kubernetes_workspace_test_status': true,
         'kubernetes_workspace_test_logs': true,

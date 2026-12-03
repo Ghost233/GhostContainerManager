@@ -331,6 +331,9 @@ void main() {
         'kubernetes_namespace_list',
         'kubernetes_resource_list',
         'kubernetes_workspace_services_start',
+        'kubernetes_joint_test_bind',
+        'kubernetes_joint_test_list',
+        'kubernetes_joint_test_status',
         'kubernetes_workspace_test_start',
         'kubernetes_workspace_test_status',
         'kubernetes_workspace_test_logs',
@@ -368,7 +371,7 @@ void main() {
       Future<Map> query(String tool, Map<String, Object?> arguments) =>
           call('gcm_call', {'tool': tool, 'arguments': arguments});
       final help = await call('gcm_help', {'domain': 'kubernetes'});
-      expect(help['totalTools'], 7);
+      expect(help['totalTools'], 10);
       final cancelHelp = await call('gcm_help', {
         'tool': 'kubernetes_workspace_test_cancel',
       });
