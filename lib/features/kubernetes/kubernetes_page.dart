@@ -2,9 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../../services/errors.dart';
 import '../../services/kubernetes_service.dart';
-import '../../ui/colors.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart';
+import 'kubernetes_inventory_browser.dart';
 import 'kubernetes_joint_test_dialog.dart';
 import 'kubernetes_test_dialog.dart';
 
@@ -20,7 +20,9 @@ class _KubernetesPageState extends State<KubernetesPage> {
   KubernetesTarget? _target;
   List<KubernetesNamespace> _namespaces = [];
   KubernetesNamespace? _selected;
-  List<KubernetesResource> _resources = [];
+  final Map<String, List<KubernetesResource>> _resources = {};
+  final Map<String, String> _namespaceErrors = {};
+  final Set<String> _pendingNamespaces = {};
   var _revision = 0;
   var _loading = true;
   String? _error;
@@ -40,10 +42,6 @@ class _KubernetesPageState extends State<KubernetesPage> {
     setState(() {
       _loading = true;
       _error = null;
-      _target = null;
-      _namespaces = [];
-      _selected = null;
-      _resources = [];
     });
     try {
       final snapshot = await widget.service.listNamespaces();
@@ -51,15 +49,27 @@ class _KubernetesPageState extends State<KubernetesPage> {
       setState(() {
         _target = snapshot.target;
         _namespaces = snapshot.namespaces;
+        _selected = null;
+        _resources.clear();
+        _namespaceErrors.clear();
+        _pendingNamespaces.clear();
+        _pendingNamespaces.addAll(snapshot.namespaces.map((item) => item.uid));
+        if (snapshot.target.id == targetId) {
+          _selected = snapshot.namespaces
+              .where((item) => item.uid == namespaceUid)
+              .firstOrNull;
+        }
         _loading = false;
       });
-      if (snapshot.target.id == targetId) {
-        for (final namespace in snapshot.namespaces) {
-          if (namespace.uid == namespaceUid) {
-            await _select(namespace);
-            break;
-          }
-        }
+      // Keep requests bounded while loading each namespace independently.
+      for (var start = 0; start < snapshot.namespaces.length; start += 4) {
+        if (!mounted || revision != _revision) return;
+        final batch = snapshot.namespaces.skip(start).take(4);
+        await Future.wait(
+          batch.map(
+            (namespace) => _loadNamespace(snapshot.target, namespace, revision),
+          ),
+        );
       }
     } catch (error) {
       _showError(revision, error);
@@ -81,27 +91,30 @@ class _KubernetesPageState extends State<KubernetesPage> {
     await _refresh(select: selection);
   }
 
-  Future<void> _select(KubernetesNamespace namespace) async {
-    final revision = ++_revision;
-    setState(() {
-      _selected = namespace;
-      _loading = true;
-      _error = null;
-      _resources = [];
-    });
+  Future<void> _loadNamespace(
+    KubernetesTarget target,
+    KubernetesNamespace namespace,
+    int revision,
+  ) async {
     try {
       final snapshot = await widget.service.listResources(
         namespace.name,
-        expectedTargetId: _target!.id,
+        expectedTargetId: target.id,
         expectedNamespaceUid: namespace.uid,
       );
       if (!mounted || revision != _revision) return;
       setState(() {
-        _resources = snapshot.resources;
-        _loading = false;
+        _resources[namespace.uid] = snapshot.resources;
+        _pendingNamespaces.remove(namespace.uid);
       });
     } catch (error) {
-      _showError(revision, error);
+      if (!mounted || revision != _revision) return;
+      setState(() {
+        _pendingNamespaces.remove(namespace.uid);
+        _namespaceErrors[namespace.uid] = error is GcmException
+            ? [error.message, ?error.hint].join('\n')
+            : '读取资源失败，请刷新重试。';
+      });
     }
   }
 
@@ -109,6 +122,12 @@ class _KubernetesPageState extends State<KubernetesPage> {
     if (!mounted || revision != _revision) return;
     setState(() {
       _loading = false;
+      _target = null;
+      _namespaces = [];
+      _selected = null;
+      _resources.clear();
+      _namespaceErrors.clear();
+      _pendingNamespaces.clear();
       _error = error is GcmException
           ? [error.message, ?error.hint].join('\n')
           : '读取本机 Kubernetes 资源失败，请刷新重试。';
@@ -120,90 +139,77 @@ class _KubernetesPageState extends State<KubernetesPage> {
     final theme = Theme.of(context);
     final target = _target;
     final selected = _selected;
+    final canWrite = target != null && widget.service.canStartWorkspaceServices;
+    void openTests() => showDialog<void>(
+      context: context,
+      builder: (_) => KubernetesTestDialog(
+        service: widget.service,
+        target: target!,
+        workspace: selected?.ownership.workspacePath,
+        observedNamespaceUids: {
+          for (final namespace in _namespaces) namespace.name: namespace.uid,
+        },
+      ),
+    );
     return Padding(
       padding: const EdgeInsets.all(24),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final compact =
-                  constraints.maxWidth <
-                  MediaQuery.textScalerOf(context).scale(310);
-              final canWrite =
-                  target != null && widget.service.canStartWorkspaceServices;
-              void openTests() => showDialog<void>(
-                context: context,
-                builder: (_) => KubernetesTestDialog(
-                  service: widget.service,
-                  target: target!,
-                  workspace: selected?.ownership.workspacePath,
-                  observedNamespaceUids: {
-                    for (final namespace in _namespaces)
-                      namespace.name: namespace.uid,
-                  },
-                ),
-              );
-              return Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Kubernetes 资源',
-                      style: theme.textTheme.titleLarge,
-                    ),
-                  ),
-                  if (canWrite)
-                    FilledButton(
-                      onPressed: _loading
-                          ? null
-                          : () => _startWorkspaceServices(target),
-                      child: const Text('启动工作区服务'),
-                    ),
-                  if (canWrite)
-                    if (compact)
-                      IconButton(
-                        tooltip: '运行工作区测试',
-                        onPressed: _loading ? null : openTests,
-                        icon: const Icon(Icons.science_outlined),
-                      )
-                    else
-                      Padding(
-                        padding: const EdgeInsets.only(left: 8),
-                        child: OutlinedButton(
-                          onPressed: _loading ? null : openTests,
-                          child: const Text('运行工作区测试'),
+          Row(
+            children: [
+              Expanded(
+                child: Text('Kubernetes 资源', style: theme.textTheme.titleLarge),
+              ),
+              IconButton(
+                tooltip: '联测组',
+                onPressed: !_loading && canWrite
+                    ? () => showDialog<void>(
+                        context: context,
+                        builder: (_) => KubernetesJointTestDialog(
+                          service: widget.service,
+                          target: target,
+                          namespaces: _namespaces,
+                          workspace: selected?.ownership.workspacePath,
                         ),
-                      ),
-                  IconButton(
-                    tooltip: '联测组',
-                    onPressed:
-                        !_loading && widget.service.canStartWorkspaceServices
-                        ? () => showDialog<void>(
-                            context: context,
-                            builder: (_) => KubernetesJointTestDialog(
-                              service: widget.service,
-                              target: target,
-                              namespaces: _namespaces,
-                              workspace: selected?.ownership.workspacePath,
-                            ),
-                          )
-                        : null,
-                    icon: const Icon(Icons.group_work_outlined),
-                  ),
-                  IconButton(
-                    tooltip: '刷新',
-                    onPressed: _loading ? null : _refresh,
-                    icon: const Icon(Icons.refresh),
-                  ),
-                ],
-              );
-            },
+                      )
+                    : null,
+                icon: const Icon(Icons.group_work_outlined),
+              ),
+              IconButton(
+                tooltip: '刷新',
+                onPressed: _loading ? null : _refresh,
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
           ),
           if (target != null)
             SelectableText(
               '${target.context} · ${target.server}',
               style: monoTextStyle(context),
             ),
+          if (canWrite) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton(
+                  onPressed: _loading
+                      ? null
+                      : () => _startWorkspaceServices(target),
+                  child: const Text('启动工作区服务'),
+                ),
+                Tooltip(
+                  message: '运行工作区测试',
+                  child: OutlinedButton(
+                    onPressed: _loading ? null : openTests,
+                    child: const Text('运行工作区测试'),
+                  ),
+                ),
+              ],
+            ),
+          ],
           if (_loading) const LinearProgressIndicator(),
           if (_error case final error?)
             Padding(
@@ -213,91 +219,28 @@ class _KubernetesPageState extends State<KubernetesPage> {
                 style: TextStyle(color: theme.colorScheme.error),
               ),
             ),
-          if (target != null && _namespaces.isEmpty)
+          if (target != null && _namespaces.isEmpty && !_loading)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 12),
               child: Text('暂无命名空间'),
             ),
-          if (_namespaces.isNotEmpty)
+          if (target != null && _namespaces.isNotEmpty)
             Expanded(
-              child: ListView(
-                children: [
-                  const SizedBox(height: 16),
-                  Text('命名空间', style: theme.textTheme.titleSmall),
-                  for (final namespace in _namespaces)
-                    ListTile(
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-                      selected: selected?.uid == namespace.uid,
-                      selectedTileColor: theme.colorScheme.secondaryContainer,
-                      title: Text(
-                        namespace.name,
-                        style: monoTextStyle(context),
-                      ),
-                      subtitle: Text(_ownership(namespace.ownership)),
-                      onTap: () => _select(namespace),
-                    ),
-                  if (selected != null) ...[
-                    const SizedBox(height: 24),
-                    Text(
-                      '${selected.name} 的资源',
-                      style: theme.textTheme.titleSmall,
-                    ),
-                    const SizedBox(height: 8),
-                    if (!_loading && _error == null && _resources.isEmpty)
-                      const Text(
-                        '该命名空间暂无 Deployment、Service、ReplicaSet、Job 或 Pod',
-                      ),
-                    for (final (resource, depth) in _hierarchy())
-                      _ResourceRow(resource: resource, depth: depth),
-                  ],
-                ],
+              child: KubernetesInventoryBrowser(
+                key: ValueKey(target.id),
+                namespaces: _namespaces,
+                resources: _resources,
+                pending: _pendingNamespaces,
+                errors: _namespaceErrors,
+                selectedNamespace: selected,
+                onSelectNamespace: (namespace) =>
+                    setState(() => _selected = namespace),
               ),
             ),
         ],
       ),
     );
   }
-
-  List<(KubernetesResource, int)> _hierarchy() {
-    final byUid = {for (final resource in _resources) resource.uid: resource};
-    final children = <String, List<KubernetesResource>>{};
-    final roots = <KubernetesResource>[];
-    for (final resource in _resources) {
-      final parent = resource.owners.where((owner) {
-        final candidate = byUid[owner.uid];
-        return owner.controller &&
-            candidate != null &&
-            candidate.name == owner.name &&
-            candidate.kind.label == owner.kind;
-      }).firstOrNull;
-      if (parent == null) {
-        roots.add(resource);
-      } else {
-        children.putIfAbsent(parent.uid, () => []).add(resource);
-      }
-    }
-    final rows = <(KubernetesResource, int)>[];
-    final visited = <String>{};
-    void append(KubernetesResource resource, int depth) {
-      if (!visited.add(resource.uid)) return;
-      rows.add((resource, depth));
-      for (final child in children[resource.uid] ?? const []) {
-        append(child, depth + 1);
-      }
-    }
-
-    for (final resource in [...roots, ..._resources]) {
-      append(resource, 0);
-    }
-    return rows;
-  }
-
-  String _ownership(KubernetesOwnership ownership) => switch (ownership.kind) {
-    KubernetesOwnershipKind.workspace => '工作区 · ${ownership.workspacePath}',
-    KubernetesOwnershipKind.system => '系统',
-    KubernetesOwnershipKind.public => '公共区',
-    KubernetesOwnershipKind.unassociated => '未关联',
-  };
 }
 
 class _StartWorkspaceServicesDialog extends StatefulWidget {
@@ -449,73 +392,6 @@ class _StartWorkspaceServicesDialogState
                   )
                 : const Text('启动'),
           ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ResourceRow extends StatelessWidget {
-  const _ResourceRow({required this.resource, required this.depth});
-  final KubernetesResource resource;
-  final int depth;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final readiness = switch (resource.ready) {
-      true => '就绪',
-      false => '未就绪',
-      null => null,
-    };
-    final status = switch (resource.kind) {
-      KubernetesKind.pod => [
-        resource.phase ?? '状态未知',
-        if (resource.terminating) '正在终止',
-        ?readiness,
-        ?resource.reason,
-      ].join(' · '),
-      KubernetesKind.deployment => readiness ?? '状态未知',
-      _ => null,
-    };
-    final statusColor = switch ((
-      resource.kind,
-      resource.phase,
-      resource.ready,
-    )) {
-      (KubernetesKind.pod, 'Failed', _) => theme.colorScheme.error,
-      (KubernetesKind.pod, 'Running', true) ||
-      (KubernetesKind.deployment, _, true) => GcmColors.stateRunning,
-      (KubernetesKind.pod, 'Pending', _) => GcmColors.stateTransition,
-      _ => GcmColors.textSecondary(context),
-    };
-    return Padding(
-      padding: EdgeInsetsDirectional.fromSTEB(
-        8 + depth.clamp(0, 3) * 16.0,
-        8,
-        8,
-        8,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SelectableText(
-            '${resource.kind.label} ${resource.name}',
-            style: monoTextStyle(context),
-          ),
-          if (status != null)
-            Text(
-              status,
-              style: theme.textTheme.bodySmall?.copyWith(color: statusColor),
-            ),
-          if (resource.testRecordState ==
-              KubernetesTestRecordState.pendingIdentification)
-            Text('历史 Pod · 待识别', style: theme.textTheme.bodySmall),
-          for (final owner in resource.owners)
-            Text(
-              '${owner.controller ? '控制器' : '所有者'} · ${owner.kind} ${owner.name}',
-              style: theme.textTheme.bodySmall,
-            ),
         ],
       ),
     );

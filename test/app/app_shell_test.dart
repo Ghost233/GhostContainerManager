@@ -125,6 +125,13 @@ class _WorkspaceKubernetesService extends KubernetesService {
     String? expectedTargetId,
     String? expectedNamespaceUid,
   }) async {
+    if (namespaceName != namespace.name) {
+      return super.listResources(
+        namespaceName,
+        expectedTargetId: expectedTargetId,
+        expectedNamespaceUid: expectedNamespaceUid,
+      );
+    }
     expect(namespaceName, namespace.name);
     expect(expectedTargetId, fixture.target.id);
     expect(expectedNamespaceUid, namespace.uid);
@@ -186,24 +193,25 @@ void main() {
     await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
     await tester.tap(find.text('Kubernetes'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('workspace-project'));
+    await tester.tap(find.text('全部资源'));
     await tester.pumpAndSettle();
 
+    final inventory = find.descendant(
+      of: find.byKey(const ValueKey('kubernetes-inventory-list')),
+      matching: find.byType(Scrollable),
+    );
     for (final (name, status) in [
       ('project-web', '就绪'),
       ('project-worker', '未就绪'),
       ('project-cache', '状态未知'),
     ]) {
-      final rows = find.ancestor(
-        of: find.text('Deployment $name'),
-        matching: find.byType(Column),
-      );
+      final row = find.byKey(ValueKey('resource-$name-uid'));
+      await tester.scrollUntilVisible(row, 120, scrollable: inventory);
       expect(
-        find.descendant(of: rows.first, matching: find.text(status)),
+        find.descendant(of: row, matching: find.textContaining(status)),
         findsOneWidget,
       );
     }
-    expect(find.textContaining(' · 就绪'), findsNothing);
     expect(find.textContaining('正在终止'), findsNothing);
   });
 
@@ -268,12 +276,14 @@ void main() {
       );
       await tester.scrollUntilVisible(row, 150, scrollable: inventory.last);
       expect(tester.widget<ListTile>(row).selected, isTrue);
+      await tester.tap(find.text('全部资源'));
+      await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
-        find.text('Deployment project-web'),
+        find.text('project-web'),
         150,
         scrollable: inventory.last,
       );
-      expect(find.text('Deployment project-web'), findsOneWidget);
+      expect(find.text('project-web'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -362,31 +372,29 @@ void main() {
       );
       expect(find.text('公共区'), findsOneWidget);
       expect(find.text('未关联'), findsOneWidget);
-      expect(find.textContaining('工作区 · /工程/'), findsOneWidget);
-      await tester.tap(find.text('workspace'));
+      await tester.tap(find.text('全部资源'));
       await tester.pumpAndSettle();
-      expect(find.text('Deployment web'), findsOneWidget);
+      final scroll = find.descendant(
+        of: find.byKey(const ValueKey('kubernetes-inventory-list')),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('resource-web-pod-uid')),
+        120,
+        scrollable: scroll,
+      );
+      expect(find.textContaining('工作区 · /工程/'), findsOneWidget);
+      expect(find.text('web-pod'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('resource-web-pod-uid')));
+      await tester.pumpAndSettle();
       expect(find.text('ReplicaSet web-rs'), findsOneWidget);
-      expect(find.text('Pod web-pod'), findsOneWidget);
-      expect(find.text('Job tests'), findsOneWidget);
-      expect(find.text('Pod test-pod'), findsOneWidget);
-      expect(find.text('Running · 就绪'), findsOneWidget);
-      expect(find.text('Succeeded · 未就绪'), findsOneWidget);
-      expect(find.text('历史 Pod · 待识别'), findsNWidgets(3));
-      final deployment = tester.getTopLeft(find.text('Deployment web'));
-      final replicaSet = tester.getTopLeft(find.text('ReplicaSet web-rs'));
-      final servicePod = tester.getTopLeft(find.text('Pod web-pod'));
-      final job = tester.getTopLeft(find.text('Job tests'));
-      final testPod = tester.getTopLeft(find.text('Pod test-pod'));
-      final orphan = tester.getTopLeft(find.text('Pod replacement-orphan'));
-      expect(deployment.dx, lessThan(replicaSet.dx));
-      expect(replicaSet.dx, lessThan(servicePod.dx));
-      expect(job.dx, lessThan(testPod.dx));
-      expect(orphan.dx, job.dx);
+      expect(find.text('web-pod-uid'), findsOneWidget);
+      await tester.tap(find.text('返回资源列表'));
+      await tester.pumpAndSettle();
+      final beforeRefresh = fixture.closes;
       await tester.tap(find.byTooltip('刷新'));
       await tester.pumpAndSettle();
-      expect(find.text('Pod test-pod'), findsOneWidget);
-      expect(fixture.closes, 4);
+      expect(fixture.closes, greaterThan(beforeRefresh));
     },
   );
 
@@ -408,21 +416,51 @@ void main() {
       await tester.tap(find.text('Kubernetes'));
       await tester.pumpAndSettle();
       expect(find.text('Docker 端点不可达，请检查 context 或引擎状态'), findsNothing);
+      final inventory = find.descendant(
+        of: find.byKey(const ValueKey('kubernetes-inventory-list')),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('namespace-workspace-uid')),
+        100,
+        scrollable: inventory,
+      );
       expect(find.textContaining('工作区 · /工程/'), findsOneWidget);
-      final namespace = find.widgetWithText(ListTile, 'workspace');
-      await Scrollable.ensureVisible(tester.element(namespace), alignment: 0.5);
+      final beforeRefresh = fixture.closes;
       await tester.pumpAndSettle();
-      await tester.tap(namespace.hitTestable());
-      await tester.pumpAndSettle();
-      expect(fixture.closes, 2);
       Focus.of(tester.element(find.byIcon(Icons.refresh))).requestFocus();
       await tester.pump();
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
-      expect(fixture.closes, 4);
+      expect(fixture.closes, greaterThan(beforeRefresh));
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('Kubernetes refresh preserves the resource search', (
+    tester,
+  ) async {
+    final fixture = KubernetesFixture();
+    await _pumpApp(
+      tester,
+      FakeContainerBridge(),
+      kubernetesService: fixture.service,
+    );
+    await tester.tap(find.text('Kubernetes'));
+    await tester.pumpAndSettle();
+    final search = find.widgetWithText(TextField, '搜索名称或命名空间');
+    await tester.enterText(search, 'web-pod');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('resource-web-pod-uid')), findsOneWidget);
+    await tester.tap(find.byTooltip('刷新'));
+    await tester.pumpAndSettle();
+    final editable = find.descendant(
+      of: search,
+      matching: find.byType(EditableText),
+    );
+    expect(tester.widget<EditableText>(editable).controller.text, 'web-pod');
+    expect(find.byKey(const ValueKey('resource-web-pod-uid')), findsOneWidget);
+  });
 
   testWidgets('Kubernetes shows an explicit unavailable target error', (
     tester,

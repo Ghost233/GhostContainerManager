@@ -54,9 +54,12 @@ spec:
     await tester.pumpAndSettle();
     await tester.tap(find.text('运行工作区测试'));
     await tester.pumpAndSettle();
-    final fields = find.byType(TextField);
-    await tester.enterText(fields.at(0), manifest.parent.path);
-    await tester.enterText(fields.at(1), manifest.path);
+    final dialogFields = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(dialogFields.at(0), manifest.parent.path);
+    await tester.enterText(dialogFields.at(1), manifest.path);
     Future<void> press(String action, String status) async {
       await tester.runAsync(() async {
         await tester.tap(find.text(action));
@@ -127,7 +130,10 @@ spec:
       await tester.tap(find.byTooltip('运行工作区测试'));
       await tester.pumpAndSettle();
       expect(find.text('工作区测试'), findsOneWidget);
-      final fields = find.byType(TextField);
+      final fields = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      );
       await tester.enterText(fields.at(0), manifest.parent.path);
       await tester.enterText(fields.at(1), manifest.path);
       final keep = find.text('保留本轮测试结果');
