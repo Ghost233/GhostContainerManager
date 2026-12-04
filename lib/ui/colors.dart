@@ -12,6 +12,9 @@ abstract final class GcmColors {
   /// 合成/过渡态：starting/stopping/deleting（systemYellow 系）。
   static const Color stateTransition = Color(0xFF8A6D00);
 
+  static const Color _stateRunningDark = Color(0xFF30D158);
+  static const Color _stateTransitionDark = Color(0xFFFFD60A);
+
   /// 成功（构建成功、操作完成）。
   static const Color success = Color(0xFF1D7A34);
 
@@ -53,9 +56,15 @@ abstract final class GcmColors {
 
   /// 状态字符串 → 语义色（context 解析版，页面应优先用此）。
   static Color stateColorOf(BuildContext context, String state) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
     return switch (state) {
-      'running' || 'started' || 'ready' => stateRunning,
-      'starting' || 'stopping' || 'deleting' || 'restarting' => stateTransition,
+      'running' ||
+      'started' ||
+      'ready' => dark ? _stateRunningDark : stateRunning,
+      'starting' ||
+      'stopping' ||
+      'deleting' ||
+      'restarting' => dark ? _stateTransitionDark : stateTransition,
       'failed' || 'error' => stateFailed(context),
       _ => stateStopped(context),
     };

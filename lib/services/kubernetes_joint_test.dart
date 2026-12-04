@@ -30,6 +30,15 @@ class JointTestMember {
     serviceUid: serviceUid,
   );
 
+  JointTestMember withOwnership(JointTestOwnership category) => JointTestMember(
+    namespace: namespace,
+    service: service,
+    ownership: category,
+    directory: directory,
+    namespaceUid: namespaceUid,
+    serviceUid: serviceUid,
+  );
+
   Map<String, Object> toJson() => {
     'namespace': namespace,
     'service': service,

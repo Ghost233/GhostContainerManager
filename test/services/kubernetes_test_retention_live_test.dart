@@ -15,28 +15,55 @@ import 'package:mcp_dart/mcp_dart.dart';
 void main() {
   final historical =
       Platform.environment['GCM_TEST_KUBERNETES_HISTORICAL'] == '1';
+  final persistent = Platform.environment['GCM_TEST_KUBERNETES_PVC'] == '1';
   test(
-    'retains real Kubernetes results across restart and reclaims the old round after a failed test',
+    persistent
+        ? 'preserves bound PVC data and a running Service across test round reclamation'
+        : 'retains real Kubernetes results across restart and reclaims the old round after a failed test',
     () async {
+      final prefix = persistent ? 'gcm-pvc' : (historical ? 'gcm92' : 'gcm90');
       final root = await (await Directory('.tooling').create(recursive: true))
-          .createTemp(historical ? 'gcm92-' : 'gcm90-');
-      addTearDown(() => root.delete(recursive: true));
+          .createTemp('$prefix-');
+      if (!persistent) addTearDown(() => root.delete(recursive: true));
       final directory = await root.resolveSymbolicLinks();
-      final prefix = historical ? 'gcm92' : 'gcm90';
       final namespace = '$prefix-${DateTime.now().microsecondsSinceEpoch}';
       final registryFile = File('$directory/registry.json');
       final manifest = File('$directory/job.yaml');
       final local = const LocalKubernetes();
       final native = await local.open() as KubernetesWriteSession;
       addTearDown(native.close);
+      if (persistent) {
+        expect(historical, isFalse, reason: 'Select the PVC scenario alone');
+        expect(native.target.context, 'orbstack');
+        final targetId = Platform.environment['GCM_TEST_KUBERNETES_TARGET_ID'];
+        expect(
+          targetId,
+          isNotEmpty,
+          reason: 'Provide the verified cluster UID',
+        );
+        expect(native.target.id, targetId);
+        final storageClass = await native.get(
+          '/apis/storage.k8s.io/v1/storageclasses/local-path',
+        );
+        expect(storageClass['provisioner'], 'rancher.io/local-path');
+        expect(storageClass['volumeBindingMode'], 'WaitForFirstConsumer');
+        expect(storageClass['reclaimPolicy'], 'Delete');
+      }
       final namespacePath = '/api/v1/namespaces/$namespace';
       final jobPath = '/apis/batch/v1/namespaces/$namespace/jobs';
+      final servicePath = '$namespacePath/services/protected-service';
+      final claimPath =
+          '$namespacePath/persistentvolumeclaims/protected-volume';
+      final servicePodPath = '$namespacePath/pods/protected-service';
       final created = await native.post('/api/v1/namespaces', {
         'apiVersion': 'v1',
         'kind': 'Namespace',
         'metadata': {'name': namespace},
       });
       final uid = created['metadata']['uid'] as String;
+      var assertionsPassed = false;
+      String? pvPath;
+      String? pvUid;
       final deletion = await File('$directory/delete-namespace.json')
           .writeAsString(
             jsonEncode({
@@ -46,6 +73,29 @@ void main() {
             }),
           );
       addTearDown(() async {
+        if (persistent) {
+          if (!assertionsPassed) {
+            // ignore: avoid_print
+            print('Preserved namespace $namespace (UID $uid) and $directory');
+            return;
+          }
+          expect((await native.get(namespacePath))['metadata']['uid'], uid);
+          expect((await native.get(pvPath!))['metadata']['uid'], pvUid);
+          // The local session verifies the OrbStack listener and cluster UID
+          // again immediately before sending the UID-preconditioned DELETE.
+          await (native as KubernetesTestDeleteSession).deleteTestObject(
+            namespacePath,
+            uid,
+            null,
+          );
+          await _waitForRemoval(native, namespacePath);
+          await _waitForRemoval(native, pvPath!);
+          // ignore: avoid_print
+          print(
+            'Cleaned namespace $namespace (UID $uid); reclaimed $pvPath (UID $pvUid)',
+          );
+          return;
+        }
         final reply = await Process.run('kubectl', [
           '--context',
           native.target.context,
@@ -72,6 +122,10 @@ void main() {
       print(
         'Created namespace $namespace (UID $uid), target ${native.target.id}',
       );
+      if (persistent) {
+        // ignore: avoid_print
+        print('Evidence directory $directory');
+      }
 
       final service = await native.post('$namespacePath/services', {
         'apiVersion': 'v1',
@@ -91,7 +145,7 @@ void main() {
           'kind': 'PersistentVolumeClaim',
           'metadata': {'name': 'protected-volume'},
           'spec': {
-            'storageClassName': '',
+            'storageClassName': persistent ? 'local-path' : '',
             'accessModes': ['ReadWriteOnce'],
             'resources': {
               'requests': {'storage': '1Mi'},
@@ -99,24 +153,37 @@ void main() {
           },
         },
       );
-      Future<ProcessResult> kubectl(List<String> args) => Process.run(
-        'kubectl',
-        ['--context', native.target.context, '--namespace', namespace, ...args],
-      );
+      final pvcUid = volume['metadata']['uid'] as String;
+      Future<ProcessResult> kubectl(List<String> args) =>
+          Process.run('kubectl', [
+            if (persistent) ...[
+              '--kubeconfig',
+              '${Platform.environment['HOME']}/.orbstack/k8s/config.yml',
+              '--server',
+              native.target.server.toString(),
+            ],
+            '--context',
+            native.target.context,
+            '--namespace',
+            namespace,
+            ...args,
+          ]);
+      final marker = persistent ? 'data-$namespace' : 'gcm92-data';
+      const markerFile = '/data/gcm92-marker';
       Future<void> checkData() async {
         final read = await kubectl([
           'exec',
           'protected-service',
           '--',
           'cat',
-          '/data/gcm92-marker',
+          markerFile,
         ]);
         expect(read.exitCode, 0, reason: read.stderr.toString());
-        expect(read.stdout.toString().trim(), 'gcm92-data');
+        expect(read.stdout.toString().trim(), marker);
       }
 
       String? servicePodUid;
-      if (historical) {
+      if (historical || persistent) {
         final servicePod = await native.post('$namespacePath/pods', {
           'apiVersion': 'v1',
           'kind': 'Pod',
@@ -129,22 +196,42 @@ void main() {
               {
                 'name': 'server',
                 'image': 'busybox:1.37.0',
+                if (persistent) 'imagePullPolicy': 'Never',
                 'command': [
                   '/bin/sh',
                   '-c',
-                  'echo gcm92-data > /data/gcm92-marker; exec httpd -f -p 80 -h /data',
+                  if (persistent)
+                    'exec httpd -f -p 80 -h /data'
+                  else
+                    'echo gcm92-data > $markerFile; exec httpd -f -p 80 -h /data',
                 ],
+                if (persistent)
+                  'readinessProbe': {
+                    'tcpSocket': {'port': 80},
+                  },
                 'volumeMounts': [
                   {'name': 'data', 'mountPath': '/data'},
                 ],
               },
             ],
             'volumes': [
-              {'name': 'data', 'emptyDir': <String, Object?>{}},
+              {
+                'name': 'data',
+                if (persistent)
+                  'persistentVolumeClaim': {'claimName': 'protected-volume'}
+                else
+                  'emptyDir': <String, Object?>{},
+              },
             ],
           },
         });
         servicePodUid = servicePod['metadata']['uid'] as String;
+        if (persistent) {
+          // ignore: avoid_print
+          print(
+            'Created PVC UID $pvcUid, service Pod UID $servicePodUid, Service UID ${service['metadata']['uid']}',
+          );
+        }
         final ready = await kubectl([
           'wait',
           '--for=condition=Ready',
@@ -152,8 +239,90 @@ void main() {
           '--timeout=60s',
         ]);
         expect(ready.exitCode, 0, reason: ready.stderr.toString());
+        if (persistent) {
+          final claim = await native.get(claimPath);
+          expect(claim['metadata']['uid'], pvcUid);
+          expect(claim['status']['phase'], 'Bound');
+          final volumeName = claim['spec']['volumeName'] as String;
+          expect(volumeName, 'pvc-$pvcUid');
+          pvPath = '/api/v1/persistentvolumes/$volumeName';
+          final pv = await native.get(pvPath);
+          pvUid = pv['metadata']['uid'] as String;
+          // ignore: avoid_print
+          print('Bound PVC $pvcUid to $pvPath (UID $pvUid)');
+          expect(
+            pv['metadata']['annotations']['pv.kubernetes.io/provisioned-by'],
+            'rancher.io/local-path',
+          );
+          expect(pv['spec']['persistentVolumeReclaimPolicy'], 'Delete');
+          expect(pv['spec']['storageClassName'], 'local-path');
+          expect(pv['spec']['claimRef'], containsPair('namespace', namespace));
+          expect(
+            pv['spec']['claimRef'],
+            containsPair('name', 'protected-volume'),
+          );
+          expect(pv['spec']['claimRef'], containsPair('uid', pvcUid));
+          expect(pv['status']['phase'], 'Bound');
+          expect((await native.get(namespacePath))['metadata']['uid'], uid);
+          expect(
+            (await native.get(servicePodPath))['metadata']['uid'],
+            servicePodUid,
+          );
+          final write = await kubectl([
+            'exec',
+            'protected-service',
+            '--',
+            '/bin/sh',
+            '-c',
+            r'printf "%s\n" "$1" > "$2"',
+            'sh',
+            marker,
+            markerFile,
+          ]);
+          expect(write.exitCode, 0, reason: write.stderr.toString());
+        }
         await checkData();
       }
+
+      Future<void> checkService() async {
+        final running = await native.get(servicePodPath);
+        expect(running['metadata']['uid'], servicePodUid);
+        expect(running['status']['phase'], 'Running');
+        if (persistent) {
+          final container =
+              (running['status']['containerStatuses'] as List).single;
+          expect(container['ready'], isTrue);
+          expect(container['restartCount'], 0);
+          final claim = await native.get(claimPath);
+          expect(claim['metadata']['uid'], pvcUid);
+          expect(claim['status']['phase'], 'Bound');
+          final pv = await native.get(pvPath!);
+          expect(pv['metadata']['uid'], pvUid);
+          expect(pv['spec']['claimRef'], containsPair('uid', pvcUid));
+          expect(pv['status']['phase'], 'Bound');
+          final endpoint = await native.get(servicePath);
+          expect(endpoint['metadata']['uid'], service['metadata']['uid']);
+        }
+        await checkData();
+        final http = await kubectl([
+          'exec',
+          'protected-service',
+          '--',
+          'wget',
+          '-T',
+          '10',
+          '-qO-',
+          'http://protected-service/gcm92-marker',
+        ]);
+        expect(http.exitCode, 0, reason: http.stderr.toString());
+        expect(http.stdout.toString().trim(), marker);
+        // ignore: avoid_print
+        print(
+          'Service HTTP endpoint and mounted data returned $marker; Pod $servicePodUid; PVC $pvcUid',
+        );
+      }
+
+      if (persistent) await checkService();
       final bridge = FakeContainerBridge();
       final containers = ContainerService(bridge: bridge);
       addTearDown(containers.dispose);
@@ -238,7 +407,7 @@ spec:
       containers:
         - name: check
           image: busybox:1.37.0
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: ${persistent ? 'Never' : 'IfNotPresent'}
           command: ["/bin/sh", "-c", "echo gcm90-result; sleep $delay; exit $exit"]
 ''');
         return call(start, {
@@ -427,39 +596,14 @@ spec:
         isTrue,
       );
       expect(
-        (await native.get(
-          '$namespacePath/services/protected-service',
-        ))['metadata']['uid'],
+        (await native.get(servicePath))['metadata']['uid'],
         service['metadata']['uid'],
       );
       expect(
-        (await native.get(
-          '$namespacePath/persistentvolumeclaims/protected-volume',
-        ))['metadata']['uid'],
+        (await native.get(claimPath))['metadata']['uid'],
         volume['metadata']['uid'],
       );
-      if (historical) {
-        final running = await native.get(
-          '$namespacePath/pods/protected-service',
-        );
-        expect(running['metadata']['uid'], servicePodUid);
-        expect(running['status']['phase'], 'Running');
-        await checkData();
-        final http = await kubectl([
-          'exec',
-          'protected-service',
-          '--',
-          'wget',
-          '-qO-',
-          'http://protected-service/gcm92-marker',
-        ]);
-        expect(http.exitCode, 0, reason: http.stderr.toString());
-        expect(http.stdout.toString().trim(), 'gcm92-data');
-        // ignore: avoid_print
-        print(
-          'Running Service endpoint and mounted data returned gcm92-data; service Pod $servicePodUid; PVC ${volume['metadata']['uid']} preserved',
-        );
-      }
+      if (historical || persistent) await checkService();
       expect(
         failed['cleanup'],
         contains(
@@ -486,10 +630,27 @@ spec:
       print(
         'Reclaimed failed Job/Pod ${failed['jobUid']}/${failed['finalPod']['uid']}; retained successful Job/Pod ${succeeded['jobUid']}/${succeeded['finalPod']['uid']}',
       );
+      if (persistent) await checkService();
+      assertionsPassed = true;
     },
     skip:
         !historical &&
+        !persistent &&
         Platform.environment['GCM_TEST_KUBERNETES_RETENTION'] != '1',
     timeout: const Timeout(Duration(minutes: 4)),
   );
+}
+
+Future<void> _waitForRemoval(KubernetesReadSession native, String path) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 90));
+  while (DateTime.now().isBefore(deadline)) {
+    try {
+      await native.get(path);
+    } on GcmException catch (error) {
+      if (error.code == GcmErrorCode.notFound) return;
+      rethrow;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+  }
+  throw StateError('Resource still present after namespace deletion: $path');
 }

@@ -121,6 +121,7 @@ class KubernetesProjectConfig {
 
   static void _checkJob(Map<String, dynamic> body) {
     final spec = body['spec'] as Map<String, dynamic>;
+    final completions = spec['completions'] ?? 1;
     if (spec['ttlSecondsAfterFinished'] != null) {
       throw const GcmException(
         GcmErrorCode.invalidArgument,
@@ -133,10 +134,12 @@ class KubernetesProjectConfig {
             spec['managedBy'] != 'kubernetes.io/job-controller') ||
         spec['suspend'] == true ||
         (spec['parallelism'] ?? 1) != 1 ||
-        (spec['completions'] ?? 1) != 1) {
+        (spec['completionMode'] ?? 'NonIndexed') != 'NonIndexed' ||
+        completions is! int ||
+        completions < 1) {
       throw const GcmException(
         GcmErrorCode.invalidArgument,
-        '测试 Job 须由 Kubernetes 管理、立即启动，且每次只运行一个测试 Pod。',
+        '测试 Job 须由 Kubernetes 管理并立即启动，只支持 parallelism 为 1、正整数 completions 和 NonIndexed 模式。',
       );
     }
     final template = spec['template'];

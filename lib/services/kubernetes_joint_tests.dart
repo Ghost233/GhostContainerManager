@@ -132,28 +132,49 @@ extension KubernetesJointTests on KubernetesService {
 
   Future<JointTestStatus> jointTestStatus(String name) async {
     _checkJointGroupName(name);
-    final group = await _jointRegistry.kubernetesJointTestGroup(name);
-    if (group == null) {
-      throw const GcmException(GcmErrorCode.notFound, 'Kubernetes 联测组不存在。');
-    }
-    return _read((session) async {
-      final members = await Future.wait(
-        group.members.map((member) async {
-          var reason = JointTestReason.targetChanged;
-          if (session.target.id == group.targetId) {
-            try {
-              reason = await _jointMemberReason(session, member);
-            } on GcmException {
-              reason = JointTestReason.observationUnavailable;
-            } on FormatException {
-              reason = JointTestReason.observationUnavailable;
-            }
-          }
-          return (member: member, reason: reason);
-        }),
+    final registry = _jointRegistry;
+    Future<JointTestGroup> readGroup() async =>
+        await registry.kubernetesJointTestGroup(name) ??
+        (throw const GcmException(GcmErrorCode.notFound, 'Kubernetes 联测组不存在。'));
+    var group = await readGroup();
+    // Retry once if an atomic registry write changed the group while the
+    // Kubernetes reads were in flight. Readers never hold the registry lock.
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final snapshot = group;
+      final status = await _read(
+        (session) => _observeJointGroup(session, snapshot),
       );
-      return JointTestStatus(group, members);
-    });
+      group = await readGroup();
+      if (jsonEncode(group.toJson()) == jsonEncode(snapshot.toJson())) {
+        return status;
+      }
+    }
+    return JointTestStatus(group, [
+      for (final member in group.members)
+        (member: member, reason: JointTestReason.observationUnavailable),
+    ]);
+  }
+
+  Future<JointTestStatus> _observeJointGroup(
+    KubernetesReadSession session,
+    JointTestGroup group,
+  ) async {
+    final members = await Future.wait(
+      group.members.map((member) async {
+        var reason = JointTestReason.targetChanged;
+        if (session.target.id == group.targetId) {
+          try {
+            reason = await _jointMemberReason(session, member);
+          } on GcmException {
+            reason = JointTestReason.observationUnavailable;
+          } on FormatException {
+            reason = JointTestReason.observationUnavailable;
+          }
+        }
+        return (member: member, reason: reason);
+      }),
+    );
+    return JointTestStatus(group, members);
   }
 
   DirectoryRegistry get _jointRegistry =>
@@ -235,6 +256,15 @@ extension KubernetesJointTests on KubernetesService {
     if (member.ownership == JointTestOwnership.workspace &&
         owner.kind == KubernetesOwnershipKind.unassociated) {
       return JointTestReason.namespaceNotStarted;
+    }
+    // A public / unassociated transition updates both records atomically.
+    // A mismatch here may be transient even if the group later returns to the
+    // original category before the snapshot recheck.
+    if ((member.ownership == JointTestOwnership.public &&
+            owner.kind == KubernetesOwnershipKind.unassociated) ||
+        (member.ownership == JointTestOwnership.unassociated &&
+            owner.kind == KubernetesOwnershipKind.public)) {
+      return JointTestReason.observationUnavailable;
     }
     final sameOwner = switch (member.ownership) {
       JointTestOwnership.workspace =>

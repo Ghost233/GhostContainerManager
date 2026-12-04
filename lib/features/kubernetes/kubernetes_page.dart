@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../services/errors.dart';
 import '../../services/kubernetes_service.dart';
+import '../../ui/colors.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart';
 import 'kubernetes_inventory_browser.dart';
@@ -25,6 +26,7 @@ class _KubernetesPageState extends State<KubernetesPage> {
   final Set<String> _pendingNamespaces = {};
   var _revision = 0;
   var _loading = true;
+  var _updatingPublic = false;
   String? _error;
 
   @override
@@ -91,6 +93,75 @@ class _KubernetesPageState extends State<KubernetesPage> {
     await _refresh(select: selection);
   }
 
+  Future<void> _updatePublicNamespace(
+    KubernetesTarget target,
+    KubernetesNamespace namespace,
+  ) async {
+    final unregister =
+        namespace.ownership.kind == KubernetesOwnershipKind.public;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: Text(unregister ? '解除公共区登记' : '登记为公共区'),
+        content: Text(
+          unregister
+              ? '解除 ${target.context} 上的 ${namespace.name} 的公共区登记？'
+                    '该命名空间将失去公共区保护，原生对象和联测绑定会保留。'
+              : '将 ${target.context} 上的 ${namespace.name} 登记为公共区？'
+                    '工作区可使用其共享服务，GCM 会保护该命名空间免受工作区写入与回收。',
+        ),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: unregister
+                ? FilledButton.styleFrom(
+                    backgroundColor: GcmColors.destructive(dialogContext),
+                    foregroundColor: Theme.of(dialogContext)
+                        .colorScheme
+                        .onError,
+                  )
+                : null,
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(unregister ? '确认解除' : '确认登记'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    setState(() {
+      _updatingPublic = true;
+      _error = null;
+    });
+    try {
+      final update = unregister
+          ? widget.service.unregisterPublicNamespace
+          : widget.service.registerPublicNamespace;
+      await update(
+        targetId: target.id,
+        namespace: namespace.name,
+        namespaceUid: namespace.uid,
+      );
+      if (!mounted) return;
+      await _refresh(
+        select: (targetId: target.id, namespaceUid: namespace.uid),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _error = error is GcmException
+            ? [error.message, ?error.hint].join('\n')
+            : '更新公共区登记失败，请刷新重试。';
+      });
+    } finally {
+      if (mounted) setState(() => _updatingPublic = false);
+    }
+  }
+
   Future<void> _loadNamespace(
     KubernetesTarget target,
     KubernetesNamespace namespace,
@@ -140,6 +211,8 @@ class _KubernetesPageState extends State<KubernetesPage> {
     final target = _target;
     final selected = _selected;
     final canWrite = target != null && widget.service.canStartWorkspaceServices;
+    final busy = _loading || _updatingPublic;
+    final isPublic = selected?.ownership.kind == KubernetesOwnershipKind.public;
     void openTests() => showDialog<void>(
       context: context,
       builder: (_) => KubernetesTestDialog(
@@ -163,7 +236,7 @@ class _KubernetesPageState extends State<KubernetesPage> {
               ),
               IconButton(
                 tooltip: '联测组',
-                onPressed: !_loading && canWrite
+                onPressed: !busy && canWrite
                     ? () => showDialog<void>(
                         context: context,
                         builder: (_) => KubernetesJointTestDialog(
@@ -174,12 +247,15 @@ class _KubernetesPageState extends State<KubernetesPage> {
                         ),
                       )
                     : null,
-                icon: const Icon(Icons.group_work_outlined),
+                icon: const Icon(
+                  Icons.group_work_outlined,
+                  semanticLabel: '联测组',
+                ),
               ),
               IconButton(
                 tooltip: '刷新',
-                onPressed: _loading ? null : _refresh,
-                icon: const Icon(Icons.refresh),
+                onPressed: busy ? null : _refresh,
+                icon: const Icon(Icons.refresh, semanticLabel: '刷新'),
               ),
             ],
           ),
@@ -195,7 +271,7 @@ class _KubernetesPageState extends State<KubernetesPage> {
               runSpacing: 8,
               children: [
                 FilledButton(
-                  onPressed: _loading
+                  onPressed: busy
                       ? null
                       : () => _startWorkspaceServices(target),
                   child: const Text('启动工作区服务'),
@@ -203,14 +279,25 @@ class _KubernetesPageState extends State<KubernetesPage> {
                 Tooltip(
                   message: '运行工作区测试',
                   child: OutlinedButton(
-                    onPressed: _loading ? null : openTests,
+                    onPressed: busy ? null : openTests,
                     child: const Text('运行工作区测试'),
                   ),
                 ),
+                if (selected != null &&
+                    (isPublic ||
+                        selected.phase == 'Active' &&
+                            selected.ownership.kind ==
+                                KubernetesOwnershipKind.unassociated))
+                  OutlinedButton(
+                    onPressed: busy
+                        ? null
+                        : () => _updatePublicNamespace(target, selected),
+                    child: Text(isPublic ? '解除公共区登记' : '登记为公共区'),
+                  ),
               ],
             ),
           ],
-          if (_loading) const LinearProgressIndicator(),
+          if (busy) const LinearProgressIndicator(),
           if (_error case final error?)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 12),

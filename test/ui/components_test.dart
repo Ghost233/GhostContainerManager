@@ -105,6 +105,29 @@ void main() {
       final decoration = dot.decoration as BoxDecoration?;
       expect(decoration?.color, GcmColors.stateRunning);
     });
+    testWidgets('深色主题使用规范状态色', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark),
+          home: const Scaffold(body: StateDot(state: 'running')),
+        ),
+      );
+      final dot = tester.widget<Container>(find.byKey(const Key('state-dot')));
+      expect((dot.decoration as BoxDecoration).color, const Color(0xFF30D158));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark),
+          home: const Scaffold(body: StateDot(state: 'starting')),
+        ),
+      );
+      final pending = tester.widget<Container>(
+        find.byKey(const Key('state-dot')),
+      );
+      expect(
+        (pending.decoration as BoxDecoration).color,
+        const Color(0xFFFFD60A),
+      );
+    });
   });
 
   group('SidebarSection / CountBadge', () {

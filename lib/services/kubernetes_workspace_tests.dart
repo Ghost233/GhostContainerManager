@@ -23,7 +23,8 @@ class KubernetesTestStatus {
     this.cleanup = const [],
     this.retryPodCleanup = const {},
     this._nativeFailedPods,
-    this._failedJob,
+    this._nativeJob,
+    this._executionObserved = false,
   });
 
   final KubernetesTestRun run;
@@ -35,13 +36,15 @@ class KubernetesTestStatus {
   cleanup;
   final Map<String, KubernetesTestCleanup> retryPodCleanup;
   final int? _nativeFailedPods;
-  final Map<String, dynamic>? _failedJob;
+  final Map<String, dynamic>? _nativeJob;
+  final bool _executionObserved;
 
   bool get hasCleanupFeedback =>
       run.cleanup != null || retryPodCleanup.isNotEmpty || cleanup.isNotEmpty;
 
   Map<String, Object?> toWire() => {
     ...run.toWire(),
+    if (_executionObserved) 'executed': true,
     'state': state.name,
     'pods': pods.map((pod) => pod.toWire()).toList(),
     'finalPod': ?finalPod?.toWire(),
@@ -132,15 +135,6 @@ extension KubernetesWorkspaceTests on KubernetesService {
             }
             final body = config.documents.single.body;
             final metadata = _object(body['metadata']);
-            final registeredOwner = await registry.kubernetesNamespaceOwner(
-              session.target.id,
-              namespace.uid,
-            );
-            if (registeredOwner == null &&
-                metadata['namespace'] == null &&
-                expectedNamespaceUid == null) {
-              throw _testNamespaceRequired;
-            }
             final random = Random.secure();
             final id = List.generate(
               16,
@@ -310,6 +304,28 @@ extension KubernetesWorkspaceTests on KubernetesService {
         if (session is! KubernetesLogSession) throw _logsUnavailable;
         try {
           final status = await _testStatus(session, registry, stored);
+          final cancelled = status.state == KubernetesTestState.cancelled;
+          final job =
+              status._nativeJob ??
+              (podUid == null && cancelled && stored.keep
+                  ? await KubernetesService._getIfPresent(
+                      session,
+                      '${_jobCollection(stored)}/${stored.jobName}',
+                    )
+                  : null);
+          if (podUid == null &&
+              cancelled &&
+              stored.keep &&
+              (job == null ||
+                  _object(job['metadata'])['uid'] != stored.jobUid)) {
+            throw _logsRequirePod;
+          }
+          if (podUid == null &&
+              (job != null && !_singleCompletion(job) ||
+                  status.state == KubernetesTestState.cancelled &&
+                      (status.run.podUids?.length ?? 0) > 1)) {
+            throw _logsRequirePod;
+          }
           final pod = podUid == null
               ? status.finalPod ??
                     (status.state == KubernetesTestState.running ||
@@ -340,7 +356,10 @@ extension KubernetesWorkspaceTests on KubernetesService {
           await _verifyTestNamespace(session, registry, run);
           return (run: status.run, pod: pod, logs: logs);
         } on GcmException catch (error) {
-          if (identical(error, _logsUnavailable)) rethrow;
+          if (identical(error, _logsUnavailable) ||
+              identical(error, _logsRequirePod)) {
+            rethrow;
+          }
           throw GcmException(
             error.code,
             _logsUnavailable.message,
@@ -452,7 +471,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
       nativeFailedPods: native['failed'] is int
           ? native['failed'] as int
           : null,
-      failedJob: failed ? raw : null,
+      nativeJob: raw,
     );
   }
 
@@ -470,17 +489,19 @@ extension KubernetesWorkspaceTests on KubernetesService {
         observed.state != KubernetesTestState.failed) {
       return observed;
     }
+    final job = observed._nativeJob!;
+    final singleCompletion = _singleCompletion(job);
     final attempts = await _testPods(
       session,
       observed.run,
-      all: observed.state == KubernetesTestState.failed,
+      all: !singleCompletion || observed.state == KubernetesTestState.failed,
     );
     final pods = attempts.map((entry) => entry.pod).toList();
     await _verifyTestNamespace(session, registry, run);
     if (observed.run.startupFailure != null) {
       return _startupFailedStatus(observed.run, pods: pods);
     }
-    if (observed._failedJob case final job?) {
+    if (observed.state == KubernetesTestState.failed) {
       final reason = KubernetesTestRetention._startupFailure(
         observed.run,
         job,
@@ -492,6 +513,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
           KubernetesTestState.startupFailed,
           pods: pods,
           reason: reason,
+          nativeJob: job,
         );
       }
       if (!observed.run.executed &&
@@ -504,24 +526,43 @@ extension KubernetesWorkspaceTests on KubernetesService {
           KubernetesTestState.unavailable,
           pods: pods,
           reason: '$_unconfirmedState Job 已结束，测试程序的启动情况仍待核实。',
+          nativeJob: job,
         );
       }
     }
-    final result = _finalAttempt(
-      observed.state,
-      attempts,
-      observed.run.finalPodUid,
-      observed._nativeFailedPods,
-    );
-    final recorded =
-        result != null &&
-            KubernetesTestRetention._retirablePod(result, observed.run) &&
-            !result.pod.terminating &&
-            KubernetesTestRetention._testProgramExecuted(result.raw)
+    final result = singleCompletion
+        ? _finalAttempt(
+            observed.state,
+            attempts,
+            observed.run.finalPodUid,
+            observed._nativeFailedPods,
+          )
+        : null;
+    bool confirmsExecution(_TestAttempt attempt) =>
+        !attempt.pod.terminating &&
+        KubernetesTestRetention._retirablePod(attempt, observed.run) &&
+        KubernetesTestRetention._testProgramExecuted(attempt.raw);
+    final executed = singleCompletion
+        ? result != null && confirmsExecution(result)
+        : observed.state != KubernetesTestState.running &&
+              attempts.any(confirmsExecution);
+    final recorded = executed
         ? await registry.recordKubernetesTestSubmission(
             run.id,
-            executed: true,
-            podUids: KubernetesTestRetention._podIdentities(attempts),
+            // Legacy readers use persisted executed to authorize orphan deletion.
+            executed: singleCompletion,
+            finalPodUid: observed.state == KubernetesTestState.succeeded
+                ? result?.pod.uid
+                : null,
+            podUids:
+                singleCompletion ||
+                    KubernetesTestRetention._completeMultiCompletionResult(
+                      observed.run,
+                      job,
+                      attempts,
+                    )
+                ? KubernetesTestRetention._podIdentities(attempts)
+                : null,
           )
         : observed.run;
     final older = (await registry.kubernetesTestRuns(run.workspace))
@@ -532,6 +573,11 @@ extension KubernetesWorkspaceTests on KubernetesService {
       observed.state,
       pods: pods,
       finalPod: result?.pod,
+      reason: !singleCompletion && observed.state != KubernetesTestState.running
+          ? '多完成 Job 有多个结果 Pod，请按 Pod 查看日志。'
+          : null,
+      nativeJob: job,
+      executionObserved: executed,
       retryPodCleanup: recorded.retryPodCleanup,
       cleanup: [
         for (final record in older)
@@ -645,6 +691,13 @@ extension KubernetesWorkspaceTests on KubernetesService {
         : null;
   }
 
+  static bool _singleCompletion(Map<String, dynamic> job) {
+    final spec = _object(job['spec']);
+    return (spec['parallelism'] ?? 1) == 1 &&
+        (spec['completions'] ?? 1) == 1 &&
+        (spec['completionMode'] ?? 'NonIndexed') == 'NonIndexed';
+  }
+
   static bool _createdBefore(_TestAttempt earlier, _TestAttempt later) {
     final first = DateTime.tryParse(earlier.created);
     final second = DateTime.tryParse(later.created);
@@ -747,10 +800,14 @@ extension KubernetesWorkspaceTests on KubernetesService {
 
   static const _testNamespaceRequired = GcmException(
     GcmErrorCode.conflict,
-    '测试 Job 须使用归属当前工作区的既有命名空间。首次运行请在 Job 清单中明确指定命名空间。',
+    '测试 Job 须使用可归属当前工作区的既有命名空间。请检查清单或当前 context 的有效命名空间。',
   );
   static const _logsUnavailable = GcmException(
     GcmErrorCode.notFound,
     '原生测试 Pod 日志当前不可用。',
+  );
+  static const _logsRequirePod = GcmException(
+    GcmErrorCode.notFound,
+    '无法为该测试轮次选择默认 Pod，请指定 podUid。',
   );
 }

@@ -1875,6 +1875,68 @@ final List<ToolCatalogEntry> kToolCatalog = [
     annotations: _readOnly('List Local Kubernetes Namespaces'),
   ),
   ToolCatalogEntry(
+    name: 'kubernetes_namespace_register_public',
+    domain: 'kubernetes',
+    title: 'Register Local Kubernetes Public Namespace',
+    description: '按目标 ID、名称和 UID 登记现有本机命名空间为公共区。正式提交前再次核验目标与命名空间。只写 GCM 记录，保护该命名空间免受工作区写入和回收。相同身份的既有未关联联测成员同步为公共区。',
+    inputSchema: const JsonObject(
+      properties: {
+        'targetId': JsonString(description: '命名空间列表返回的目标 ID', minLength: 1),
+        'namespace': JsonString(
+          description: '命名空间名称',
+          minLength: 1,
+          maxLength: 63,
+        ),
+        'namespaceUid': JsonString(description: '命名空间列表返回的 UID', minLength: 1),
+      },
+      required: ['targetId', 'namespace', 'namespaceUid'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {'target': JsonObject(), 'namespace': JsonObject()},
+      required: ['target', 'namespace'],
+    ),
+    annotations: _annotations(
+      'Register Local Kubernetes Public Namespace',
+      idempotent: true,
+    ),
+  ),
+  ToolCatalogEntry(
+    name: 'kubernetes_namespace_unregister_public',
+    domain: 'kubernetes',
+    title: 'Unregister Local Kubernetes Public Namespace',
+    description: '显式解除指定目标、名称和旧 UID 的公共区登记及其工作区保护。保留 Kubernetes 对象和联测成员，原公共区成员同步为未关联。默认核验本机目标。仅在确认原目标已失效时传 stale: true，该选项跳过目标核验，若原目标仍存在会解除其工作区保护。',
+    inputSchema: const JsonObject(
+      properties: {
+        'targetId': JsonString(description: '已登记的本机目标 ID', minLength: 1),
+        'namespace': JsonString(
+          description: '已登记的命名空间名称',
+          minLength: 1,
+          maxLength: 63,
+        ),
+        'namespaceUid': JsonString(description: '已登记的命名空间 UID', minLength: 1),
+        'stale': JsonBoolean(
+          description: '默认 false。设为 true 时不连接集群，仅按精确身份解除本机记录。只用于确认已失效的旧目标。',
+        ),
+      },
+      required: ['targetId', 'namespace', 'namespaceUid'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {
+        'target': JsonObject(),
+        'namespace': JsonString(),
+        'namespaceUid': JsonString(),
+      },
+      required: ['target', 'namespace', 'namespaceUid'],
+    ),
+    annotations: _annotations(
+      'Unregister Local Kubernetes Public Namespace',
+      destructive: true,
+      idempotent: true,
+    ),
+  ),
+  ToolCatalogEntry(
     name: 'kubernetes_resource_list',
     domain: 'kubernetes',
     title: 'List Local Kubernetes Resources',
@@ -2037,7 +2099,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'kubernetes_workspace_test_start',
     domain: 'kubernetes',
     title: 'Start Local Kubernetes Workspace Test',
-    description: '按项目清单在工作区命名空间提交一次性 Job。再次运行前核实上轮是否停止。上轮仍在运行或状态暂无法确认时拒绝提交。首次运行可明确指定一个既有且允许关联的命名空间。返回轮次 ID、Job 身份和提交状态。',
+    description: '在工作区命名空间提交原生 Job。清单省略命名空间时使用当前 context 的有效命名空间；支持 NonIndexed、parallelism 为 1 的顺序多完成 Job。再次运行前核实上轮，并可能回收符合条件的旧测试 Job 和 Pod。上轮仍在运行或状态暂无法确认时拒绝提交。',
     inputSchema: const JsonObject(
       properties: {
         'directory': JsonString(description: '绝对管理目录', minLength: 1),
@@ -2052,14 +2114,17 @@ final List<ToolCatalogEntry> kToolCatalog = [
       required: ['directory', 'file'],
       additionalProperties: false,
     ),
-    annotations: _annotations('Start Local Kubernetes Workspace Test'),
+    annotations: _annotations(
+      'Start Local Kubernetes Workspace Test',
+      destructive: true,
+    ),
     outputSchema: _kubernetesTestOutput,
   ),
   ToolCatalogEntry(
     name: 'kubernetes_workspace_test_status',
     domain: 'kubernetes',
     title: 'Get Local Kubernetes Workspace Test Status',
-    description: '读取工作区测试轮次的 Job 状态、原生 Pod 和最终测试 Pod。已确认的启动失败同时提供原因和本轮回收状态。省略轮次 ID 时查看最近一轮。',
+    description: '读取工作区测试轮次的 Job 状态和可确认归属的原生 Pod，唯一结果可确认时返回 finalPod，并将已核实的轮次身份和状态同步到本机记录。已确认的启动失败提供原因和本轮回收状态。省略轮次 ID 时查看最近一轮。',
     inputSchema: const JsonObject(
       properties: {
         'directory': JsonString(description: '绝对管理目录', minLength: 1),
@@ -2068,7 +2133,10 @@ final List<ToolCatalogEntry> kToolCatalog = [
       required: ['directory'],
       additionalProperties: false,
     ),
-    annotations: _readOnly('Get Local Kubernetes Workspace Test Status'),
+    annotations: _annotations(
+      'Get Local Kubernetes Workspace Test Status',
+      idempotent: true,
+    ),
     outputSchema: _kubernetesTestOutput,
   ),
   ToolCatalogEntry(
@@ -2095,7 +2163,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'kubernetes_workspace_test_logs',
     domain: 'kubernetes',
     title: 'Read Local Kubernetes Workspace Test Logs',
-    description: '按需读取测试 Pod 的原生日志，最多 1000 行、256 KiB。省略 Pod UID 时选择最终或最新 Pod。多个容器时可指定容器名。',
+    description: '按需读取测试 Pod 的原生日志，最多 1000 行、256 KiB；读取前会核对并同步本机轮次记录。顺序多完成 Job 须指定 podUid；取消轮次只有确认原 Job 为单完成且仅记录一个 Pod 时可省略。多个容器时可指定容器名。',
     inputSchema: const JsonObject(
       properties: {
         'directory': JsonString(description: '绝对管理目录', minLength: 1),
@@ -2106,7 +2174,10 @@ final List<ToolCatalogEntry> kToolCatalog = [
       required: ['directory', 'runId'],
       additionalProperties: false,
     ),
-    annotations: _readOnly('Read Local Kubernetes Workspace Test Logs'),
+    annotations: _annotations(
+      'Read Local Kubernetes Workspace Test Logs',
+      idempotent: true,
+    ),
     outputSchema: const JsonObject(
       properties: {
         'runId': JsonString(),

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../services/kubernetes_service.dart';
 import '../../ui/colors.dart';
+import '../../ui/components.dart';
 import '../../ui/text.dart';
 
 enum _ResourceView { pods, services, all }
@@ -41,8 +42,12 @@ class _KubernetesInventoryBrowserState
   _ResourceView _view = _ResourceView.pods;
   String _query = '';
   final Set<String> _collapsed = {};
+  final Set<String> _collapsedSearchResults = {};
   String? _selectedNamespaceUid;
   String? _selectedResourceUid;
+
+  Set<String> get _collapsedNamespaces =>
+      _query.isEmpty ? _collapsed : _collapsedSearchResults;
 
   bool _visible(KubernetesResource resource) => switch (_view) {
     _ResourceView.pods => resource.kind == KubernetesKind.pod,
@@ -90,7 +95,7 @@ class _KubernetesInventoryBrowserState
   }
 
   List<_InventoryRow> _rows() {
-    final query = _query.trim().toLowerCase();
+    final query = _query;
     final rows = <_InventoryRow>[];
     for (final namespace in widget.namespaces) {
       final matchesNamespace = namespace.name.toLowerCase().contains(query);
@@ -109,7 +114,7 @@ class _KubernetesInventoryBrowserState
         continue;
       }
       rows.add((namespace: namespace, resource: null, depth: 0));
-      if (!_collapsed.contains(namespace.uid)) {
+      if (!_collapsedNamespaces.contains(namespace.uid)) {
         for (final (resource, depth) in matches) {
           rows.add((namespace: namespace, resource: resource, depth: depth));
         }
@@ -155,7 +160,7 @@ class _KubernetesInventoryBrowserState
               _selectedResourceUid = null;
             }),
     );
-    return Column(
+    final browser = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const SizedBox(height: 16),
@@ -188,7 +193,14 @@ class _KubernetesInventoryBrowserState
         ),
         const SizedBox(height: 8),
         TextField(
-          onChanged: (value) => setState(() => _query = value),
+          onChanged: (value) {
+            final query = value.trim().toLowerCase();
+            if (query == _query) return;
+            setState(() {
+              _query = query;
+              _collapsedSearchResults.clear();
+            });
+          },
           decoration: const InputDecoration(
             labelText: '搜索名称或命名空间',
             prefixIcon: Icon(Icons.search),
@@ -214,61 +226,74 @@ class _KubernetesInventoryBrowserState
                         final namespace = row.namespace;
                         final item = row.resource;
                         if (item == null) {
+                          final collapsed = _collapsedNamespaces.contains(
+                            namespace.uid,
+                          );
                           return Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              ListTile(
-                                key: ValueKey("namespace-${namespace.uid}"),
-                                dense: true,
-                                selected:
-                                    widget.selectedNamespace?.uid ==
-                                        namespace.uid &&
-                                    _selectedResourceUid == null,
-                                selectedTileColor:
-                                    theme.colorScheme.secondaryContainer,
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                ),
-                                leading: Icon(
-                                  _collapsed.contains(namespace.uid)
-                                      ? Icons.chevron_right
-                                      : Icons.expand_more,
-                                ),
-                                title: Tooltip(
-                                  message: namespace.name,
-                                  child: Text(
-                                    namespace.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: theme.textTheme.titleSmall,
+                              MergeSemantics(
+                                child: Semantics(
+                                  expanded: !collapsed,
+                                  child: ListTile(
+                                    key: ValueKey("namespace-${namespace.uid}"),
+                                    dense: true,
+                                    selected:
+                                        widget.selectedNamespace?.uid ==
+                                            namespace.uid &&
+                                        _selectedResourceUid == null,
+                                    selectedTileColor:
+                                        theme.colorScheme.secondaryContainer,
+                                    contentPadding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                    ),
+                                    leading: Icon(
+                                      collapsed
+                                          ? Icons.chevron_right
+                                          : Icons.expand_more,
+                                      semanticLabel: collapsed ? '已收起' : '已展开',
+                                    ),
+                                    title: Tooltip(
+                                      message: namespace.name,
+                                      child: Text(
+                                        namespace.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.titleSmall,
+                                      ),
+                                    ),
+                                    subtitle: Tooltip(
+                                      message: _ownership(namespace.ownership),
+                                      child: Text(
+                                        _ownership(namespace.ownership),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                    onTap: () {
+                                      widget.onSelectNamespace(namespace);
+                                      setState(() {
+                                        _selectedNamespaceUid = null;
+                                        _selectedResourceUid = null;
+                                        if (!_collapsedNamespaces.add(
+                                          namespace.uid,
+                                        )) {
+                                          _collapsedNamespaces.remove(
+                                            namespace.uid,
+                                          );
+                                        }
+                                      });
+                                    },
                                   ),
                                 ),
-                                subtitle: Tooltip(
-                                  message: _ownership(namespace.ownership),
-                                  child: Text(
-                                    _ownership(namespace.ownership),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                onTap: () {
-                                  widget.onSelectNamespace(namespace);
-                                  setState(() {
-                                    _selectedNamespaceUid = null;
-                                    _selectedResourceUid = null;
-                                    if (!_collapsed.add(namespace.uid)) {
-                                      _collapsed.remove(namespace.uid);
-                                    }
-                                  });
-                                },
                               ),
-                              if (!_collapsed.contains(namespace.uid) &&
+                              if (!collapsed &&
                                   widget.pending.contains(namespace.uid))
                                 const Padding(
                                   padding: EdgeInsets.only(left: 56, bottom: 8),
                                   child: Text('正在读取…'),
                                 )
-                              else if (!_collapsed.contains(namespace.uid) &&
+                              else if (!collapsed &&
                                   widget.errors[namespace.uid] != null)
                                 Padding(
                                   padding: const EdgeInsets.only(
@@ -315,6 +340,7 @@ class _KubernetesInventoryBrowserState
         ),
       ],
     );
+    return FocusTraversalGroup(child: browser);
   }
 }
 
@@ -343,6 +369,19 @@ String _status(KubernetesResource item) {
   ].join(' · ');
 }
 
+String _statusTone(KubernetesResource item) => switch (item) {
+  KubernetesResource(phase: 'Failed') => 'failed',
+  KubernetesResource(terminating: true) => 'stopping',
+  KubernetesResource(phase: 'Succeeded') => 'stopped',
+  KubernetesResource(phase: 'Pending') => 'starting',
+  KubernetesResource(kind: KubernetesKind.pod, phase: null || 'Unknown') =>
+    'unknown',
+  KubernetesResource(ready: false) => 'starting',
+  KubernetesResource(phase: 'Running') ||
+  KubernetesResource(ready: true) => 'running',
+  _ => 'unknown',
+};
+
 class _ResourceTile extends StatelessWidget {
   const _ResourceTile({
     required this.resource,
@@ -358,9 +397,11 @@ class _ResourceTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final failed = resource.phase == 'Failed';
-    final color = failed ? theme.colorScheme.error : theme.colorScheme.primary;
+    final color = theme.colorScheme.primary;
     final status = _status(resource);
+    final subtitle = status.isEmpty
+        ? resource.kind.label
+        : '${resource.kind.label} · $status';
     return ListTile(
       key: ValueKey("resource-${resource.uid}"),
       contentPadding: EdgeInsetsDirectional.only(
@@ -389,17 +430,23 @@ class _ResourceTile extends StatelessWidget {
           style: monoTextStyle(context),
         ),
       ),
-      subtitle: Text(
-        status.isEmpty
-            ? resource.kind.label
-            : '${resource.kind.label} · $status',
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(
-          color: failed
-              ? GcmColors.stateFailed(context)
-              : GcmColors.textSecondary(context),
-        ),
+      subtitle: Row(
+        children: [
+          if (status.isNotEmpty) ...[
+            StateDot(state: _statusTone(resource), size: 8),
+            const SizedBox(width: 8),
+          ],
+          Expanded(
+            child: Text(
+              subtitle,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ],
       ),
       onTap: onTap,
     );

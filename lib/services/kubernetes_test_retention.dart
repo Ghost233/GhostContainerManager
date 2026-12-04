@@ -8,13 +8,14 @@ typedef _TestAttempt = ({
 
 extension KubernetesTestRetention on KubernetesService {
   // Only work submitted or reconciled by an execution starts an observer.
-  void _watchTest(KubernetesTestRun run) {
+  void _watchTest(KubernetesTestRun run, {int observationFailures = 0}) {
     _testObservers.remove(run.workspace)?.cancel();
     if (_disposed) return;
     late final Timer timer;
     timer = Timer(testObservationInterval, () async {
       final registry = directoryRegistry!;
       var pending = true;
+      var failures = 0;
       try {
         pending = await registry.withKubernetesWorkspaceLock(
           run.workspace,
@@ -31,16 +32,20 @@ extension KubernetesTestRetention on KubernetesService {
             });
           },
         );
-      } on GcmException {
-        // The next observation rechecks the active target and stored identity.
-      } on FileSystemException {
-        // The registry may be temporarily unavailable.
-      } on FormatException {
-        // Invalid ownership records cannot authorize reclamation.
+      } catch (error) {
+        if (error is! GcmException &&
+            error is! FileSystemException &&
+            error is! FormatException) {
+          rethrow;
+        }
+        // Keep stored cleanup intent, with bounded retries until the next execution.
+        failures = observationFailures + 1;
       }
       if (_testObservers[run.workspace] != timer) return;
       _testObservers.remove(run.workspace);
-      if (pending) _watchTest(run);
+      if (pending && failures < 8) {
+        _watchTest(run, observationFailures: failures);
+      }
     });
     _testObservers[run.workspace] = timer;
   }
@@ -85,12 +90,16 @@ extension KubernetesTestRetention on KubernetesService {
       );
       return KubernetesTestCancellationOperations._cancelCleanupPending(record);
     }
-    if (observed.run.startupFailure != null || observed._failedJob != null) {
+    final job = observed._nativeJob;
+    final singleCompletion =
+        job != null && KubernetesWorkspaceTests._singleCompletion(job);
+    if (observed.run.startupFailure != null ||
+        observed.state == KubernetesTestState.failed) {
       final startup = await _reclaimStartupFailure(
         session,
         registry,
         observed.run,
-        failedJob: observed._failedJob,
+        failedJob: observed.state == KubernetesTestState.failed ? job : null,
       );
       if (startup != null) {
         return startup == KubernetesTestCleanup.accepted ||
@@ -102,37 +111,48 @@ extension KubernetesTestRetention on KubernetesService {
       return true;
     }
     final attempts = await _testPods(session, observed.run, all: true);
-    final result = KubernetesWorkspaceTests._finalAttempt(
-      observed.state,
-      attempts,
-      observed.run.finalPodUid,
-      observed._nativeFailedPods,
-    );
-    if (result == null) return true;
-    if (result.pod.terminating || !_retirablePod(result, observed.run)) {
-      return false;
+    final result = singleCompletion
+        ? KubernetesWorkspaceTests._finalAttempt(
+            observed.state,
+            attempts,
+            observed.run.finalPodUid,
+            observed._nativeFailedPods,
+          )
+        : null;
+    if (singleCompletion &&
+        (result == null ||
+            result.pod.terminating ||
+            !_retirablePod(result, observed.run))) {
+      return result == null;
     }
-    if (!_testProgramExecuted(result.raw)) {
+    if (result != null && !_testProgramExecuted(result.raw)) {
       return observed.state == KubernetesTestState.failed;
     }
-    if (current.podUids case final known?) {
-      if (known[result.pod.name] != result.pod.uid) return false;
+    if (result != null &&
+        current.podUids != null &&
+        current.podUids![result.pod.name] != result.pod.uid) {
+      return false;
     }
-    if (!await _verifyRetentionResult(
-      session,
-      observed.run,
-      observed.state,
-      result,
-    )) {
-      return true;
-    }
+    Future<bool> verifyReplacement() => result != null
+        ? _verifyRetentionResult(session, observed.run, observed.state, result)
+        : _verifyMultiCompletionResult(
+            session,
+            observed.run,
+            observed.state,
+            attempts,
+          );
+    if (!await verifyReplacement()) return true;
     await _verifyRetentionNamespace(session, registry, observed.run);
     final recorded = await registry.recordKubernetesTestSubmission(
       current.id,
-      executed: true,
+      executed: result != null,
+      finalPodUid: observed.state == KubernetesTestState.succeeded
+          ? result?.pod.uid
+          : null,
       podUids: _podIdentities(attempts),
     );
     var pending =
+        result != null &&
         !recorded.keep &&
         (attempts.length > 1 || recorded.retryPodCleanup.isNotEmpty) &&
         await _retireRetryPods(
@@ -177,13 +197,7 @@ extension KubernetesTestRetention on KubernetesService {
         }
         continue;
       }
-      if (!older.keep &&
-          !await _verifyRetentionResult(
-            session,
-            recorded,
-            observed.state,
-            result,
-          )) {
+      if (!older.keep && !await verifyReplacement()) {
         return true;
       }
       final state = older.keep
@@ -501,6 +515,7 @@ extension KubernetesTestRetention on KubernetesService {
     DirectoryRegistry registry,
     KubernetesTestRun run,
   ) async {
+    var progress = run.cleanup;
     try {
       return await registry.withKubernetesNamespaceLock(
         run.targetId,
@@ -514,14 +529,31 @@ extension KubernetesTestRetention on KubernetesService {
               raw != null && _object(raw['metadata'])['uid'] == run.jobUid
               ? raw
               : null;
+          if (job == null &&
+              run.finalPodUid == null &&
+              run.startupFailure == null) {
+            final attempts = await _testPods(
+              session,
+              run,
+              all: true,
+              includeRecordedOrphans: true,
+            );
+            return attempts.isEmpty
+                ? KubernetesTestCleanup.gone
+                : KubernetesTestCleanup.protected;
+          }
           if (job != null &&
               _object(job['metadata'])['deletionTimestamp'] != null) {
             return KubernetesTestCleanup.deleting;
           }
           final state = job == null ? null : _terminalJob(run, job);
           final startup = run.startupFailure != null;
+          final multi =
+              job != null && !KubernetesWorkspaceTests._singleCompletion(job);
           if (job != null &&
-              (state == null || (startup && !_failedStartupJob(run, job)))) {
+              (state == null ||
+                  (multi && !_stoppedMultiCompletion(job)) ||
+                  (startup && !_failedStartupJob(run, job)))) {
             return KubernetesTestCleanup.protected;
           }
           final attempts = await _testPods(
@@ -537,7 +569,23 @@ extension KubernetesTestRetention on KubernetesService {
           }
           if (startup && job == null) return KubernetesTestCleanup.protected;
           var known = run.podUids;
-          if (!run.executed && !startup) {
+          final resuming =
+              progress == KubernetesTestCleanup.accepted ||
+              progress == KubernetesTestCleanup.deleting;
+          if (multi &&
+              !startup &&
+              !resuming &&
+              !_completeMultiCompletionResult(run, job, attempts)) {
+            return KubernetesTestCleanup.protected;
+          }
+          if (multi && !startup && known == null) {
+            if (resuming) return KubernetesTestCleanup.protected;
+            final recorded = await registry.recordKubernetesTestSubmission(
+              run.id,
+              podUids: _podIdentities(attempts),
+            );
+            known = recorded.podUids;
+          } else if (!multi && !run.executed && !startup) {
             if (job == null || state == null) {
               return KubernetesTestCleanup.protected;
             }
@@ -564,6 +612,7 @@ extension KubernetesTestRetention on KubernetesService {
             known = recorded.podUids;
           }
           if (known == null ||
+              (multi && !resuming && attempts.length != known.length) ||
               attempts.any(
                 (entry) =>
                     known![entry.pod.name] != entry.pod.uid ||
@@ -571,6 +620,22 @@ extension KubernetesTestRetention on KubernetesService {
                     !_retirablePod(entry, run, allowOrphan: job == null),
               )) {
             return KubernetesTestCleanup.protected;
+          }
+          if (multi && attempts.any((entry) => entry.pod.terminating)) {
+            return KubernetesTestCleanup.deleting;
+          }
+          if (multi && resuming) {
+            final visible = _podIdentities(attempts);
+            for (final name in known.keys.where(
+              (name) => !visible.containsKey(name),
+            )) {
+              final path =
+                  '/api/v1/namespaces/${run.namespace}/pods/${Uri.encodeComponent(name)}';
+              if (await KubernetesService._getIfPresent(session, path) !=
+                  null) {
+                return KubernetesTestCleanup.protected;
+              }
+            }
           }
           final candidates = <String, Map<String, dynamic>>{};
           for (final attempt in attempts) {
@@ -582,6 +647,9 @@ extension KubernetesTestRetention on KubernetesService {
               attempt.pod,
               allowOrphan: job == null,
             );
+            if (pod == null && multi && !resuming) {
+              return KubernetesTestCleanup.protected;
+            }
             if (pod != null) {
               if (startup && _neverStartedReason(pod) == null) {
                 return KubernetesTestCleanup.protected;
@@ -589,16 +657,43 @@ extension KubernetesTestRetention on KubernetesService {
               candidates[path] = pod;
             }
           }
-          if (startup && candidates.isNotEmpty) {
+          if ((startup || multi) && candidates.isNotEmpty) {
             final latest = await KubernetesService._getIfPresent(
               session,
               jobPath,
             );
-            if (latest == null || !_failedStartupJob(run, latest)) {
+            if (latest == null ||
+                (startup && !_failedStartupJob(run, latest)) ||
+                (multi &&
+                    (!_stoppedMultiCompletion(latest) ||
+                        _terminalJob(run, latest) != state ||
+                        _text(_object(latest['metadata'])['resourceVersion']) !=
+                            _text(
+                              _object(job['metadata'])['resourceVersion'],
+                            )))) {
               return KubernetesTestCleanup.protected;
+            }
+            if (multi && !resuming) {
+              progress = (await registry.recordKubernetesTestSubmission(
+                run.id,
+                cleanup: KubernetesTestCleanup.accepted,
+              )).cleanup;
             }
           }
           for (final candidate in candidates.entries) {
+            if (multi) {
+              final latest = await KubernetesService._getIfPresent(
+                session,
+                jobPath,
+              );
+              if (latest == null ||
+                  !_stoppedMultiCompletion(latest) ||
+                  _terminalJob(run, latest) != state ||
+                  _text(_object(latest['metadata'])['resourceVersion']) !=
+                      _text(_object(job['metadata'])['resourceVersion'])) {
+                return KubernetesTestCleanup.protected;
+              }
+            }
             final outcome = await _deleteTestObject(
               session,
               registry,
@@ -626,6 +721,7 @@ extension KubernetesTestRetention on KubernetesService {
                 : KubernetesTestCleanup.gone;
           }
           if (_terminalJob(run, current) == null ||
+              (multi && !_stoppedMultiCompletion(current)) ||
               (startup && !_failedStartupJob(run, current)) ||
               (await _testPods(
                 session,
@@ -639,12 +735,105 @@ extension KubernetesTestRetention on KubernetesService {
         },
       );
     } on GcmException catch (error) {
-      return run.startupFailure != null && error.code == GcmErrorCode.conflict
+      if ((error.code == GcmErrorCode.timeout ||
+              error.code == GcmErrorCode.runtimeUnavailable) &&
+          (progress == KubernetesTestCleanup.accepted ||
+              progress == KubernetesTestCleanup.deleting)) {
+        rethrow;
+      }
+      return error.code == GcmErrorCode.conflict ||
+              error.code == GcmErrorCode.permissionDenied
           ? KubernetesTestCleanup.protected
           : KubernetesTestCleanup.unavailable;
     } on FormatException {
-      return KubernetesTestCleanup.unavailable;
+      if (progress == KubernetesTestCleanup.accepted ||
+          progress == KubernetesTestCleanup.deleting) {
+        rethrow;
+      }
+      return KubernetesTestCleanup.protected;
     }
+  }
+
+  Future<bool> _verifyMultiCompletionResult(
+    KubernetesReadSession session,
+    KubernetesTestRun run,
+    KubernetesTestState state,
+    List<_TestAttempt> attempts,
+  ) async {
+    final path =
+        '${KubernetesWorkspaceTests._jobCollection(run)}/${run.jobName}';
+    final raw = await KubernetesService._getIfPresent(session, path);
+    if (raw == null || _terminalJob(run, raw) != state) return false;
+    if (!_stoppedMultiCompletion(raw)) return false;
+    final version = _text(_object(raw['metadata'])['resourceVersion']);
+    final current = await _testPods(session, run, all: true);
+    final latest = await KubernetesService._getIfPresent(session, path);
+    if (latest == null ||
+        _terminalJob(run, latest) != state ||
+        _text(_object(latest['metadata'])['resourceVersion']) != version) {
+      return false;
+    }
+    final expected = _podIdentities(attempts);
+    return (run.podUids == null ||
+            _samePodIdentities(run.podUids!, expected)) &&
+        _samePodIdentities(expected, _podIdentities(current)) &&
+        _completeMultiCompletionResult(run, latest, current);
+  }
+
+  static bool _samePodIdentities(
+    Map<String, String> a,
+    Map<String, String> b,
+  ) =>
+      a.length == b.length &&
+      a.entries.every((entry) => b[entry.key] == entry.value);
+
+  static bool _stoppedMultiCompletion(Map<String, dynamic> job) {
+    final spec = _object(job['spec']);
+    final status = _object(job['status']);
+    final uncounted = _object(
+      status['uncountedTerminatedPods'] ?? const <String, dynamic>{},
+    );
+    return spec['completions'] is int &&
+        spec['completions'] > 1 &&
+        (spec['parallelism'] ?? 1) == 1 &&
+        (spec['completionMode'] ?? 'NonIndexed') == 'NonIndexed' &&
+        (spec['managedBy'] ?? 'kubernetes.io/job-controller') ==
+            'kubernetes.io/job-controller' &&
+        _object(job['metadata'])['deletionTimestamp'] == null &&
+        (status['active'] ?? 0) == 0 &&
+        (status['terminating'] ?? 0) == 0 &&
+        uncounted.values.every((value) => _array(value).isEmpty) &&
+        (KubernetesService._condition(status, 'Complete') == true) !=
+            (KubernetesService._condition(status, 'Failed') == true);
+  }
+
+  static bool _completeMultiCompletionResult(
+    KubernetesTestRun run,
+    Map<String, dynamic> job,
+    List<_TestAttempt> attempts,
+  ) {
+    if (!_stoppedMultiCompletion(job) || _terminalJob(run, job) == null) {
+      return false;
+    }
+    final status = _object(job['status']);
+    final succeeded = attempts
+        .where((entry) => entry.pod.phase == 'Succeeded')
+        .length;
+    final failed = attempts
+        .where((entry) => entry.pod.phase == 'Failed')
+        .length;
+    return (status['succeeded'] ?? 0) == succeeded &&
+        (status['failed'] ?? 0) == failed &&
+        (KubernetesService._condition(status, 'Complete') != true ||
+            succeeded == _object(job['spec'])['completions']) &&
+        attempts.length == succeeded + failed &&
+        _podIdentities(attempts).length == attempts.length &&
+        attempts.map((entry) => entry.pod.uid).toSet().length ==
+            attempts.length &&
+        attempts.every(
+          (entry) => !entry.pod.terminating && _retirablePod(entry, run),
+        ) &&
+        attempts.any((entry) => _testProgramExecuted(entry.raw));
   }
 
   Future<bool> _verifyRetentionResult(
@@ -660,15 +849,14 @@ extension KubernetesTestRetention on KubernetesService {
     );
     if (raw == null ||
         _object(raw['metadata'])['deletionTimestamp'] != null ||
+        !KubernetesWorkspaceTests._singleCompletion(raw) ||
         _terminalJob(run, raw) != state) {
       return false;
     }
     if (retryAttemptCount != null) {
       final spec = _object(raw['spec']);
       final status = _object(raw['status']);
-      if ((spec['parallelism'] ?? 1) != 1 ||
-          (spec['completions'] ?? 1) != 1 ||
-          (spec['managedBy'] ?? 'kubernetes.io/job-controller') !=
+      if ((spec['managedBy'] ?? 'kubernetes.io/job-controller') !=
               'kubernetes.io/job-controller' ||
           (status['active'] ?? 0) != 0 ||
           (status['terminating'] ?? 0) != 0 ||

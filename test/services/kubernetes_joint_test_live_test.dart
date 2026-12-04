@@ -237,6 +237,13 @@ spec:
       ]);
       expect(initial['members'].last['ownership'], 'unassociated');
       debugPrint('initial ${jsonEncode(initial)}');
+      final publicIdentity = {
+        'targetId': targetId,
+        'namespace': shared,
+        'namespaceUid': sharedUid,
+      };
+      await call('namespace_register_public', publicIdentity);
+      expect((await status())['members'].last['ownership'], 'public');
       final boundUids = <String, String>{};
       Future<Map<String, dynamic>> start(File file, String uid) =>
           call('workspace_services_start', {
@@ -288,7 +295,17 @@ spec:
           '--',
           'sh',
           '-ec',
-          r'wget -T 5 -qO- "$PEER_URL"; wget -T 5 -qO- "$SHARED_URL"',
+          r'''
+            # EndpointSlice readiness can precede local Service routing.
+            for url in "$PEER_URL" "$SHARED_URL"; do
+              attempt=0
+              until wget -T 2 -qO- "$url"; do
+                attempt=$((attempt + 1))
+                [ "$attempt" -lt 10 ] || exit 1
+                sleep 1
+              done
+            done
+          ''',
         ]);
         expect(result.trim().split('\n'), [row.peer, shared]);
         debugPrint('${row.namespace} reached $result');
@@ -302,6 +319,10 @@ spec:
         );
         expect(await registry.kubernetesTestRuns(workspace), isEmpty);
       }
+      await call('namespace_unregister_public', publicIdentity);
+      final released = await status();
+      expect(released['members'].last['ownership'], 'unassociated');
+      expect(reasons(released), ['ready', 'ready', 'ready']);
       expect(
         await registry.kubernetesNamespaceOwner(targetId, sharedUid),
         isNull,
@@ -315,5 +336,6 @@ spec:
     skip: enabled
         ? false
         : 'Set GCM_TEST_KUBERNETES_JOINT=1 for the OrbStack fixture.',
+    timeout: const Timeout(Duration(minutes: 5)),
   );
 }

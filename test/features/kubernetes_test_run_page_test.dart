@@ -17,16 +17,11 @@ void main() {
     project = await storage.createTemp('gcm88-widget-');
     registry = DirectoryRegistry(File('${project.path}/registry.json'));
     final workspace = await registry.canonicalPath(project.absolute.path);
-    await registry.registerKubernetesNamespace(
-      workspace,
-      'test-cluster',
-      'workspace-uid',
-    );
     manifest = File('$workspace/job.yaml');
     await manifest.writeAsString('''
 apiVersion: batch/v1
 kind: Job
-metadata: {name: check, namespace: workspace}
+metadata: {name: check}
 spec:
   template:
     spec:
@@ -88,7 +83,7 @@ spec:
   });
 
   testWidgets(
-    'desktop can submit, check a final Pod, and read native logs on demand',
+    'desktop submits to the context namespace and reads the final Pod logs',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(640, 580);
@@ -98,8 +93,6 @@ spec:
       final service = KubernetesService(
         open: () async => session,
         directoryRegistry: registry,
-        lookupOwnership: (_, _) async =>
-            const KubernetesOwnership.workspace('/fixture'),
       );
       await tester.pumpWidget(
         MaterialApp(
@@ -142,7 +135,7 @@ spec:
       await tester.pumpAndSettle();
       await finish(() => tester.tap(find.text('运行')), find.text('已提交'));
       expect(find.text('保留停止后仍存在的 Job 和已结束的 Pod，可查看其可用日志。'), findsOneWidget);
-      expect(session.submitted, isNotNull);
+      expect(session.submitted?['metadata']['namespace'], 'workspace');
       expect(session.logReads, 0);
 
       Finder errorText(String message) => find.byWidgetPredicate(
@@ -194,6 +187,62 @@ spec:
       expect(find.text('工作区测试'), findsNothing);
     },
   );
+
+  testWidgets('desktop opens each sequential result Pod log', (tester) async {
+    final original = await tester.runAsync(manifest.readAsString);
+    await tester.runAsync(
+      () => manifest.writeAsString(
+        original!.replaceFirst('spec:', 'spec:\n  completions: 2'),
+      ),
+    );
+    final session = _Session();
+    final service = KubernetesService(
+      open: () async => session,
+      directoryRegistry: registry,
+      testObservationInterval: const Duration(days: 1),
+    );
+    addTearDown(service.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: KubernetesPage(service: service)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('运行工作区测试'));
+    await tester.pumpAndSettle();
+    final fields = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(fields.at(0), manifest.parent.path);
+    await tester.enterText(fields.at(1), manifest.path);
+
+    Future<void> press(Finder action, String text) async {
+      final result = find.text(text);
+      await tester.ensureVisible(action);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(action);
+        for (var i = 0; i < 150 && result.evaluate().isEmpty; i++) {
+          await tester.pump(const Duration(milliseconds: 17));
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(result, findsOneWidget);
+    }
+
+    await press(find.text('运行'), '已提交');
+    session.complete = true;
+    await press(find.text('查看状态'), 'second-success');
+    expect(find.text('test-attempt'), findsOneWidget);
+    expect(find.textContaining('最终 Pod'), findsNothing);
+    final buttons = find.text('查看日志');
+    expect(buttons, findsNWidgets(2));
+    await press(buttons.first, 'fixture stdout');
+    await press(buttons.last, 'second stdout');
+    expect(session.logReads, 2);
+  });
 }
 
 class _Session
@@ -209,6 +258,7 @@ class _Session
   bool startupFailed = false;
   bool disconnected = false;
   int logReads = 0;
+  bool get sequential => submitted?['spec']['completions'] == 2;
 
   @override
   KubernetesTarget get target => KubernetesTarget(
@@ -234,6 +284,7 @@ class _Session
     },
     'status': {
       if (startupFailed) 'failed': 1,
+      if (complete && sequential) 'succeeded': 2,
       'conditions': [
         if (complete) {'type': 'Complete', 'status': 'True'},
         if (cancelled) {'type': 'Suspended', 'status': 'True'},
@@ -294,6 +345,16 @@ class _Session
     'status': {'phase': 'Failed'},
   };
 
+  Map<String, dynamic> get second => {
+    ...pod,
+    'metadata': {
+      ...pod['metadata'] as Map<String, dynamic>,
+      'name': 'second-success',
+      'uid': 'second-uid',
+      'creationTimestamp': '2026-12-03T00:00:03Z',
+    },
+  };
+
   @override
   Future<Map<String, dynamic>> get(String path) async {
     final uri = Uri.parse(path);
@@ -305,9 +366,14 @@ class _Session
       '/api/v1/namespaces/workspace' => namespace,
       '/api/v1/namespaces/workspace/pods' => {
         'metadata': <String, dynamic>{},
-        'items': [if (retried) retry, if (complete || startupFailed) pod],
+        'items': [
+          if (retried) retry,
+          if (complete || startupFailed) pod,
+          if (complete && sequential) second,
+        ],
       },
       '/api/v1/namespaces/workspace/pods/test-attempt' => pod,
+      '/api/v1/namespaces/workspace/pods/second-success' => second,
       '/api/v1/namespaces/workspace/services' => {
         'metadata': <String, dynamic>{},
         'items': <dynamic>[],
@@ -363,6 +429,11 @@ class _Session
 
   @override
   Future<String> readLog(String path) async {
+    if (Uri.parse(path).path ==
+        '/api/v1/namespaces/workspace/pods/second-success/log') {
+      logReads++;
+      return 'second stdout';
+    }
     expect(
       Uri.parse(path).path,
       '/api/v1/namespaces/workspace/pods/test-attempt/log',
