@@ -29,6 +29,20 @@ class KubernetesFixture implements KubernetesReadSession {
   Future<Map<String, dynamic>> get(String path) async {
     onGet?.call(path);
     final uri = Uri.parse(path);
+    final parts = uri.pathSegments;
+    if (parts.length == 4 &&
+        parts[0] == 'api' &&
+        parts[1] == 'v1' &&
+        parts[2] == 'namespaces' &&
+        parts[3] != 'workspace') {
+      return _namespace(parts[3]);
+    }
+    final namespaceIndex = parts.indexOf('namespaces');
+    if (namespaceIndex >= 0 &&
+        parts.length == namespaceIndex + 3 &&
+        parts[namespaceIndex + 1] != 'workspace') {
+      return _list([]);
+    }
     return switch (uri.path) {
       '/api/v1/namespaces'
           when uri.queryParameters['continue'] == 'next+page' =>
