@@ -12,7 +12,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | compose | `compose_list`, `compose_events`, `compose_config`, `compose_up`, `compose_run`, `compose_task_status`, `compose_task_wait`, `compose_task_cancel`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
 | project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute` |
 | registry | `registry_status`, `registry_start`, `registry_stop` |
-| kubernetes | `kubernetes_namespace_list`, `kubernetes_resource_list`, `kubernetes_workspace_services_start`, `kubernetes_workspace_test_start`, `kubernetes_workspace_test_status`, `kubernetes_workspace_test_cancel`, `kubernetes_workspace_test_logs`, `kubernetes_joint_test_bind`, `kubernetes_joint_test_list`, `kubernetes_joint_test_status` |
+| kubernetes | `kubernetes_namespace_list`, `kubernetes_namespace_register_public`, `kubernetes_namespace_unregister_public`, `kubernetes_resource_list`, `kubernetes_workspace_services_start`, `kubernetes_workspace_test_start`, `kubernetes_workspace_test_status`, `kubernetes_workspace_test_cancel`, `kubernetes_workspace_test_logs`, `kubernetes_joint_test_bind`, `kubernetes_joint_test_list`, `kubernetes_joint_test_status` |
 
 ## Docker 行为
 
@@ -62,6 +62,16 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 
 `kubernetes_namespace_list` 返回当前目标的 context、API 地址、目标 ID，以及按名称排序的命名空间。命名空间条目包含 UID、已知阶段与归属类别。`kube-system`、`kube-public`、`kube-node-lease` 归为系统。其他命名空间按目标 ID 和命名空间 UID 查询 GCM 归属，已登记的工作区和公共区分别显示 `workspace` 和 `public`，缺少记录时显示 `unassociated`。
 
+`kubernetes_namespace_register_public` 接受列表中的 `targetId`、命名空间名称 `namespace` 和 `namespaceUid`。桌面可选中活跃的未关联命名空间并确认登记。GCM 重新核验身份后，仅写入本机归属记录。系统命名空间、已归属工作区及已替换的命名空间会被拒绝。重复登记同一身份会返回同一公共区。公共区可作为联测共享依赖，禁止通过工作区写入或回收。查询列表不会登记公共区。
+
+登记时，目标、命名空间名称和 UID 均匹配的既有未关联联测成员会同步标为公共区，原 Service 绑定和 UID 保留。GCM 持有归属记录锁，并在正式写入前再次核验本机目标、命名空间身份和可用状态。复核失败时，正式归属文件及联测成员分类保持原样。
+
+`kubernetes_namespace_unregister_public` 需显式提供已登记的 `targetId`、`namespace` 和 `namespaceUid`。桌面可选中现有公共区并确认解除。解除会移除 GCM 的公共区保护，并将相同身份的公共区联测成员改回未关联。原生 Kubernetes 对象无需改动。原命名空间已删除或已由同名新 UID 替代时，可通过 MCP 使用原登记返回的三项身份精确解除。当前目标必须仍可核实，替代命名空间的归属保持原样。
+
+原目标永久不可达或已重置时，确认旧目标失效后可在 MCP 显式传 `stale: true`。GCM 不连接任何集群，在本机事务中只解除与三项身份完全匹配的旧记录，并同步其既有联测成员。返回的 `target` 只包含原记录的 `id`。如果原目标仍存在，该选项会解除其工作区保护，请只对确认失效的目标使用。
+
+存在公共区记录时，本机归属库使用 v6，旧版 GCM 会拒绝读取。最后一条公共区记录解除后，归属库恢复到兼容 v5 的格式，保留其他归属、测试轮次和联测记录。
+
 `kubernetes_resource_list` 接受 `namespace`，分页返回 Deployment、ReplicaSet、Job、Pod 和 Service。原生 `ownerReferences` 保留 UID、API 版本、对象类型、名称和控制器标志。Pod 返回可读取的阶段、就绪状态、原因和终止标记。可传上一次查询返回的 `targetId` 与 `namespaceUid`，身份变化时返回 `CONFLICT`。两项查询均采用现有 `limit` / `offset` 分页。
 
 `kubernetes_workspace_services_start` 接受绝对管理目录 `directory` 与该目录内配置文件的绝对路径列表 `files`，可选 `targetId` 和 `namespaceUid` 核对已知目标与命名空间。配置接受原生 `apps/v1` Deployment 与 `v1` Service，所有对象须指向同一命名空间。清单省略 `metadata.namespace` 时使用当前 kubeconfig context 的命名空间。GCM 为该目录创建或复用工作区命名空间并应用配置。
@@ -70,13 +80,15 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 
 ### 工作区测试
 
-`kubernetes_workspace_test_start` 接受绝对管理目录 `directory`、目录内原生 `batch/v1` Job 清单的绝对路径 `file`，以及可选的 `keep`、`targetId` 和 `namespaceUid`。仅有 Job 的工作区可在清单中明确指定允许关联的既有命名空间。GCM 在提交前登记轮次和归属，并拒绝会自动回收结果的 `ttlSecondsAfterFinished`。上轮仍在运行或状态无法确认时，启动请求会被拒绝。若提交响应丢失，先查询轮次状态。
+`kubernetes_workspace_test_start` 接受绝对管理目录 `directory`、目录内原生 `batch/v1` Job 清单的绝对路径 `file`，以及可选的 `keep`、`targetId` 和 `namespaceUid`。清单省略命名空间时使用当前 context 的有效命名空间，首次运行可登记允许关联的既有命名空间。支持 `NonIndexed`、`parallelism: 1` 且 `completions` 为正整数的 Job。GCM 在提交前登记轮次和归属，并拒绝会自动回收结果的 `ttlSecondsAfterFinished`。上轮仍在运行或状态无法确认时，启动请求会被拒绝；核实后可能恢复执行符合条件的旧轮次回收，因此该工具标为具有删除风险。若提交响应丢失，先查询轮次状态。
 
-`kubernetes_workspace_test_status` 接受 `directory` 和可选的 `runId`，省略时读取最近一轮。返回轮次 `id`、状态和当前可读的原生 Pod。能够确认最终 Pod 时返回 `finalPod`。确认未启动时返回 `startupFailed` 和原因，停止状态暂无法确认时保留资源。`kubernetes_workspace_test_logs` 接受 `directory`、`runId` 及可选的 `podUid` 和 `container`，按需返回运行时仍可提供的原生日志。
+`kubernetes_workspace_test_status` 接受 `directory` 和可选的 `runId`，省略时读取最近一轮。返回轮次 `id`、状态和当前可读的原生 Pod。能够确认唯一最终 Pod 时返回 `finalPod`。确认未启动时返回 `startupFailed` 和原因，停止状态暂无法确认时保留资源。`kubernetes_workspace_test_logs` 接受 `directory`、`runId` 及可选的 `podUid` 和 `container`，按需返回运行时仍可提供的原生日志。状态和日志查询会把已核实的轮次身份与状态同步到本机登记记录，目录中不标为只读。
 
-`kubernetes_workspace_test_cancel` 接受 `directory` 和当前 `runId`。原生挂起会让 Job 控制器终止活动 Pod。GCM 核实停止后才报告 `cancelled` 并处理本轮对象，上一轮结果继续保留。`keep` 保护停止后仍存在的 Job 和已结束的 Pod。
+顺序多完成 Job 的 `pods` 返回当前可核实归属的 Pod，日志须明确指定 `podUid`。本轮 Pod 会保留到下一轮实际运行并结束。自动回收整轮旧结果时，GCM 核对完整终止证据和对象归属，并保留 `keep` 轮次及证据不足的资源。
 
-当前轮次回收通过 `cleanupState` 反馈，旧轮通过 `cleanup` 反馈，同轮重试 Pod 通过 `retryPodCleanup` 反馈。`accepted`、`deleting` 和 `gone` 分别表示接受请求、对象仍在删除和原对象已不存在。`nodeResourceState: unverified` 表示节点容器及磁盘状态尚未核实。资源列表将证据不足的终态 Pod 标为 `testRecordState: pendingIdentification`，这些对象继续保留。
+`kubernetes_workspace_test_cancel` 接受 `directory` 和当前 `runId`。原生挂起会让 Job 控制器终止活动 Pod。GCM 核实停止后才报告 `cancelled` 并处理本轮对象，上一轮结果继续保留。`keep` 保护停止后仍存在的 Job 和已结束的 Pod。查询保留轮次的默认日志时，GCM 须确认原 Job 是单完成且只记录了一个 Pod。其他情况请指定 `podUid`。
+
+当前轮次回收通过 `cleanupState` 反馈，旧轮通过 `cleanup` 反馈，同轮重试 Pod 通过 `retryPodCleanup` 反馈。`accepted` 表示 GCM 已接受处理，底层删除请求可能尚未发出或完成。`deleting` 表示对象仍在删除，`gone` 表示原对象已不存在。遇到暂时的 API 失败时，GCM 保留已接受的回收进度。应用重启和只读查询不会触发回收，同工作区再次执行测试时可以继续。`nodeResourceState: unverified` 表示节点容器及磁盘状态尚未核实。资源列表将证据不足的终态 Pod 标为 `testRecordState: pendingIdentification`，这些对象继续保留。
 
 ### 联测服务
 

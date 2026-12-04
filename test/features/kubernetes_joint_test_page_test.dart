@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/features/kubernetes/kubernetes_page.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
@@ -9,6 +10,108 @@ import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import '../support/kubernetes_joint_fixture.dart';
 
 void main() {
+  testWidgets('desktop requires confirmation to register a public namespace', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(640, 580);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final temporary = (await tester.runAsync(() async {
+      return (await Directory('.tooling').create(recursive: true))
+          .createTemp('gcm-public-widget-');
+    }))!;
+    addTearDown(() => temporary.delete(recursive: true));
+    final storage = File('${temporary.path}/registry.json');
+    final cluster = JointTestCluster()
+      ..namespace('shared-storage', 'shared-uid');
+    final service = KubernetesService(
+      open: () async => cluster,
+      directoryRegistry: DirectoryRegistry(storage),
+    );
+    addTearDown(service.dispose);
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: const TextScaler.linear(2)),
+            child: child!,
+          ),
+          home: Scaffold(body: KubernetesPage(service: service)),
+        ),
+      );
+      for (
+        var i = 0;
+        i < 100 && find.text('shared-storage').evaluate().isEmpty;
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump();
+      }
+      expect(await storage.exists(), isFalse);
+    });
+    await tester.tap(find.text('shared-storage'));
+    await tester.pumpAndSettle();
+    final register = find.text('登记为公共区');
+    expect(register, findsOneWidget);
+    await tester.tap(register);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('确认登记'), findsNothing);
+    await tester.runAsync(() async => expect(await storage.exists(), isFalse));
+    await tester.runAsync(() async {
+      await tester.tap(register);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认登记'));
+      final progress = find.byType(LinearProgressIndicator);
+      for (
+        var i = 0;
+        i < 250 &&
+            (progress.evaluate().isNotEmpty ||
+                find.text('公共区').evaluate().isEmpty);
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump(const Duration(milliseconds: 17));
+      }
+      expect(find.text('公共区'), findsOneWidget);
+      expect(progress, findsNothing);
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('公共区'), findsOneWidget);
+    expect(register, findsNothing);
+    final unregister = find.text('解除公共区登记');
+    expect(unregister, findsOneWidget);
+    await tester.tap(unregister);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('公共区'), findsOneWidget);
+    await tester.runAsync(() async {
+      await tester.tap(unregister);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认解除'));
+      final progress = find.byType(LinearProgressIndicator);
+      for (
+        var i = 0;
+        i < 250 &&
+            (progress.evaluate().isNotEmpty || register.evaluate().isEmpty);
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump(const Duration(milliseconds: 17));
+      }
+      expect(register, findsOneWidget);
+      expect(progress, findsNothing);
+    });
+    await tester.pumpAndSettle();
+    expect(unregister, findsNothing);
+    expect(cluster.writes, 0);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('desktop binds a pending Service and refreshes its readiness', (
     tester,
   ) async {

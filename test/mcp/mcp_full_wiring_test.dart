@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,6 +9,7 @@ import 'package:ghost_container_manager/features/settings/mcp_settings_controlle
 import 'package:ghost_container_manager/mcp/mcp_server.dart';
 import 'package:ghost_container_manager/services/compose_service.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
+import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
@@ -19,6 +21,7 @@ import 'package:ghost_container_manager/services/registry_service.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
 
 import '../support/kubernetes_fixture.dart';
+import '../support/kubernetes_joint_fixture.dart';
 
 /// Minimal ProjectCli fake for wiring tests (T7 logic is covered by its own
 /// suites; here we only need construction to succeed).
@@ -48,7 +51,7 @@ class _FakeProjectCliProcess implements ProjectCliProcess {
 }
 
 class _WorkspaceKubernetesService extends KubernetesService {
-  _WorkspaceKubernetesService({required super.open, super.lookupOwnership});
+  _WorkspaceKubernetesService({required super.open, super.directoryRegistry});
 
   final starts = <({String directory, List<String> files, String? targetId})>[];
 
@@ -67,6 +70,14 @@ class _WorkspaceKubernetesService extends KubernetesService {
     String? expectedNamespaceUid,
     Map<String, String> observedNamespaceUids = const {},
   }) async {
+    if (directory != '/工程/工作区') {
+      return super.startWorkspaceServices(
+        directory: directory,
+        files: files,
+        expectedTargetId: expectedTargetId,
+        expectedNamespaceUid: expectedNamespaceUid,
+      );
+    }
     starts.add((
       directory: directory,
       files: files,
@@ -99,6 +110,52 @@ class _WorkspaceKubernetesService extends KubernetesService {
         ),
       ],
     );
+  }
+}
+
+class _InvalidPageSession implements KubernetesReadSession {
+  _InvalidPageSession(this.fixture);
+  final KubernetesFixture fixture;
+  @override
+  KubernetesTarget get target => fixture.target;
+  @override
+  Future<Map<String, dynamic>> get(String path) async {
+    final page = await fixture.get(path);
+    if (Uri.parse(path).path == '/api/v1/namespaces') {
+      page['metadata'] = {'continue': 42};
+    }
+    return page;
+  }
+
+  @override
+  void close() => fixture.close();
+}
+
+class _NamespaceRaceCluster extends JointTestCluster {
+  final registrationReadStarted = Completer<void>();
+  final releaseRegistrationRead = Completer<void>();
+  var namespaceReads = 0;
+  void Function()? afterSharedRead;
+  Future<void> Function()? beforeSharedRead;
+
+  @override
+  Future<Map<String, dynamic>> get(String path) async {
+    if (path == '/api/v1/namespaces/race' && ++namespaceReads == 1) {
+      registrationReadStarted.complete();
+      await releaseRegistrationRead.future;
+    }
+    if (path == '/api/v1/namespaces/shared') await beforeSharedRead?.call();
+    final result = await super.get(path);
+    if (path == '/api/v1/namespaces/shared') {
+      final callback = afterSharedRead;
+      afterSharedRead = null;
+      if (callback != null) {
+        final snapshot = jsonDecode(jsonEncode(result)) as Map<String, dynamic>;
+        callback();
+        return snapshot;
+      }
+    }
+    return result;
   }
 }
 
@@ -169,18 +226,41 @@ void main() {
     () async {
       final reads = <String>[];
       final fixture = KubernetesFixture(onGet: reads.add);
+      final temporary = await (await Directory(
+        '.tooling',
+      ).create(recursive: true)).createTemp('gcm-public-mcp-');
+      addTearDown(() => temporary.delete(recursive: true));
+      final directory = await temporary.resolveSymbolicLinks();
+      final storage = File('$directory/registry.json');
+      final registry = DirectoryRegistry(storage);
+      await registry.registerKubernetesNamespace(
+        directory,
+        fixture.target.id,
+        'workspace-uid',
+      );
+      final initialRegistry = await storage.readAsString();
+      KubernetesReadSession session = fixture;
+      Completer<void>? sessionOpened;
+      Future<void> Function()? beforeOpen;
       var unavailable = false;
+      var malformedPage = false;
+      var targetOpens = 0;
       final kubernetes = _WorkspaceKubernetesService(
         open: () async {
+          targetOpens++;
+          final pause = beforeOpen;
+          beforeOpen = null;
+          await pause?.call();
           if (unavailable) {
             throw const GcmException(
               GcmErrorCode.runtimeUnavailable,
               '远程或无法核实为本机的 Kubernetes 目标不受支持。',
             );
           }
-          return fixture;
+          sessionOpened?.complete();
+          return malformedPage ? _InvalidPageSession(fixture) : session;
         },
-        lookupOwnership: fixture.service.lookupOwnership,
+        directoryRegistry: registry,
       );
       final server = makeServer(kubernetes);
       await server.start();
@@ -329,6 +409,8 @@ void main() {
         'registry_start',
         'registry_stop',
         'kubernetes_namespace_list',
+        'kubernetes_namespace_register_public',
+        'kubernetes_namespace_unregister_public',
         'kubernetes_resource_list',
         'kubernetes_workspace_services_start',
         'kubernetes_joint_test_bind',
@@ -371,7 +453,7 @@ void main() {
       Future<Map> query(String tool, Map<String, Object?> arguments) =>
           call('gcm_call', {'tool': tool, 'arguments': arguments});
       final help = await call('gcm_help', {'domain': 'kubernetes'});
-      expect(help['totalTools'], 10);
+      expect(help['totalTools'], 12);
       final cancelHelp = await call('gcm_help', {
         'tool': 'kubernetes_workspace_test_cancel',
       });
@@ -384,6 +466,22 @@ void main() {
         'directory',
         'runId',
       ]);
+      // Starting a test can reclaim an earlier result. Status and logs also
+      // reconcile the durable run record, so neither is read-only.
+      for (final (tool, destructive) in [
+        ('kubernetes_workspace_test_start', true),
+        ('kubernetes_workspace_test_status', false),
+        ('kubernetes_workspace_test_logs', false),
+      ]) {
+        final definition =
+            (await call('gcm_help', {'tool': tool}))['tool'] as Map;
+        expect(definition['annotations']['readOnlyHint'], false, reason: tool);
+        expect(
+          definition['annotations']['destructiveHint'],
+          destructive,
+          reason: tool,
+        );
+      }
       const startTool = 'kubernetes_workspace_services_start';
       final startHelp = await call('gcm_help', {'tool': startTool});
       final startDefinition = startHelp['tool'] as Map;
@@ -399,28 +497,31 @@ void main() {
         'directory',
         'files',
       ]);
-      const directory = '/工程/工作区';
-      const files = ['$directory/deployment.yaml', '$directory/service.yaml'];
+      const sampleDirectory = '/工程/工作区';
+      const files = [
+        '$sampleDirectory/deployment.yaml',
+        '$sampleDirectory/service.yaml',
+      ];
       final invalidStart = await query(startTool, {
-        'directory': directory,
+        'directory': sampleDirectory,
         'files': [],
       });
       expect(invalidStart['error']['code'], 'INVALID_ARGUMENT');
       expect(kubernetes.starts, isEmpty);
       final started = await query(startTool, {
-        'directory': directory,
+        'directory': sampleDirectory,
         'files': files,
         'targetId': 'cluster-uid',
       });
       final start = kubernetes.starts.single;
-      expect(start.directory, directory);
+      expect(start.directory, sampleDirectory);
       expect(start.files, files);
       expect(start.targetId, 'cluster-uid');
       expect(started['target'], containsPair('id', 'cluster-uid'));
       expect(started['namespace'], containsPair('uid', 'workspace-uid'));
       expect(started['namespace']['ownership'], {
         'category': 'workspace',
-        'workspacePath': directory,
+        'workspacePath': sampleDirectory,
       });
       expect(
         {
@@ -430,7 +531,7 @@ void main() {
         {'Deployment': 'web-uid', 'Service': 'web-service-uid'},
       );
       final startedWithoutTarget = await query(startTool, {
-        'directory': directory,
+        'directory': sampleDirectory,
         'files': files,
       });
       expect(startedWithoutTarget['target'], started['target']);
@@ -462,14 +563,12 @@ void main() {
         'limit': 2,
         'offset': 2,
       });
-      expect(second['namespaces'][0]['ownership']['category'], 'public');
+      expect(second['namespaces'][0]['ownership']['category'], 'unassociated');
       expect(second['namespaces'][1]['ownership']['category'], 'workspace');
-      expect(
-        second['namespaces'][1]['ownership']['workspacePath'],
-        startsWith('/工程/'),
-      );
+      expect(second['namespaces'][1]['ownership']['workspacePath'], directory);
       expect(second['hasMore'], false);
       expect(second['nextOffset'], isNull);
+      expect(await storage.readAsString(), initialRegistry);
       final objects = await query('kubernetes_resource_list', {
         'namespace': 'workspace',
         'namespaceUid': 'workspace-uid',
@@ -514,6 +613,383 @@ void main() {
       expect(targetError['error']['message'], contains('远程或无法核实为本机'));
       expect(reads, hasLength(beforeRejectedTarget));
       expect(fixture.closes, 4);
+      unavailable = false;
+      malformedPage = true;
+      final invalidPage = await query('kubernetes_namespace_list', {});
+      expect(invalidPage['error']['code'], 'RUNTIME_UNAVAILABLE');
+      malformedPage = false;
+
+      unavailable = false;
+      final cluster = _NamespaceRaceCluster()
+        ..targetId = fixture.target.id
+        ..namespace('shared', 'shared-uid')
+        ..namespace('workspace', 'workspace-uid')
+        ..namespace('kube-system', 'kube-system-uid')
+        ..namespace('race', 'race-uid')
+        ..service('shared', 'shared-service-uid')
+        ..endpoints['shared'] = JointTestCluster().slice(
+          'shared',
+          'shared-service-uid',
+        );
+      session = cluster;
+      const register = 'kubernetes_namespace_register_public';
+      final registerHelp = await call('gcm_help', {'tool': register});
+      expect(registerHelp['tool']['annotations']['readOnlyHint'], false);
+      const shared = {
+        'targetId': 'cluster-uid',
+        'namespace': 'shared',
+        'namespaceUid': 'shared-uid',
+      };
+      expect(
+        (await query(register, {'namespace': 'shared'}))['error']['code'],
+        'INVALID_ARGUMENT',
+      );
+      for (final rejected in [
+        {...shared, 'targetId': 'stale-target'},
+        {...shared, 'namespaceUid': 'stale-uid'},
+        {...shared, 'namespace': 'workspace', 'namespaceUid': 'workspace-uid'},
+        {
+          ...shared,
+          'namespace': 'kube-system',
+          'namespaceUid': 'kube-system-uid',
+        },
+      ]) {
+        expect((await query(register, rejected))['error']['code'], 'CONFLICT');
+      }
+      expect(await storage.readAsString(), initialRegistry);
+      final bindingArgs = {
+        ...shared,
+        'group': 'shared-dependency',
+        'service': 'api',
+      };
+      final previous = await query('kubernetes_joint_test_bind', bindingArgs);
+      expect(previous['members'][0]['ownership'], 'unassociated');
+      Future<Map> sharedMemberStatus() async {
+        final status = await query('kubernetes_joint_test_status', {
+          'group': bindingArgs['group'],
+        });
+        return (status['members'] as List).single as Map;
+      }
+
+      expect((await sharedMemberStatus())['state'], 'ready');
+      const unregister = 'kubernetes_namespace_unregister_public';
+      Future<Map> statusDuringOwnershipChange(
+        String tool,
+        String resultField,
+      ) async {
+        final opened = Completer<void>();
+        final resume = Completer<void>();
+        beforeOpen = () async {
+          opened.complete();
+          await resume.future;
+        };
+        final status = sharedMemberStatus();
+        try {
+          await opened.future.timeout(const Duration(seconds: 5));
+          expect((await query(tool, shared))[resultField], isNotNull);
+        } finally {
+          resume.complete();
+        }
+        return status;
+      }
+
+      final whileRegistering = await statusDuringOwnershipChange(
+        register,
+        'namespace',
+      );
+      final whileUnregistering = await statusDuringOwnershipChange(
+        unregister,
+        'namespaceUid',
+      );
+      expect(
+        [whileRegistering, whileUnregistering],
+        [
+          {
+            ...(previous['members'][0] as Map),
+            'ownership': 'public',
+            'state': 'ready',
+            'reason': 'ready',
+          },
+          {
+            ...(previous['members'][0] as Map),
+            'state': 'ready',
+            'reason': 'ready',
+          },
+        ],
+      );
+      final beforeRegister = await storage.readAsString();
+      final opensBeforeChurn = targetOpens;
+      beforeOpen = () async {
+        expect((await query(register, shared))['namespace'], isNotNull);
+        beforeOpen = () async {
+          expect(
+            (await query(unregister, shared))['namespaceUid'],
+            'shared-uid',
+          );
+        };
+      };
+      final duringChurn = await sharedMemberStatus().timeout(
+        const Duration(seconds: 5),
+      );
+      expect(duringChurn['ownership'], 'unassociated');
+      expect(duringChurn['reason'], 'observationUnavailable');
+      // Two status observations, two opens for registration, one for removal.
+      expect(targetOpens - opensBeforeChurn, 5);
+      expect(await storage.readAsString(), beforeRegister);
+      final verifying = Completer<void>();
+      final interruptVerification = Completer<void>();
+      var sharedReads = 0;
+      cluster.beforeSharedRead = () async {
+        if (++sharedReads != 2) return;
+        verifying.complete();
+        await interruptVerification.future;
+        throw const GcmException(
+          GcmErrorCode.timeout,
+          'verification interrupted',
+        );
+      };
+      final interrupted = query(register, shared);
+      try {
+        await verifying.future.timeout(const Duration(seconds: 5));
+        expect(await storage.readAsString(), beforeRegister);
+        final member = await sharedMemberStatus();
+        expect(member['ownership'], 'unassociated');
+        expect(member['state'], 'ready');
+      } finally {
+        cluster.beforeSharedRead = null;
+        interruptVerification.complete();
+        expect((await interrupted)['error']['code'], 'TIMEOUT');
+      }
+      expect(await storage.readAsString(), beforeRegister);
+      for (final change in <void Function()>[
+        () => cluster.namespaces.remove('shared'),
+        () => cluster.namespace('shared', 'replaced-during-register'),
+        () => cluster.namespaces['shared']!['status']['phase'] = 'Terminating',
+        () => cluster.targetId = 'other-during-register',
+      ]) {
+        cluster.afterSharedRead = change;
+        expect((await query(register, shared))['error']?['code'], 'CONFLICT');
+        expect(await storage.readAsString(), beforeRegister);
+        cluster.namespace('shared', 'shared-uid');
+        cluster.targetId = fixture.target.id;
+      }
+      final registered = await query(register, shared);
+      expect(registered['namespace']['ownership']['category'], 'public');
+      final publicRegistry = await storage.readAsString();
+      expect(jsonDecode(publicRegistry)['version'], 6);
+      cluster.afterSharedRead = () => cluster.namespaces.remove('shared');
+      expect((await query(register, shared))['error']['code'], 'CONFLICT');
+      expect(await storage.readAsString(), publicRegistry);
+      cluster.namespace('shared', 'shared-uid');
+      expect(await query(register, shared), registered);
+      expect(await storage.readAsString(), publicRegistry);
+      final reopened = KubernetesService(
+        open: () async => cluster,
+        directoryRegistry: DirectoryRegistry(storage),
+      );
+      addTearDown(reopened.dispose);
+      Future<KubernetesOwnershipKind> reopenedSharedOwnership() async =>
+          (await reopened.listNamespaces()).namespaces
+              .singleWhere((item) => item.name == 'shared')
+              .ownership
+              .kind;
+      expect(await reopenedSharedOwnership(), KubernetesOwnershipKind.public);
+      final binding = await query('kubernetes_joint_test_bind', bindingArgs);
+      expect(binding['members'][0]['ownership'], 'public');
+      expect(await sharedMemberStatus(), {
+        ...(previous['members'][0] as Map),
+        'ownership': 'public',
+        'state': 'ready',
+        'reason': 'ready',
+      });
+      final manifest = File('$directory/service.yaml');
+      Future<void> prepareService(String namespace) =>
+          manifest.writeAsString('''apiVersion: v1
+kind: Service
+metadata: {name: api, namespace: $namespace}
+spec: {ports: [{port: 80}]}
+''');
+      await prepareService('shared');
+      final realStart = {
+        'directory': directory,
+        'files': [manifest.path],
+      };
+      expect((await query(startTool, realStart))['error']['code'], 'CONFLICT');
+      final job = await File('$directory/job.yaml').writeAsString('''
+apiVersion: batch/v1
+kind: Job
+metadata: {name: check, namespace: shared}
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers: [{name: check, image: local-fixture}]
+''');
+      final test = await query('kubernetes_workspace_test_start', {
+        'directory': directory,
+        'file': job.path,
+      });
+      expect(test['error']['code'], 'CONFLICT');
+      expect(cluster.writes, 0);
+      cluster.targetId = 'another-target';
+      expect(
+        await reopenedSharedOwnership(),
+        KubernetesOwnershipKind.unassociated,
+      );
+      cluster.targetId = fixture.target.id;
+      expect((await query(unregister, shared))['namespaceUid'], 'shared-uid');
+      expect(await sharedMemberStatus(), {
+        ...(previous['members'][0] as Map),
+        'state': 'ready',
+        'reason': 'ready',
+      });
+      expect(await storage.readAsString(), beforeRegister);
+      expect(jsonDecode(beforeRegister)['version'], 5);
+      expect(await query(register, shared), registered);
+      cluster.namespace('shared', 'replacement-uid');
+      expect(
+        await reopenedSharedOwnership(),
+        KubernetesOwnershipKind.unassociated,
+      );
+      expect((await query(register, shared))['error']['code'], 'CONFLICT');
+      expect(
+        (await call('gcm_help', {
+          'tool': unregister,
+        }))['tool']['annotations']['destructiveHint'],
+        true,
+      );
+      for (final rejected in [
+        {...shared, 'targetId': 'stale-target'},
+        {...shared, 'namespaceUid': 'replacement-uid'},
+        {...shared, 'namespace': 'other-name'},
+      ]) {
+        expect(
+          (await query(unregister, rejected))['error']['code'],
+          'CONFLICT',
+        );
+      }
+      expect(
+        (await query(register, {
+          ...shared,
+          'namespaceUid': 'replacement-uid',
+        }))['namespace']['uid'],
+        'replacement-uid',
+      );
+      expect((await query(unregister, shared))['namespaceUid'], 'shared-uid');
+      expect(await reopenedSharedOwnership(), KubernetesOwnershipKind.public);
+      expect((await query(unregister, shared))['error']['code'], 'CONFLICT');
+      cluster.namespaces.remove('shared');
+      expect(
+        (await query(unregister, {
+          ...shared,
+          'namespaceUid': 'replacement-uid',
+        }))['namespaceUid'],
+        'replacement-uid',
+      );
+      expect(await storage.readAsString(), beforeRegister);
+
+      await prepareService('race');
+      final registerRace = query(register, {
+        ...shared,
+        'namespace': 'race',
+        'namespaceUid': 'race-uid',
+      });
+      await cluster.registrationReadStarted.future;
+      final openedForStart = sessionOpened = Completer<void>();
+      final startRace = query(startTool, realStart);
+      try {
+        await openedForStart.future.timeout(const Duration(seconds: 5));
+        expect(cluster.namespaceReads, 1);
+      } finally {
+        sessionOpened = null;
+        cluster.releaseRegistrationRead.complete();
+      }
+      expect(
+        (await registerRace)['namespace']['ownership']['category'],
+        'public',
+      );
+      expect((await startRace)['error']['code'], 'CONFLICT');
+      final raceIdentity = {
+        ...shared,
+        'namespace': 'race',
+        'namespaceUid': 'race-uid',
+      };
+      final removals = await Future.wait([
+        query(unregister, raceIdentity),
+        query(unregister, raceIdentity),
+      ]);
+      expect(
+        removals.map(
+          (result) => result['namespaceUid'] ?? result['error']['code'],
+        ),
+        unorderedEquals(['race-uid', 'CONFLICT']),
+      );
+      expect(await storage.readAsString(), beforeRegister);
+      expect(cluster.writes, 0);
+
+      cluster.namespace('shared', 'shared-uid');
+      expect(await query(register, shared), registered);
+      cluster.targetId = 'new-cluster';
+      final replacement = {...shared, 'targetId': 'new-cluster'};
+      expect(
+        (await query(register, replacement))['namespace']['uid'],
+        'shared-uid',
+      );
+      expect((await query(unregister, shared))['error']['code'], 'CONFLICT');
+      final beforeStale = await storage.readAsString();
+      const damagedRegistry = '{"version":6, "damaged-marker":';
+      await storage.writeAsString(damagedRegistry);
+      try {
+        final normalError = (await query(unregister, replacement))['error'];
+        expect(normalError['code'], 'RUNTIME_UNAVAILABLE');
+        expect(await storage.readAsString(), damagedRegistry);
+        final opensAfterNormal = targetOpens;
+        final staleError = (await query(unregister, {
+          ...replacement,
+          'stale': true,
+        }))['error'];
+        expect(targetOpens, opensAfterNormal);
+        expect(await storage.readAsString(), damagedRegistry);
+        expect(staleError, normalError);
+      } finally {
+        await storage.writeAsString(beforeStale);
+      }
+      unavailable = true;
+      final beforeOpens = targetOpens;
+      for (final mismatched in [
+        {...shared, 'targetId': 'missing-target'},
+        {...shared, 'namespaceUid': 'missing-uid'},
+        {...shared, 'namespace': 'missing-name'},
+      ]) {
+        final result = await query(unregister, {...mismatched, 'stale': true});
+        expect(result['error']['code'], 'CONFLICT');
+      }
+      expect(await storage.readAsString(), beforeStale);
+      final staleArgs = {...shared, 'stale': true};
+      final staleAttempts = await Future.wait([
+        query(unregister, staleArgs),
+        query(unregister, staleArgs),
+      ]);
+      final stale = staleAttempts.singleWhere(
+        (result) => result['target'] != null,
+      );
+      expect(stale['target'], {'id': 'cluster-uid'});
+      expect(stale['namespaceUid'], 'shared-uid');
+      expect(
+        staleAttempts.singleWhere(
+          (result) => result['error'] != null,
+        )['error']['code'],
+        'CONFLICT',
+      );
+      expect(targetOpens, beforeOpens);
+      unavailable = false;
+      expect(await reopenedSharedOwnership(), KubernetesOwnershipKind.public);
+      expect(
+        (await query(unregister, replacement))['namespaceUid'],
+        'shared-uid',
+      );
+      expect(await storage.readAsString(), beforeRegister);
+      expect(cluster.writes, 0);
     },
   );
 

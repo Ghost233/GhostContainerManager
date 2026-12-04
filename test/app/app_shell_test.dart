@@ -10,6 +10,7 @@ import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/features/containers/containers_page.dart';
 import 'package:ghost_container_manager/features/images/images_page.dart';
+import 'package:ghost_container_manager/features/kubernetes/kubernetes_inventory_browser.dart';
 import 'package:ghost_container_manager/features/settings/settings_page.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
@@ -181,6 +182,44 @@ Future<void> _pumpApp(
 }
 
 void main() {
+  testWidgets('Kubernetes toolbar icon actions have accessible names', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final fixture = KubernetesFixture();
+    await _pumpApp(
+      tester,
+      FakeContainerBridge(),
+      kubernetesService: fixture.service,
+    );
+    await tester.tap(find.text('Kubernetes'));
+    await tester.pumpAndSettle();
+    expect(tester.getSemantics(find.byTooltip('刷新')).label, contains('刷新'));
+    expect(tester.getSemantics(find.byTooltip('联测组')).label, contains('联测组'));
+    semantics.dispose();
+  });
+
+  testWidgets('Kubernetes search leads to namespace keyboard actions', (
+    tester,
+  ) async {
+    final fixture = KubernetesFixture();
+    await _pumpApp(
+      tester,
+      FakeContainerBridge(),
+      kubernetesService: fixture.service,
+    );
+    await tester.tap(find.text('Kubernetes'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'workspace');
+    await tester.pumpAndSettle();
+    expect(find.text('web-pod'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    expect(find.text('web-pod'), findsNothing);
+  });
+
   testWidgets('Kubernetes shows Deployment readiness independently of Pods', (
     tester,
   ) async {
@@ -436,6 +475,77 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final textScale in [1.0, 2.0]) {
+    testWidgets(
+      'Kubernetes search keeps keyboard traversal at ${textScale * 100}%',
+      (tester) async {
+        tester.view.physicalSize = const Size(800, 632);
+        tester.view.devicePixelRatio = 1;
+        tester.platformDispatcher.textScaleFactorTestValue = textScale;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        await _pumpApp(
+          tester,
+          FakeContainerBridge(),
+          kubernetesService: KubernetesFixture().service,
+        );
+        await tester.tap(find.text('Kubernetes'));
+        await tester.pumpAndSettle();
+        final search = find.widgetWithText(TextField, '搜索名称或命名空间');
+        final editable = tester.widget<EditableText>(
+          find.descendant(of: search, matching: find.byType(EditableText)),
+        );
+        final namespace = find.byKey(
+          const ValueKey('namespace-kube-system-uid'),
+        );
+        final focusManager = FocusManager.instance;
+        await tester.enterText(search, 'kube-system');
+        await tester.pumpAndSettle();
+        expect(focusManager.primaryFocus, same(editable.focusNode));
+        expect(namespace, findsOneWidget);
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+        final focusedTile = focusManager.primaryFocus?.context
+            ?.findAncestorWidgetOfExactType<ListTile>();
+        expect(
+          focusedTile,
+          same(tester.widget<ListTile>(namespace)),
+          reason: 'Tab targeted ${focusedTile?.title}',
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: namespace,
+            matching: find.byIcon(Icons.chevron_right),
+          ),
+          findsOneWidget,
+        );
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pumpAndSettle();
+        expect(focusManager.primaryFocus, same(editable.focusNode));
+
+        await tester.enterText(search, 'no-matching-namespace');
+        await tester.pumpAndSettle();
+        expect(find.text('没有匹配的资源'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+        expect(focusManager.primaryFocus, isNotNull);
+        expect(
+          focusManager.primaryFocus?.context
+              ?.findAncestorWidgetOfExactType<KubernetesInventoryBrowser>(),
+          isNull,
+        );
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.macOS}),
+    );
+  }
 
   testWidgets('Kubernetes refresh preserves the resource search', (
     tester,

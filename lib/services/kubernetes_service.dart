@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -220,6 +221,112 @@ class KubernetesService {
     'kube-public',
     'kube-node-lease',
   };
+
+  Future<({KubernetesTarget target, KubernetesNamespace namespace})>
+  registerPublicNamespace({
+    required String targetId,
+    required String namespace,
+    required String namespaceUid,
+  }) async {
+    final registry = directoryRegistry;
+    if (registry == null) throw _writeUnavailable;
+    _checkNamespaceName(namespace);
+    if (_systemNamespaces.contains(namespace)) {
+      throw const GcmException(GcmErrorCode.conflict, '系统命名空间不可登记为公共区。');
+    }
+    return _read((session) async {
+      if (targetId != session.target.id) throw _targetChanged;
+      return registry.withKubernetesNamespaceLock(
+        targetId,
+        namespace,
+        () async {
+          Future<void> verifyIdentity(KubernetesReadSession observed) async {
+            if (observed.target.id != targetId) throw _targetChanged;
+            final raw = await _getIfPresent(
+              observed,
+              '/api/v1/namespaces/$namespace',
+            );
+            if (raw == null) throw _namespaceChanged;
+            final metadata = _object(raw['metadata']);
+            if (metadata['name'] != namespace ||
+                metadata['uid'] != namespaceUid) {
+              throw _namespaceChanged;
+            }
+            final status = _object(raw['status'] ?? const <String, dynamic>{});
+            if (status['phase'] != 'Active' ||
+                metadata['deletionTimestamp'] != null) {
+              throw const GcmException(
+                GcmErrorCode.conflict,
+                'Kubernetes 命名空间当前不可登记。',
+              );
+            }
+          }
+
+          await verifyIdentity(session);
+          await registry.registerKubernetesPublicNamespace(
+            targetId,
+            namespaceUid,
+            namespace,
+            verify: () => _read(verifyIdentity),
+          );
+          return (
+            target: session.target,
+            namespace: KubernetesNamespace(
+              namespace,
+              namespaceUid,
+              'Active',
+              const KubernetesOwnership.public(),
+            ),
+          );
+        },
+      );
+    });
+  }
+
+  Future<KubernetesTarget?> unregisterPublicNamespace({
+    required String targetId,
+    required String namespace,
+    required String namespaceUid,
+    bool stale = false,
+  }) async {
+    final registry = directoryRegistry;
+    if (registry == null) throw _writeUnavailable;
+    _checkNamespaceName(namespace);
+    Future<void> removeRecord() async {
+      try {
+        await registry.unregisterKubernetesPublicNamespace(
+          targetId,
+          namespaceUid,
+          namespace,
+        );
+      } on FormatException {
+        throw const GcmException(
+          GcmErrorCode.runtimeUnavailable,
+          '无法识别本机 Kubernetes 归属记录。',
+        );
+      }
+    }
+
+    try {
+      return await registry.withKubernetesNamespaceLock<KubernetesTarget?>(
+        targetId,
+        namespace,
+        () async {
+          if (stale) {
+            await removeRecord();
+            return null;
+          }
+          return _read((session) async {
+            if (targetId != session.target.id) throw _targetChanged;
+            await removeRecord();
+            return session.target;
+          });
+        },
+      );
+    } on FileSystemException {
+      throw _registryUnavailable;
+    }
+  }
 
   Future<
     ({
@@ -528,6 +635,10 @@ class KubernetesService {
     GcmErrorCode.runtimeUnavailable,
     '当前本机 Kubernetes 写入不可用。',
   );
+  static const _registryUnavailable = GcmException(
+    GcmErrorCode.runtimeUnavailable,
+    '无法访问本机 Kubernetes 归属记录。',
+  );
 
   static void _checkNamespaceName(String namespace) {
     if (!_namespaceName.hasMatch(namespace)) {
@@ -551,10 +662,7 @@ class KubernetesService {
         '本机 Kubernetes 返回了无法识别的资源数据。',
       );
     } on FileSystemException {
-      throw const GcmException(
-        GcmErrorCode.runtimeUnavailable,
-        '无法访问本机 Kubernetes 归属记录。',
-      );
+      throw _registryUnavailable;
     } finally {
       session.close();
     }
@@ -572,15 +680,24 @@ class KubernetesService {
     );
     final ownership = _systemNamespaces.contains(name)
         ? const KubernetesOwnership._(KubernetesOwnershipKind.system)
-        : await _lookup(session.target.id, uid);
+        : await _lookup(session.target.id, uid, name);
     return KubernetesNamespace(name, uid, phase, ownership);
   }
 
-  Future<KubernetesOwnership> _lookup(String targetId, String uid) async {
-    final owner = await directoryRegistry?.kubernetesNamespaceOwner(
+  Future<KubernetesOwnership> _lookup(
+    String targetId,
+    String uid,
+    String name,
+  ) async {
+    final recorded = await directoryRegistry?.kubernetesNamespaceOwnership(
       targetId,
       uid,
     );
+    if (recorded?.publicName case final publicName?) {
+      if (name != publicName) throw const FormatException();
+      return const KubernetesOwnership.public();
+    }
+    final owner = recorded?.workspace;
     if (owner != null) return KubernetesOwnership.workspace(owner);
     return await lookupOwnership?.call(targetId, uid) ??
         const KubernetesOwnership._(KubernetesOwnershipKind.unassociated);
@@ -604,7 +721,11 @@ class KubernetesService {
       ).query;
       final result = await session.get('$path?$query');
       items.addAll(_array(result['items']).map(_object));
-      token = _optionalText(_object(result['metadata'])['continue']);
+      final continuation = _object(result['metadata'])['continue'];
+      if (continuation != null && continuation is! String) {
+        throw const FormatException();
+      }
+      token = _optionalText(continuation);
       if (token != null && !tokens.add(token)) throw const FormatException();
     } while (token != null);
     return items;

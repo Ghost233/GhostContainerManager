@@ -39,11 +39,13 @@ spec:
       final containers = ContainerService(bridge: bridge);
       addTearDown(containers.dispose);
       final cluster = _Cluster();
-      Future<({McpClient client, Future<void> Function() close})> boot() async {
+      Future<({McpClient client, Future<void> Function() close})> boot({
+        Duration interval = const Duration(days: 1),
+      }) async {
         final kubernetes = KubernetesService(
           open: () async => cluster.open(),
           directoryRegistry: registry,
-          testObservationInterval: const Duration(days: 1),
+          testObservationInterval: interval,
         );
         final server = GcmMcpServer(
           systemService: SystemService(bridge: bridge),
@@ -163,7 +165,7 @@ spec:
 
       cluster.loseStopResponse = false;
       cluster.finishDuringStop = true;
-      final racing = await call('start', args);
+      final racing = await call('start', {...args, 'keep': true});
       final racingJob = racing['jobName'] as String;
       final raced = await call('cancel', {
         'directory': query['directory'],
@@ -184,6 +186,249 @@ spec:
       expect(keptStatus['pods'], hasLength(1));
       expect((await call('logs', keptQuery))['logs'], 'fixture logs');
       expect(cluster.jobs, contains(keptJob));
+
+      final help = await app.client.callTool(
+        CallToolRequest(
+          name: 'gcm_help',
+          arguments: {'tool': 'kubernetes_workspace_test_start'},
+        ),
+      );
+      expect(help.isError, isNot(true));
+      expect(
+        help.structuredContent?['tool']['name'],
+        'kubernetes_workspace_test_start',
+      );
+      final singleJob = await manifest.readAsString();
+      const settings = '  parallelism: 1\n  completions: 2';
+      for (final unsupported in [
+        '  parallelism: 2',
+        '  completionMode: Indexed\n  completions: 2',
+        '  completions: 0',
+      ]) {
+        await manifest.writeAsString(
+          singleJob.replaceFirst('spec:', 'spec:\n$unsupported'),
+        );
+        final rejected = await call('start', args, error: 'NonIndexed');
+        expect(rejected['error']['code'], 'INVALID_ARGUMENT');
+      }
+      await manifest.writeAsString(
+        singleJob.replaceFirst('spec:', 'spec:\n$settings'),
+      );
+      final sequential = await call('start', args);
+      final sequentialName = sequential['jobName'] as String;
+      final sequentialQuery = {
+        'directory': args['directory'],
+        'runId': sequential['id'],
+      };
+      cluster.finishWithPod(
+        sequentialName,
+        failed: false,
+        podName: 'first-success',
+      );
+      cluster.finishWithPod(
+        sequentialName,
+        failed: true,
+        podName: 'failed-attempt',
+      );
+      cluster.jobs[sequentialName]!['status'] = {
+        'active': 1,
+        'succeeded': 1,
+        'failed': 1,
+      };
+      expect((await call('status', sequentialQuery))['state'], 'running');
+      await call('logs', sequentialQuery, error: '请指定');
+      cluster.finishWithPod(
+        sequentialName,
+        failed: false,
+        podName: 'second-success',
+      );
+      final native =
+          cluster.jobs[sequentialName]!['status'] as Map<String, dynamic>;
+      native['succeeded'] = 2;
+      final complete = await call('status', sequentialQuery);
+      expect(complete['state'], 'succeeded');
+      expect(complete['finalPod'], isNull);
+      expect(complete['reason'], contains('请按 Pod 查看日志'));
+      expect(complete['executed'], isTrue);
+      expect(
+        (complete['pods'] as List).map((pod) => pod['uid']),
+        unorderedEquals(['first-success', 'failed-attempt', 'second-success']),
+      );
+      await call('logs', sequentialQuery, error: '请指定');
+      for (final uid in ['first-success', 'second-success']) {
+        final log = await call('logs', {...sequentialQuery, 'podUid': uid});
+        expect(log['pod']['uid'], uid);
+      }
+
+      final allSuccess = await call('start', args);
+      final allSuccessName = allSuccess['jobName'] as String;
+      final allSuccessQuery = {
+        'directory': args['directory'],
+        'runId': allSuccess['id'],
+      };
+      cluster.finishWithPod(
+        allSuccessName,
+        failed: false,
+        podName: 'success-a',
+      );
+      cluster.finishWithPod(
+        allSuccessName,
+        failed: false,
+        podName: 'success-b',
+      );
+      cluster.jobs[allSuccessName]!['status']['succeeded'] = 2;
+      final hidden = cluster.pods.remove('success-b')!;
+      final partial = await call('status', allSuccessQuery);
+      expect(partial['state'], 'succeeded');
+      expect(partial['finalPod'], isNull);
+      expect(partial['pods'], [containsPair('uid', 'success-a')]);
+      await call('logs', allSuccessQuery, error: '请指定');
+      cluster.pods['success-b'] = hidden;
+      final observed = await call('status', allSuccessQuery);
+      expect(observed['finalPod'], isNull);
+      expect(observed['pods'], hasLength(2));
+      expect(observed['executed'], isTrue);
+
+      final retained = await call('start', {...args, 'keep': true});
+      final retainedName = retained['jobName'] as String;
+      cluster.finishWithPod(
+        retainedName,
+        failed: false,
+        podName: 'retained-success',
+      );
+      cluster.finishWithPod(
+        retainedName,
+        failed: true,
+        podName: 'retained-failure',
+      );
+      cluster.jobs[retainedName]!['status'] = {
+        'active': 1,
+        'succeeded': 1,
+        'failed': 1,
+      };
+      final retainedQuery = {
+        'directory': args['directory'],
+        'runId': retained['id'],
+      };
+      final cancelledMulti = await call('cancel', retainedQuery);
+      expect(cancelledMulti['state'], 'cancelled');
+      expect(cancelledMulti['cleanupState'], 'protected');
+      expect(cancelledMulti['pods'], hasLength(2));
+      await call('logs', retainedQuery, error: '请指定');
+      final retainedLog = await call('logs', {
+        ...retainedQuery,
+        'podUid': 'retained-success',
+      });
+      expect(retainedLog['pod']['uid'], 'retained-success');
+
+      cluster.pods.remove('retained-failure');
+      await call('logs', retainedQuery, error: '请指定');
+      await app.close();
+      app = await boot();
+      final one = await call('start', {...args, 'keep': true});
+      final oneJob = one['jobName'] as String;
+      cluster.finishWithPod(oneJob, failed: false, podName: 'one-kept');
+      cluster.jobs[oneJob]!['status'] = {'active': 1, 'succeeded': 1};
+      final oneQuery = {'directory': args['directory'], 'runId': one['id']};
+      expect((await call('cancel', oneQuery))['pods'], hasLength(1));
+      await call('logs', oneQuery, error: '请指定');
+      expect(
+        (await call('logs', {...oneQuery, 'podUid': 'one-kept'}))['pod']['uid'],
+        'one-kept',
+      );
+      await app.close();
+      app = await boot(interval: const Duration(milliseconds: 25));
+      await manifest.writeAsString(singleJob);
+      final successor = await call('start', args);
+      final successorName = successor['jobName'] as String;
+      final successorQuery = {
+        'directory': args['directory'],
+        'runId': successor['id'],
+      };
+      expect((await call('status', successorQuery))['state'], 'running');
+      expect(cluster.jobs, contains(sequentialName));
+      cluster.pods['success-b']!['metadata']['uid'] = 'replacement-uid';
+      cluster.finishWithPod(successorName, failed: false);
+      cluster.loseDeleteFor = 'first-success';
+      for (var i = 0; i < 140 && cluster.loseDeleteFor != null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      expect(cluster.loseDeleteFor, isNull);
+      expect(cluster.pods, contains('second-success'));
+      cluster.unavailableJob = sequentialName;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      cluster.unavailableJob = null;
+      cluster.malformedJob = sequentialName;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(
+        (await call('status', successorQuery))['cleanup'],
+        contains(
+          allOf(
+            containsPair('runId', sequential['id']),
+            containsPair('state', 'accepted'),
+          ),
+        ),
+      );
+      await app.close();
+      await registry.withKubernetesWorkspaceLock(
+        await registry.canonicalPath(directory.absolute.path),
+        () async {},
+      );
+      cluster.malformedJob = null;
+      app = await boot(interval: const Duration(milliseconds: 25));
+      await call('status', successorQuery);
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(cluster.pods, contains('second-success'));
+
+      Future<void> waitForJobRemoval(String name) async {
+        for (var i = 0; i < 140 && cluster.jobs.containsKey(name); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+        }
+        expect(cluster.jobs, isNot(contains(name)));
+      }
+
+      await manifest.writeAsString(
+        singleJob.replaceFirst('spec:', 'spec:\n$settings'),
+      );
+      final newer = await call('start', args);
+      final newerName = newer['jobName'] as String;
+      final newerQuery = {'directory': args['directory'], 'runId': newer['id']};
+      expect((await call('status', newerQuery))['state'], 'running');
+      expect(cluster.jobs, contains(successorName));
+      cluster.finishWithPod(newerName, failed: false, podName: 'new-a');
+      cluster.jobs[newerName]!['status']['succeeded'] = 2;
+      expect((await call('status', newerQuery))['state'], 'succeeded');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(cluster.jobs, contains(successorName));
+      cluster.finishWithPod(newerName, failed: false, podName: 'new-b');
+      cluster.jobs[newerName]!['status']['succeeded'] = 2;
+      expect(cluster.jobs, contains(allSuccessName));
+      cluster.jobs.remove(allSuccessName);
+      cluster.pods['success-a']!['metadata'].remove('ownerReferences');
+      await waitForJobRemoval(sequentialName);
+      expect(cluster.pods.keys, isNot(contains('first-success')));
+      expect(cluster.pods.keys, isNot(contains('second-success')));
+      expect(cluster.pods.keys, isNot(contains('failed-attempt')));
+      expect(cluster.pods['success-b']!['metadata']['uid'], 'replacement-uid');
+      expect(cluster.jobs, contains(retainedName));
+
+      await waitForJobRemoval(successorName);
+      expect(cluster.jobs, contains(racingJob));
+      expect(cluster.pods, contains('success-a'));
+      expect(
+        (await call('status', newerQuery))['cleanup'],
+        contains(
+          allOf(
+            containsPair('runId', allSuccess['id']),
+            containsPair('state', 'protected'),
+          ),
+        ),
+      );
+      await app.close();
+      await registry.withKubernetesWorkspaceLock(
+        await registry.canonicalPath(directory.absolute.path),
+        () async {},
+      );
     },
   );
 
@@ -197,7 +442,7 @@ spec:
           .writeAsString('''
 apiVersion: batch/v1
 kind: Job
-metadata: {name: check, namespace: workspace}
+metadata: {name: check}
 spec:
   template:
     spec:
@@ -255,6 +500,9 @@ spec:
         final kubernetes = KubernetesService(
           open: () async => cluster.open(),
           directoryRegistry: DirectoryRegistry(registryFile),
+          lookupOwnership: (_, uid) async => uid == cluster.publicNamespaceUid
+              ? const KubernetesOwnership.public()
+              : null,
           testObservationInterval: const Duration(milliseconds: 250),
         );
         final server = GcmMcpServer(
@@ -310,17 +558,47 @@ spec:
       }
 
       final firstApp = await boot();
+      final help = await firstApp.client.callTool(
+        CallToolRequest(name: 'gcm_help', arguments: {'tool': start}),
+      );
+      expect(help.isError, isNot(true));
+      expect(help.structuredContent?['tool']['name'], start);
+      cluster.defaultNamespace = 'kube-system';
+      await call(firstApp.client, start, args, error: '系统或公共区');
+      cluster.defaultNamespace = 'workspace';
+      cluster.namespaceUid = cluster.publicNamespaceUid;
+      await call(firstApp.client, start, args, error: '系统或公共区');
+      cluster.namespaceUid = 'namespace-uid';
+      await call(firstApp.client, start, {
+        ...args,
+        'namespaceUid': 'stale-namespace-uid',
+      }, error: '命名空间已变更');
+      cluster.namespaceMissing = true;
+      await call(firstApp.client, start, args, error: '既有命名空间');
+      cluster.namespaceMissing = false;
+      expect(cluster.posts, 0);
+      expect(await registryFile.exists(), isFalse);
       cluster.losePostResponse = true;
       final first = await call(firstApp.client, start, args);
+      expect(first['namespace'], 'workspace');
+      expect(first['namespaceUid'], 'namespace-uid');
       expect(first['state'], 'submissionUnknown');
       expect(first['jobUid'], isNull);
       final firstJob = first['jobName'] as String;
+      final other = await directory.createTemp('other-workspace-');
+      final otherManifest = await manifest.copy('${other.path}/job.yaml');
+      await call(firstApp.client, start, {
+        'directory': other.absolute.path,
+        'file': otherManifest.absolute.path,
+      }, error: '已归属其他工作区');
+      expect(cluster.posts, 1);
       await firstApp.close();
+      final opensBeforeRestart = cluster.opens;
 
       final secondApp = await boot();
       expect(
         cluster.opens,
-        1,
+        opensBeforeRestart,
         reason: "boot must leave native resources alone",
       );
       expect(cluster.jobs.keys, [firstJob]);
@@ -362,9 +640,33 @@ spec:
       metadata['uid'] = 'replacement-uid';
       await call(secondApp.client, start, args, error: '状态暂无法确认');
       metadata['uid'] = 'job-1';
+      final beforePublic = jsonDecode(await registryFile.readAsString()) as Map;
       cluster.namespaceUid = 'replacement-namespace';
+      final publicReplacement = await call(
+        secondApp.client,
+        'kubernetes_namespace_register_public',
+        {
+          'targetId': cluster.targetId,
+          'namespace': 'workspace',
+          'namespaceUid': cluster.namespaceUid,
+        },
+      );
+      expect(publicReplacement['namespace']['ownership']['category'], 'public');
       await call(secondApp.client, start, args, error: '状态暂无法确认');
+      expect(cluster.jobs.keys, [firstJob]);
       cluster.namespaceUid = 'namespace-uid';
+      await call(secondApp.client, 'kubernetes_namespace_unregister_public', {
+        'targetId': cluster.targetId,
+        'namespace': 'workspace',
+        'namespaceUid': 'replacement-namespace',
+      });
+      final afterPublic = jsonDecode(await registryFile.readAsString()) as Map;
+      expect(afterPublic['version'], 4);
+      expect(afterPublic['kubernetes'], beforePublic['kubernetes']);
+      expect(
+        afterPublic['kubernetesTestRuns'],
+        beforePublic['kubernetesTestRuns'],
+      );
       cluster.targetId = 'replacement-target';
       await call(secondApp.client, start, args, error: '状态暂无法确认');
       cluster.targetId = 'fixture-target';
@@ -597,6 +899,66 @@ spec:
       expect(cluster.pods, contains('pod-job-8'));
       expect(cluster.services, hasLength(1));
 
+      final originalManifest = await manifest.readAsString();
+      await manifest.writeAsString(
+        originalManifest.replaceFirst('spec:', 'spec:\n  completions: 2'),
+      );
+      final failedStart = await call(thirdApp.client, start, args);
+      final failedStartName = failedStart['jobName'] as String;
+      final failedStartQuery = {
+        'directory': args['directory'],
+        'runId': failedStart['id'],
+      };
+      cluster.finishWithPod(
+        failedStartName,
+        failed: true,
+        podName: 'multi-start-error',
+      );
+      cluster.pods['multi-start-error']!['status']['containerStatuses'] = [
+        {
+          'name': 'check',
+          'restartCount': 0,
+          'state': {
+            'terminated': {'reason': 'StartError', 'exitCode': 128},
+          },
+        },
+      ];
+      Map<String, dynamic> failedStartStatus = {};
+      for (var i = 0; i < 100; i++) {
+        failedStartStatus = await call(
+          thirdApp.client,
+          status,
+          failedStartQuery,
+        );
+        if (failedStartStatus['cleanupState'] == 'gone') break;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      expect(failedStartStatus['state'], 'startupFailed');
+      expect(failedStartStatus['cleanupState'], 'gone');
+      expect(cluster.jobs, contains(referencedJob));
+      expect(cluster.pods, isNot(contains('multi-start-error')));
+      final executedFailure = await call(thirdApp.client, start, args);
+      final executedName = executedFailure['jobName'] as String;
+      cluster.finishWithPod(
+        executedName,
+        failed: false,
+        podName: 'multi-success',
+      );
+      cluster.finishWithPod(
+        executedName,
+        failed: true,
+        podName: 'multi-failure',
+      );
+      cluster.jobs[executedName]!['status']['succeeded'] = 1;
+      final observedFailure = await call(thirdApp.client, status, {
+        'directory': args['directory'],
+        'runId': executedFailure['id'],
+      });
+      expect(observedFailure['state'], 'failed');
+      expect(observedFailure['executed'], isTrue);
+      expect(cluster.pods, contains('multi-failure'));
+      await manifest.writeAsString(originalManifest);
+
       await thirdApp.close();
       final fourthApp = await boot();
       final historical = await call(fourthApp.client, status, startupQuery);
@@ -650,6 +1012,9 @@ class _Cluster
   final pods = <String, Map<String, dynamic>>{};
   final services = <Map<String, dynamic>>[];
   String? deferDeletion;
+  String? loseDeleteFor;
+  String? unavailableJob;
+  String? malformedJob;
   bool loseStopResponse = false;
   bool finishDuringStop = false;
   int stopRequests = 0;
@@ -723,6 +1088,8 @@ class _Cluster
   GcmException? jobReadError;
   String targetId = 'fixture-target';
   String namespaceUid = 'namespace-uid';
+  final publicNamespaceUid = 'public-namespace-uid';
+  bool namespaceMissing = false;
   int opens = 0;
   int posts = 0;
 
@@ -740,12 +1107,14 @@ class _Cluster
   );
 
   @override
-  String get defaultNamespace => 'workspace';
+  String defaultNamespace = 'workspace';
 
   @override
   Future<Map<String, dynamic>> get(String path) async {
     final uri = Uri.parse(path);
     return switch (uri.path) {
+      '/api/v1/namespaces/workspace' when namespaceMissing =>
+        throw const GcmException(GcmErrorCode.notFound, 'missing namespace'),
       '/api/v1/namespaces/workspace' => {
         'metadata': {'name': 'workspace', 'uid': namespaceUid},
         'status': {'phase': 'Active'},
@@ -762,7 +1131,14 @@ class _Cluster
         'items': services,
       },
       _ when uri.path.startsWith('/apis/batch/v1/namespaces/workspace/jobs/') =>
-        jobReadError != null
+        uri.pathSegments.last == malformedJob
+            ? throw const FormatException('truncated Job response')
+            : uri.pathSegments.last == unavailableJob
+            ? throw const GcmException(
+                GcmErrorCode.runtimeUnavailable,
+                'fixture HTTP 503',
+              )
+            : jobReadError != null
             ? throw jobReadError!
             : jobs[uri.pathSegments.last] ??
                   (throw const GcmException(
@@ -843,6 +1219,10 @@ class _Cluster
       return;
     }
     objects.remove(name);
+    if (name == loseDeleteFor) {
+      loseDeleteFor = null;
+      throw _timeout;
+    }
   }
 
   @override

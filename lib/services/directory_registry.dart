@@ -270,6 +270,7 @@ class _RegistryData {
     this.kubernetes,
     this.testRuns,
     this.jointTests,
+    this.publicNamespaces,
   );
   final Map<String, List<String>> entries;
   final Map<String, CreationIntent> intents;
@@ -277,30 +278,36 @@ class _RegistryData {
   final Map<String, Map<String, String>> kubernetes;
   final Map<String, KubernetesTestRun> testRuns;
   final Map<String, JointTestGroup> jointTests;
+  final Map<String, Map<String, String>> publicNamespaces;
 
-  Map<String, Object> toJson() => {
-    'version': jointTests.isNotEmpty
-        ? 5
-        : testRuns.isNotEmpty
-        ? 4
-        : kubernetes.isNotEmpty
-        ? 3
-        : (retained.isEmpty ? 1 : 2),
-    'entries': entries,
-    'intents': intents.map((key, value) => MapEntry(key, value.toJson())),
-    if (retained.isNotEmpty || kubernetes.isNotEmpty || jointTests.isNotEmpty)
-      'retained': retained.map((key, value) => MapEntry(key, value.toJson())),
-    if (kubernetes.isNotEmpty || jointTests.isNotEmpty)
-      'kubernetes': kubernetes,
-    if (testRuns.isNotEmpty || jointTests.isNotEmpty)
-      'kubernetesTestRuns': testRuns.map(
-        (id, run) => MapEntry(id, run.toJson()),
-      ),
-    if (jointTests.isNotEmpty)
-      'kubernetesJointTests': jointTests.map(
-        (name, group) => MapEntry(name, group.toJson()),
-      ),
-  };
+  int get _version {
+    if (publicNamespaces.isNotEmpty) return 6;
+    if (jointTests.isNotEmpty) return 5;
+    if (testRuns.isNotEmpty) return 4;
+    if (kubernetes.isNotEmpty) return 3;
+    return retained.isEmpty ? 1 : 2;
+  }
+
+  Map<String, Object> toJson() {
+    final version = _version;
+    return {
+      'version': version,
+      'entries': entries,
+      'intents': intents.map((key, value) => MapEntry(key, value.toJson())),
+      if (version >= 2)
+        'retained': retained.map((key, value) => MapEntry(key, value.toJson())),
+      if (version >= 3) 'kubernetes': kubernetes,
+      if (version >= 4)
+        'kubernetesTestRuns': testRuns.map(
+          (id, run) => MapEntry(id, run.toJson()),
+        ),
+      if (version >= 5)
+        'kubernetesJointTests': jointTests.map(
+          (name, group) => MapEntry(name, group.toJson()),
+        ),
+      if (version >= 6) 'kubernetesPublicNamespaces': publicNamespaces,
+    };
+  }
 }
 
 // jsonDecode validates syntax first but discards repeated keys. Compare decoded
@@ -369,7 +376,7 @@ class DirectoryRegistry {
       if (error.osError?.errorCode == 2 &&
           await FileSystemEntity.type(storage.path, followLinks: false) ==
               FileSystemEntityType.notFound) {
-        return _RegistryData({}, {}, {}, {}, {}, {});
+        return _RegistryData({}, {}, {}, {}, {}, {}, {});
       }
       rethrow;
     }
@@ -384,10 +391,11 @@ class DirectoryRegistry {
     var kubernetes = <String, Map<String, String>>{};
     var testRuns = <String, KubernetesTestRun>{};
     var jointTests = <String, JointTestGroup>{};
+    var publicNamespaces = <String, Map<String, String>>{};
     if (data.containsKey('version')) {
       final version = data['version'];
       if (version is! int ||
-          (version < 1 || version > 5) ||
+          (version < 1 || version > 6) ||
           data.length != version + 2 ||
           (version >= 2 && data['retained'] is! Map<String, dynamic>) ||
           data['entries'] is! Map<String, dynamic> ||
@@ -445,6 +453,31 @@ class DirectoryRegistry {
           (name, group) => MapEntry(name, JointTestGroup.fromJson(name, group)),
         );
       }
+      if (version >= 6) {
+        final raw = data['kubernetesPublicNamespaces'];
+        if (raw is! Map<String, dynamic>) {
+          throw const FormatException('Invalid Kubernetes public registry');
+        }
+        publicNamespaces = raw.map((targetId, namespaces) {
+          if (targetId.isEmpty || namespaces is! Map<String, dynamic>) {
+            throw const FormatException('Invalid Kubernetes target identity');
+          }
+          return MapEntry(
+            targetId,
+            namespaces.map((uid, name) {
+              if (uid.isEmpty ||
+                  name is! String ||
+                  name.isEmpty ||
+                  kubernetes[targetId]?.containsKey(uid) == true) {
+                throw const FormatException(
+                  'Invalid Kubernetes public namespace',
+                );
+              }
+              return MapEntry(uid, name);
+            }),
+          );
+        });
+      }
     } else {
       rawEntries = data;
       rawIntents = {};
@@ -498,6 +531,7 @@ class DirectoryRegistry {
       kubernetes,
       testRuns,
       jointTests,
+      publicNamespaces,
     );
   }
 
@@ -573,7 +607,102 @@ class DirectoryRegistry {
   }
 
   Future<String?> kubernetesNamespaceOwner(String targetId, String uid) async =>
-      (await _read()).kubernetes[targetId]?[uid];
+      (await kubernetesNamespaceOwnership(targetId, uid)).workspace;
+
+  Future<({String? workspace, String? publicName})>
+  kubernetesNamespaceOwnership(String targetId, String uid) async {
+    final data = await _read();
+    return (
+      workspace: data.kubernetes[targetId]?[uid],
+      publicName: data.publicNamespaces[targetId]?[uid],
+    );
+  }
+
+  Future<void> registerKubernetesPublicNamespace(
+    String targetId,
+    String uid,
+    String name, {
+    required Future<void> Function() verify,
+  }) => _locked('.lock', () async {
+    if (targetId.isEmpty || uid.isEmpty || name.isEmpty) {
+      throw const GcmException(GcmErrorCode.conflict, 'Kubernetes 归属身份已变更。');
+    }
+    final data = await _read();
+    if (data.kubernetes[targetId]?.containsKey(uid) == true) {
+      throw const GcmException(
+        GcmErrorCode.conflict,
+        '该 Kubernetes 命名空间已归属工作区。',
+      );
+    }
+    final namespaces = data.publicNamespaces.putIfAbsent(targetId, () => {});
+    final existing = namespaces[uid];
+    if (existing != null && existing != name) {
+      throw const GcmException(
+        GcmErrorCode.conflict,
+        'Kubernetes 公共区命名空间身份已变更。',
+      );
+    }
+    // Verify the live identity while both ownership locks are held and before
+    // publishing the registration or member classifications to readers.
+    await verify();
+    if (existing == name) return;
+    namespaces[uid] = name;
+    _reclassifyPublicNamespaceMembers(
+      data,
+      targetId,
+      uid,
+      name,
+      from: JointTestOwnership.unassociated,
+      to: JointTestOwnership.public,
+    );
+    await _write(data);
+  });
+
+  Future<void> unregisterKubernetesPublicNamespace(
+    String targetId,
+    String uid,
+    String name,
+  ) => _locked('.lock', () async {
+    final data = await _read();
+    final namespaces = data.publicNamespaces[targetId];
+    if (namespaces == null || namespaces[uid] != name) {
+      throw const GcmException(GcmErrorCode.conflict, '公共区登记与提供的命名空间身份不符。');
+    }
+    namespaces.remove(uid);
+    if (namespaces.isEmpty) data.publicNamespaces.remove(targetId);
+    _reclassifyPublicNamespaceMembers(
+      data,
+      targetId,
+      uid,
+      name,
+      from: JointTestOwnership.public,
+      to: JointTestOwnership.unassociated,
+    );
+    await _write(data);
+  });
+
+  static void _reclassifyPublicNamespaceMembers(
+    _RegistryData data,
+    String targetId,
+    String uid,
+    String namespace, {
+    required JointTestOwnership from,
+    required JointTestOwnership to,
+  }) {
+    for (final entry in data.jointTests.entries) {
+      final group = entry.value;
+      if (group.targetId != targetId) continue;
+      bool matches(JointTestMember member) =>
+          member.ownership == from &&
+          member.namespace == namespace &&
+          member.namespaceUid == uid;
+      if (!group.members.any(matches)) continue;
+      data.jointTests[entry.key] = JointTestGroup(group.name, targetId, [
+        for (final member in group.members)
+          matches(member) ? member.withOwnership(to) : member,
+      ]);
+    }
+  }
 
   Future<List<String>> kubernetesJointTestGroups() async =>
       (await _read()).jointTests.keys.toList()..sort();
@@ -698,6 +827,9 @@ class DirectoryRegistry {
     }
     await _locked('.lock', () async {
       final data = await _read();
+      if (data.publicNamespaces[targetId]?.containsKey(uid) == true) {
+        throw const GcmException(GcmErrorCode.conflict, '公共区命名空间不可登记为工作区。');
+      }
       final namespaces = data.kubernetes.putIfAbsent(targetId, () => {});
       final existing = namespaces[uid];
       if (existing != null && existing != identity) {

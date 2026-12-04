@@ -36,6 +36,47 @@ void registerKubernetesTools(
   );
   registerCatalogTool(
     registrar,
+    'kubernetes_namespace_register_public',
+    callback: (args, _) => guardToolCall(() async {
+      final result = await service.registerPublicNamespace(
+        targetId: args['targetId'] as String,
+        namespace: args['namespace'] as String,
+        namespaceUid: args['namespaceUid'] as String,
+      );
+      return (
+        data: <String, Object?>{
+          'target': result.target.toWire(),
+          'namespace': result.namespace.toWire(),
+        },
+        summary: '命名空间 ${result.namespace.name} 已登记为公共区。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_namespace_unregister_public',
+    callback: (args, _) => guardToolCall(() async {
+      final name = args['namespace'] as String;
+      final uid = args['namespaceUid'] as String;
+      final targetId = args['targetId'] as String;
+      final target = await service.unregisterPublicNamespace(
+        targetId: targetId,
+        namespace: name,
+        namespaceUid: uid,
+        stale: args['stale'] as bool? ?? false,
+      );
+      return (
+        data: <String, Object?>{
+          'target': target?.toWire() ?? {'id': targetId},
+          'namespace': name,
+          'namespaceUid': uid,
+        },
+        summary: '已解除命名空间 $name 的公共区登记。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
     'kubernetes_resource_list',
     callback: (args, _) => guardToolCall(() async {
       final result = await service.listResources(

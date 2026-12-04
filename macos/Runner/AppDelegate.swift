@@ -24,7 +24,8 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   override func applicationDidFinishLaunching(_ notification: Notification) {
-    super.applicationDidFinishLaunching(notification)
+    // FlutterAppDelegate forwards this notification through its registrar;
+    // it does not implement the optional NSApplicationDelegate callback.
     reopenSource = ApplicationInstance.observeReopen(lock: Self.instanceLock) { [weak self] in
       (self?.mainFlutterWindow as? MainFlutterWindow)?.showMainWindow()
     }
