@@ -31,6 +31,24 @@
 FLUTTER_MACOS_ARM64_ONLY=true "$GCM_FLUTTER_SDK/bin/flutter" build macos --release --no-pub
 ```
 
+### 本机 SwiftPM 沙箱兼容
+
+如果 macOS 外层沙箱拒绝 SwiftPM 清单的子沙箱，用 Home Repo 的 `with-flutter-xcode.sh` 包住原构建命令。把 `/path/to/HomeRepo` 替换为 Home Repo 的实际路径，并沿用已选定的 `GCM_FLUTTER_SDK`。兼容入口通过 PATH 提供给当次构建进程。
+
+```sh
+FLUTTER_MACOS_ARM64_ONLY=true \
+  bash "/path/to/HomeRepo/scripts/with-flutter-xcode.sh" \
+  "$GCM_FLUTTER_SDK/bin/flutter" build macos --release --no-pub
+```
+
+本地打包也可使用同一入口。在仓库根目录运行，沿用原有的打包参数。`FLUTTER_BIN` 未设置时，[打包脚本](../scripts/build-release.sh) 继续从 PATH 查找 `flutter`。
+
+```sh
+FLUTTER_BIN="$GCM_FLUTTER_SDK/bin/flutter" \
+  bash "/path/to/HomeRepo/scripts/with-flutter-xcode.sh" \
+  ./scripts/build-release.sh --output-dir .tooling/release-precheck
+```
+
 ## 准备与检查
 
 本机检查使用 macOS arm64 宿主机。应用的 Flutter 检查在宿主机执行；真实 Docker 验证使用独立 Compose 项目，测试完成后只清理该项目资源。
