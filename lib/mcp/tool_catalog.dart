@@ -1976,7 +1976,12 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'kubernetes_workspace_services_start',
     domain: 'kubernetes',
     title: 'Start Local Kubernetes Workspace Services',
-    description: '在已核实的本机 Kubernetes 目标中，为管理目录创建或复用其工作区命名空间，应用项目配置中的 Deployment 和 Service。返回实际目标、命名空间和本次应用的对象。',
+    description:
+        '在已核实的本机 Kubernetes 目标中，为管理目录创建或复用工作区命名空间，应用项目配置中的 Deployment 和 Service。'
+        '记录返回的目标、命名空间和对象。测试收尾时用 kubernetes_resource_list 核对本次服务，报告继续保留或待停止的服务。'
+        'Pending（如 ErrImageNeverPull）表示当前工作负载未就绪。只删除 Pod 会被控制器重建。'
+        '仅在确认 Deployment 归属、无后续依赖并获得授权后，通过项目的 Kubernetes 入口缩容。'
+        'GCM MCP 无专用停止工具，无法停用时按名称和原因报告待处理。',
     inputSchema: const JsonObject(
       properties: {
         'directory': JsonString(description: '绝对管理目录', minLength: 1),
@@ -2099,7 +2104,11 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'kubernetes_workspace_test_start',
     domain: 'kubernetes',
     title: 'Start Local Kubernetes Workspace Test',
-    description: '在工作区命名空间提交原生 Job。清单省略命名空间时使用当前 context 的有效命名空间；支持 NonIndexed、parallelism 为 1 的顺序多完成 Job。再次运行前核实上轮，并可能回收符合条件的旧测试 Job 和 Pod。上轮仍在运行或状态暂无法确认时拒绝提交。',
+    description:
+        '在工作区命名空间提交原生 Job。清单省略命名空间时使用当前 context 的有效命名空间。'
+        '支持 NonIndexed、parallelism 为 1 的顺序多完成 Job。再次运行前核实上轮，并可能回收符合条件的旧测试 Job 和 Pod。'
+        '上轮仍在运行或状态暂无法确认时拒绝提交。记录管理目录、目标、命名空间及返回的轮次 id。'
+        '成功、失败或取消后，用 kubernetes_workspace_test_status 按轮次核对结果和回收状态，再结束任务。',
     inputSchema: const JsonObject(
       properties: {
         'directory': JsonString(description: '绝对管理目录', minLength: 1),
@@ -2124,7 +2133,13 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'kubernetes_workspace_test_status',
     domain: 'kubernetes',
     title: 'Get Local Kubernetes Workspace Test Status',
-    description: '读取工作区测试轮次的 Job 状态和可确认归属的原生 Pod，唯一结果可确认时返回 finalPod，并将已核实的轮次身份和状态同步到本机记录。已确认的启动失败提供原因和本轮回收状态。省略轮次 ID 时查看最近一轮。',
+    description:
+        '读取工作区测试轮次的 Job 状态和可确认归属的原生 Pod，唯一结果可确认时返回 finalPod，并同步本机轮次记录。'
+        '已确认的启动失败提供原因和本轮回收状态。省略轮次 ID 时查看最近一轮。'
+        '收尾时用 kubernetes_workspace_test_logs 取所需日志。保留最近一轮结果和 keep 轮次。'
+        '同一工作区有替代轮次实际运行并结束后，GCM 才回收符合条件的旧结果。'
+        '按 cleanupState、cleanup 和 retryPodCleanup 报告仍在运行、已保留、确认已回收或待处理的资源。'
+        'accepted 和 deleting 仍在处理，gone 表示原对象已不存在。',
     inputSchema: const JsonObject(
       properties: {
         'directory': JsonString(description: '绝对管理目录', minLength: 1),

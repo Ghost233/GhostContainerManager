@@ -90,6 +90,13 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 
 当前轮次回收通过 `cleanupState` 反馈，旧轮通过 `cleanup` 反馈，同轮重试 Pod 通过 `retryPodCleanup` 反馈。`accepted` 表示 GCM 已接受处理，底层删除请求可能尚未发出或完成。`deleting` 表示对象仍在删除，`gone` 表示原对象已不存在。遇到暂时的 API 失败时，GCM 保留已接受的回收进度。应用重启和只读查询不会触发回收，同工作区再次执行测试时可以继续。`nodeResourceState: unverified` 表示节点容器及磁盘状态尚未核实。资源列表将证据不足的终态 Pod 标为 `testRecordState: pendingIdentification`，这些对象继续保留。
 
+### Agent 收尾
+
+1. 启动时记录管理目录、目标 ID、命名空间及其 UID、测试轮次 ID，以及本次应用的 Deployment 和 Service。
+2. 成功、失败或取消后，用 `kubernetes_workspace_test_status` 按轮次核对结果，用 `kubernetes_workspace_test_logs` 取得所需日志。用 `kubernetes_resource_list` 核对本次服务的状态。
+3. 为后续联测保留所需服务。`Pending`（例如 `ErrImageNeverPull`）按当前工作负载未就绪报告。确实不再需要的测试服务，先确认 Deployment 归属、依赖和停止授权，再经项目的 Kubernetes 入口缩容。GCM MCP 当前没有专用停止工具，删除单个受控 Pod 后 Kubernetes 会重新创建。保留公共服务、持久卷和归属不明的资源。
+4. 在任务结论中列出仍在运行、已保留、确认已回收和待处理的资源。对未能核实归属、状态或回收结果的资源注明名称和原因。
+
 ### 联测服务
 
 调用 `kubernetes_joint_test_bind` 时提供 `group`、已核实的 `targetId` 和 Service 名称 `service`。工作区成员还需提供 `directory` 和包含该 Service 的 `manifest`。既有共享依赖需提供 `namespace` 和 `namespaceUid`，其原有归属随成员展示。绑定写入 GCM 的本地成员记录。各工作区使用自己的项目配置和连接地址启动服务。

@@ -147,7 +147,28 @@ class GcmMcpServer {
             'cleanup plan for agent approval before deleting approved resources. '
             'Do not forcibly stop running old containers to replace them. '
             'Confirm with the user before calling tools whose catalog entry '
-            'has destructiveHint: true.',
+            'has destructiveHint: true.'
+            '\n\nFor local Kubernetes tests, record the workspace, target ID, '
+            'namespace name and UID, test round ID, and Deployments and '
+            'Services applied for the task. Before closing the task, including '
+            'after failure or cancellation, check the round with '
+            'kubernetes_workspace_test_status and check its services with '
+            'kubernetes_resource_list. Collect needed logs with '
+            'kubernetes_workspace_test_logs. Report what is still running, '
+            'retained, confirmed reclaimed, or awaiting action, with names and '
+            'reasons for anything you could not verify. '
+            'Keep the latest test result and any round marked keep. GCM '
+            'reclaims eligible older results after a replacement round in the '
+            'same workspace actually runs and ends. Cleanup states accepted '
+            'and deleting are still pending. '
+            'Treat Pending Pods such as ErrImageNeverPull as current workload '
+            'issues. Retain services needed for follow-up tests, public '
+            'services, persistent volumes, and resources of uncertain ownership. '
+            'For a test-only service that is no longer needed, verify its '
+            'owning Deployment and dependencies and obtain approval before '
+            'scaling it down via the project Kubernetes workflow. GCM MCP '
+            'has no dedicated Deployment stop tool. Report the action as '
+            'pending when it cannot be performed or verified.',
       ),
     );
     registerCatalogTools(server, _auditedRegistry(server));

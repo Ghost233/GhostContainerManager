@@ -308,9 +308,17 @@ void main() {
         },
       });
       expect(initBody?['result'], isNotNull);
-      final negotiatedVersion =
-          (initBody!['result'] as Map<String, dynamic>)['protocolVersion']
-              as String?;
+      final initialization = initBody!['result'] as Map<String, dynamic>;
+      final negotiatedVersion = initialization['protocolVersion'] as String?;
+      expect(
+        initialization['instructions'],
+        allOf(
+          contains('after failure or cancellation'),
+          contains('kubernetes_workspace_test_status'),
+          contains('kubernetes_resource_list'),
+          contains('has no dedicated Deployment stop tool'),
+        ),
+      );
 
       // notifications/initialized（必须先于 tools/list）。
       await rpc(
@@ -468,10 +476,10 @@ void main() {
       ]);
       // Starting a test can reclaim an earlier result. Status and logs also
       // reconcile the durable run record, so neither is read-only.
-      for (final (tool, destructive) in [
-        ('kubernetes_workspace_test_start', true),
-        ('kubernetes_workspace_test_status', false),
-        ('kubernetes_workspace_test_logs', false),
+      for (final (tool, destructive, guidance) in [
+        ('kubernetes_workspace_test_start', true, '按轮次核对结果和回收状态'),
+        ('kubernetes_workspace_test_status', false, 'accepted 和 deleting 仍在处理'),
+        ('kubernetes_workspace_test_logs', false, null),
       ]) {
         final definition =
             (await call('gcm_help', {'tool': tool}))['tool'] as Map;
@@ -481,10 +489,17 @@ void main() {
           destructive,
           reason: tool,
         );
+        if (guidance != null) {
+          expect(definition['description'], contains(guidance), reason: tool);
+        }
       }
       const startTool = 'kubernetes_workspace_services_start';
       final startHelp = await call('gcm_help', {'tool': startTool});
       final startDefinition = startHelp['tool'] as Map;
+      expect(
+        startDefinition['description'],
+        allOf(contains('ErrImageNeverPull'), contains('Deployment 归属')),
+      );
       expect(
         startDefinition['annotations'],
         containsPair('readOnlyHint', false),
