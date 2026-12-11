@@ -52,10 +52,7 @@ void main() {
             ProjectService(
               cli: BridgeProjectCli(bridge),
               containerService: containers,
-              imageService: ImageService(
-                bridge: bridge,
-                containerService: containers,
-              ),
+              imageService: ImageService(bridge: bridge),
               directoryRegistry: directories,
               resourceDirectory:
                   '${directories.storage.parent.path}/project-resources',

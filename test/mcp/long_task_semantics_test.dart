@@ -62,10 +62,7 @@ void main() {
     bridge = FakeContainerBridge()..containers = [snapshotPayload(id: 'web')];
     systemService = SystemService(bridge: bridge);
     containerService = ContainerService(bridge: bridge);
-    imageService = ImageService(
-      bridge: bridge,
-      containerService: containerService,
-    );
+    imageService = ImageService(bridge: bridge);
     registry = buildBusinessToolRegistry(
       systemService: systemService,
       containerService: containerService,

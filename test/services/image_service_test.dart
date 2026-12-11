@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
-import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/image_models.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
@@ -11,8 +10,7 @@ import 'package:ghost_container_manager/services/image_service.dart';
 import 'container_service_test.dart' show snapshotPayload;
 
 /// Service-layer evidence for issue #20 acceptance 3/5: addressing
-/// validation, dangling detection, the delete
-/// in-use pre-check (clear CONFLICT naming the referencing containers),
+/// validation, dangling detection, native deletion conflicts,
 /// and pull progress/cancel mapping — all against the fake bridge.
 void main() {
   late FakeContainerBridge bridge;
@@ -48,10 +46,7 @@ void main() {
 
   setUp(() {
     bridge = FakeContainerBridge();
-    service = ImageService(
-      bridge: bridge,
-      containerService: ContainerService(bridge: bridge),
-    );
+    service = ImageService(bridge: bridge);
   });
 
   group('validateImageReference', () {
@@ -209,23 +204,16 @@ void main() {
       expect(bridge.images, isEmpty);
     });
 
-    test('refuses images referenced by containers with a clear CONFLICT', () {
-      const ref = 'docker.io/library/nginx:latest';
-      addDeletableImage(ref);
-      bridge.containers = [
-        snapshotPayload(id: 'web'),
-        snapshotPayload(id: 'db'),
-      ];
-      expect(
-        () => service.delete(ref),
-        throwsA(
-          isA<GcmException>()
-              .having((e) => e.code, 'code', GcmErrorCode.conflict)
-              .having((e) => e.message, 'message', contains('web'))
-              .having((e) => e.message, 'message', contains('db')),
-        ),
-      );
-    });
+    test(
+      'deletes a tag when Docker accepts it without listing containers',
+      () async {
+        const ref = 'docker.io/library/nginx:latest';
+        addDeletableImage(ref);
+        bridge.containerListThrows = true;
+        await service.delete(ref);
+        expect(bridge.deletedImages, [ref]);
+      },
+    );
 
     test(
       'allows deleting when referencing containers use another tag',
@@ -241,15 +229,14 @@ void main() {
     test('maps upstream in-use refusals to CONFLICT', () {
       const ref = 'docker.io/library/alpine:3.19';
       addDeletableImage(ref);
-      bridge.imageDeleteFailures[ref] = 'image is in use by container x';
+      const refusal = 'conflict: image is being used by stopped container x';
+      bridge.imageDeleteFailures[ref] = refusal;
       expect(
         () => service.delete(ref),
         throwsA(
-          isA<GcmException>().having(
-            (e) => e.code,
-            'code',
-            GcmErrorCode.conflict,
-          ),
+          isA<GcmException>()
+              .having((e) => e.code, 'code', GcmErrorCode.conflict)
+              .having((e) => e.message, 'message', refusal),
         ),
       );
     });

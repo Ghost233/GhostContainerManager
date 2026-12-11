@@ -46,11 +46,7 @@ void main() {
         ]),
       );
       final containers = ContainerService(bridge: bridge);
-      final images = ImageService(
-        bridge: bridge,
-        containerService: containers,
-        deletionAudit: audit,
-      );
+      final images = ImageService(bridge: bridge, deletionAudit: audit);
       final projects = ProjectService(
         cli: _IsolatedProjectCli(bridge),
         containerService: containers,

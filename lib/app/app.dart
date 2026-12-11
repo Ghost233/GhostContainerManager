@@ -94,11 +94,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
             ),
           )
         : null;
-    _imageService = ImageService(
-      bridge: bridge,
-      containerService: _containerService,
-      deletionAudit: audit,
-    );
+    _imageService = ImageService(bridge: bridge, deletionAudit: audit);
     if (audit != null) {
       audit.startMaintenance();
       _auditLifecycle = AppLifecycleListener(onResume: audit.startMaintenance);

@@ -165,7 +165,7 @@ void main() {
     service = ProjectService(
       cli: cli,
       containerService: containers,
-      imageService: ImageService(bridge: bridge, containerService: containers),
+      imageService: ImageService(bridge: bridge),
       projectPaths: [temp.path],
       buildLogDirectory: '${temp.path}/build-logs',
     );
@@ -272,7 +272,7 @@ void main() {
     final clockService = ProjectService(
       cli: cli,
       containerService: containers,
-      imageService: ImageService(bridge: bridge, containerService: containers),
+      imageService: ImageService(bridge: bridge),
       projectPaths: [temp.path],
       buildLogStore: _FakeProjectBuildLogStore(),
       resourceDirectory: '${temp.path}/clock-project-resources',
@@ -440,7 +440,7 @@ void main() {
     final restarted = ProjectService(
       cli: cli,
       containerService: containers,
-      imageService: ImageService(bridge: bridge, containerService: containers),
+      imageService: ImageService(bridge: bridge),
       buildLogDirectory: '${temp.path}/build-logs',
     );
     expect(
@@ -671,10 +671,7 @@ void main() {
       service = ProjectService(
         cli: cli,
         containerService: containers,
-        imageService: ImageService(
-          bridge: bridge,
-          containerService: containers,
-        ),
+        imageService: ImageService(bridge: bridge),
         projectPaths: [temp.path],
         buildLogDirectory: '${temp.path}/build-logs',
         buildLogStore: store,
@@ -715,7 +712,7 @@ void main() {
     service = ProjectService(
       cli: cli,
       containerService: containers,
-      imageService: ImageService(bridge: bridge, containerService: containers),
+      imageService: ImageService(bridge: bridge),
       projectPaths: [temp.path],
       buildLogDirectory: '${temp.path}/build-logs',
       buildLogStore: store,
@@ -986,7 +983,7 @@ void main() {
     final historyService = ProjectService(
       cli: cli,
       containerService: containers,
-      imageService: ImageService(bridge: bridge, containerService: containers),
+      imageService: ImageService(bridge: bridge),
       buildLogStore: store,
     );
 
@@ -1301,11 +1298,7 @@ void main() {
       final projects = ProjectService(
         cli: cli,
         containerService: containers,
-        imageService: ImageService(
-          bridge: bridge,
-          containerService: containers,
-          deletionAudit: audit,
-        ),
+        imageService: ImageService(bridge: bridge, deletionAudit: audit),
         buildLogDirectory: '${temp.path}/build-logs',
       );
       cli.onRun = (_) async => diskUsageResult(100);

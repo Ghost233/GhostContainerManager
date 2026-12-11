@@ -412,7 +412,7 @@ void main() {
     ProjectService createService() => ProjectService(
       cli: FakeProjectCli(),
       containerService: containers,
-      imageService: ImageService(bridge: bridge, containerService: containers),
+      imageService: ImageService(bridge: bridge),
       directoryRegistry: DirectoryRegistry(storage),
     );
     final first = createService();
@@ -458,7 +458,7 @@ void main() {
     final service = ProjectService(
       cli: FakeProjectCli(),
       containerService: containers,
-      imageService: ImageService(bridge: bridge, containerService: containers),
+      imageService: ImageService(bridge: bridge),
       directoryRegistry: DirectoryRegistry(File('${root.path}/registry.json')),
     );
     final registry = service.directoryRegistry;

@@ -880,8 +880,8 @@ final List<ToolCatalogEntry> kToolCatalog = [
     domain: 'image',
     title: 'Delete Image',
     description:
-        '删除镜像（移除 tag；未被引用的层由运行时 GC 回收）。正被容器引用的'
-        '镜像会被拒绝并列出引用它的容器（CONFLICT）。执行前按当前镜像 ID 重查'
+        '按 Docker 原生规则移除镜像或 tag。运行时拒绝删除时返回原生错误。'
+        '执行前按当前镜像 ID 重查'
         '项目保留记录：任一项目登记 keep 即保护该 ID 的全部 tag、摘要引用与镜像 ID。',
     inputSchema: JsonObject(
       properties: <String, JsonSchema>{

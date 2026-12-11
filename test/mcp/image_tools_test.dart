@@ -6,12 +6,9 @@ import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/mcp/tools/image_tools.dart';
 import 'package:ghost_container_manager/mcp/tool_registrar.dart';
 import 'package:ghost_container_manager/mcp/tools/catalog_tools.dart';
-import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/image_deletion_audit.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:mcp_dart/mcp_dart.dart';
-
-import '../services/container_service_test.dart' show snapshotPayload;
 
 /// End-to-end evidence for issue #20 acceptance 4: an MCP client speaking
 /// Streamable HTTP calls image_list / image_inspect / image_delete /
@@ -37,7 +34,6 @@ void main() {
     protocolVersion = null;
     final imageService = ImageService(
       bridge: bridge,
-      containerService: ContainerService(bridge: bridge),
       deletionAudit: ImageDeletionAudit(auditFile, clock: () => now),
     );
     transport = StreamableMcpServer(
@@ -209,15 +205,12 @@ void main() {
         },
       };
       await initialize();
-      bridge.containers = [
-        snapshotPayload(id: 'gcm75-container', image: reference),
-      ];
-      final retained = await callTool('image_delete', {'reference': reference});
+      bridge.imageDeleteFailures[reference] = 'conflict: image is being used';
+      final conflict = await callTool('image_delete', {'reference': reference});
       expect(
-        retained['structuredContent'],
+        conflict['structuredContent'],
         containsPair('auditStatus', 'recorded'),
       );
-      bridge.containers = [];
       now = now.add(const Duration(minutes: 1));
       bridge.imageDeleteFailures[reference] = 'permission denied';
       final failed = await callTool('image_delete', {'reference': reference});
@@ -274,11 +267,11 @@ void main() {
       ]);
       final third = await callTool('image_delete_audit', {
         ...filters,
-        'result': 'retained',
+        'result': 'failed',
         'until': '2026-12-02T00:00:00Z',
       });
       expect((third['structuredContent'] as Map)['entries'], [
-        containsPair('reason', 'containerReference'),
+        containsPair('reason', 'CONFLICT'),
       ]);
       final empty = await callTool('image_delete_audit', {
         ...filters,
@@ -303,20 +296,18 @@ void main() {
       auditFile.parent.createSync();
       auditFile.writeAsStringSync('not a SQLite database');
       await initialize();
-      bridge.containers = [
-        snapshotPayload(id: 'gcm75-container', image: reference),
-      ];
-      final retained = await callTool('image_delete', {'reference': reference});
-      expect(retained['isError'], isTrue);
+      bridge.imageDeleteFailures[reference] = 'conflict: image is being used';
+      final conflict = await callTool('image_delete', {'reference': reference});
+      expect(conflict['isError'], isTrue);
       expect(
-        retained['structuredContent'],
+        conflict['structuredContent'],
         allOf(
           containsPair('auditStatus', 'failed'),
           containsPair('error', containsPair('code', 'CONFLICT')),
         ),
       );
       expect(bridge.deletedImages, isEmpty);
-      bridge.containers = [];
+      bridge.imageDeleteFailures.clear();
       final deleted = await callTool('image_delete', {'reference': reference});
       expect(deleted['isError'], isNot(true));
       expect(
@@ -408,12 +399,10 @@ void main() {
       'reference': ref,
       'digest': 'sha256:${'a' * 64}',
     };
-    bridge.containers = [snapshotPayload(id: 'web', image: ref)];
+    bridge.imageDeleteFailures[ref] = 'conflict: image is being used by web';
     await initialize();
     final result = await callTool('image_delete', <String, dynamic>{
-      // Pre-check matches the exact stored reference (no tag defaulting
-      // across registries), so the full reference is used here.
-      'reference': 'docker.io/library/alpine:3.19',
+      'reference': ref,
     });
     expect(result['isError'], isTrue);
     final structured = result['structuredContent'] as Map<String, dynamic>;

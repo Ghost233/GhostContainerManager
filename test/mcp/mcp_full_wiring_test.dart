@@ -178,10 +178,7 @@ void main() {
     bridge = FakeContainerBridge();
     systemService = SystemService(bridge: bridge);
     containerService = ContainerService(bridge: bridge);
-    imageService = ImageService(
-      bridge: bridge,
-      containerService: containerService,
-    );
+    imageService = ImageService(bridge: bridge);
     mountService = MountService(containerService: containerService);
     networkService = NetworkService(
       bridge: bridge,

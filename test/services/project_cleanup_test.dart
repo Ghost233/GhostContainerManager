@@ -23,7 +23,7 @@ void main() {
     cleanup = ProjectCleanup(
       directory: temp.path,
       containers: containers,
-      images: ImageService(bridge: bridge, containerService: containers),
+      images: ImageService(bridge: bridge),
     );
   });
 
@@ -39,7 +39,7 @@ void main() {
       await store.writeAsString('invalid store');
       const reference = 'demo-image:latest';
       addImage(bridge, reference);
-      final images = ImageService(bridge: bridge, containerService: containers);
+      final images = ImageService(bridge: bridge);
       ProjectCleanup(
         directory: store.path,
         containers: containers,
@@ -64,7 +64,7 @@ void main() {
     final store = Directory('${temp.path}/project-resources');
     const reference = 'demo-image:latest';
     addImage(bridge, reference);
-    final images = ImageService(bridge: bridge, containerService: containers);
+    final images = ImageService(bridge: bridge);
     ProjectCleanup(
       directory: store.path,
       containers: containers,
@@ -126,7 +126,7 @@ void main() {
       final restarted = ProjectCleanup(
         directory: temp.path,
         containers: containers,
-        images: ImageService(bridge: bridge, containerService: containers),
+        images: ImageService(bridge: bridge),
       );
       expect(await restarted.resources('demo'), hasLength(2));
       final plan = await restarted.plan('demo');
@@ -204,7 +204,7 @@ void main() {
   });
 
   test(
-    'retagged image and external container references are protected',
+    'retagged images are protected and Docker conflicts are reported',
     () async {
       final old = await recordImage('demo-old:latest');
       await recordImage('demo-new:latest', supersedes: [old]);
@@ -220,14 +220,16 @@ void main() {
       expect(report['deleted'], isEmpty);
       expect((report['skipped'] as List).single['reason'], 'identityChanged');
       inspected['digest'] = originalId;
-      bridge.containers.add(
-        snapshotPayload(
-          id: 'external',
-          image: 'demo-old:latest',
-          status: 'stopped',
-        ),
+      const refusal = 'conflict: image is being used by stopped container x';
+      bridge.imageDeleteFailures['demo-old:latest'] = refusal;
+      final nextPlan = await cleanup.plan('demo');
+      final refused = await cleanup.execute(
+        project: 'demo',
+        planId: nextPlan['planId'] as String,
+        approved: [old],
       );
-      expect((await cleanup.plan('demo'))['candidates'], isEmpty);
+      expect(refused['deleted'], isEmpty);
+      expect((refused['failed'] as List).single['error'], contains(refusal));
     },
   );
 
@@ -279,7 +281,7 @@ void main() {
       const secondTag = 'scratch/runtime:22';
       final imageId = 'sha256:${'a' * 64}';
       final digest = 'frozen/runtime@sha256:${'b' * 64}';
-      final images = ImageService(bridge: bridge, containerService: containers);
+      final images = ImageService(bridge: bridge);
       cleanup = ProjectCleanup(containers: containers, images: images);
       for (final reference in [firstTag, secondTag]) {
         bridge.images.add({'reference': reference, 'digest': imageId});
@@ -374,7 +376,7 @@ void main() {
     cleanup = ProjectCleanup(
       directory: temp.path,
       containers: containers,
-      images: ImageService(bridge: bridge, containerService: containers),
+      images: ImageService(bridge: bridge),
       clock: () => now,
     );
     final id = await recordContainer('test');
@@ -451,18 +453,21 @@ void main() {
     },
   );
 
-  test('same digest under a different tag protects external usage', () async {
-    final old = await recordImage('demo-old:latest');
-    await recordImage('demo-new:latest', supersedes: [old]);
-    addImage(bridge, 'alias:latest');
-    bridge.images.last['digest'] = bridge.images.first['digest'];
-    bridge.containers.add(
-      snapshotPayload(id: 'outside', image: 'alias:latest', status: 'stopped'),
-    );
-    final plan = await cleanup.plan('demo');
-    expect(plan['candidates'], isEmpty);
-    expect((plan['retained'] as List).first['reason'], 'containerReference');
-  });
+  test(
+    'plans and deletes an approved tag without listing containers',
+    () async {
+      final old = await recordImage('demo-old:latest');
+      await recordImage('demo-new:latest', supersedes: [old]);
+      bridge.containerListThrows = true;
+      final plan = await cleanup.plan('demo');
+      final report = await cleanup.execute(
+        project: 'demo',
+        planId: plan['planId'] as String,
+        approved: [old],
+      );
+      expect(report['deleted'], [old]);
+    },
+  );
 
   test(
     'replacement must still exist; name reuse cannot authorize old cleanup',
@@ -504,7 +509,7 @@ void main() {
     () async {
       const tag = 'bench/runtime:22';
       const rebound = 'bench/runtime:23';
-      final images = ImageService(bridge: bridge, containerService: containers);
+      final images = ImageService(bridge: bridge);
       cleanup = ProjectCleanup(containers: containers, images: images);
       addImage(bridge, tag);
       final first = await cleanup.record(
@@ -546,7 +551,7 @@ void main() {
     'unverifiable identity and changed ownership retain the image',
     () async {
       const tag = 'bench/runtime:22';
-      final images = ImageService(bridge: bridge, containerService: containers);
+      final images = ImageService(bridge: bridge);
       cleanup = ProjectCleanup(containers: containers, images: images);
       addImage(bridge, tag);
       await cleanup.record(

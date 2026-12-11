@@ -1,21 +1,16 @@
 /// Image domain service (T5, issue #20): list/inspect/delete/pull built on
 /// the image-domain bridge seam.
 ///
-/// Addressing contract: every entry point validates `name:tag` via
-/// [validateImageReference] BEFORE the
-/// reference crosses the bridge. The delete in-use pre-check lives here
-/// (Service-layer semantics, unit-testable) because it produces a clearer
-/// error than the upstream refusal.
+/// Every entry point validates the reference before it crosses the bridge.
+/// Docker checks runtime references when it removes the requested reference.
 library;
 
-// 公共命名参数（bridge、containerService）保持可见名；与 container_service
-// 一致关闭该 lint。
+// 公共命名参数 bridge 保持可见名。
 // ignore_for_file: prefer_initializing_formals
 
 import 'dart:async';
 
 import '../bridge/container_bridge.dart';
-import 'container_service.dart';
 import 'errors.dart';
 import 'image_archive.dart';
 import 'image_deletion_audit.dart';
@@ -38,22 +33,14 @@ class ImageDeletionBlocked extends GcmException {
 }
 
 class ImageService {
-  ImageService({
-    required ContainerBridge bridge,
-    ContainerService? containerService,
-    this.deletionAudit,
-  }) : _bridge = bridge,
-       _containerService = containerService,
-       archives = ImageArchiveService(bridge);
+  ImageService({required ContainerBridge bridge, this.deletionAudit})
+    : _bridge = bridge,
+      archives = ImageArchiveService(bridge);
 
   final ContainerBridge _bridge;
   final ImageArchiveService archives;
   final ImageDeletionAudit? deletionAudit;
 
-  /// Used only for the delete in-use pre-check. When null (e.g. minimal
-  /// wiring), the pre-check is skipped and the upstream error passes
-  /// through [mapImageFailure] instead.
-  final ContainerService? _containerService;
   Future<({bool keep, String? project})> Function(
     String reference,
     String imageId,
@@ -126,10 +113,7 @@ class ImageService {
 
   /// Deletes [reference] (tag removal; blob GC is upstream's business).
   ///
-  /// In-use semantics (#20 验收 3): when a [ContainerService] is wired,
-  /// images referenced by ANY container are refused up front with
-  /// [GcmErrorCode.conflict] naming the referencing containers — clearer
-  /// than the upstream error. Without one, the upstream refusal is mapped.
+  /// Docker enforces its native image and tag deletion rules.
   Future<ImageDeletionAuditStatus?> delete(
     String reference, {
     String? expectedImageId,
@@ -162,8 +146,8 @@ class ImageService {
         },
         onProject: (project) => auditedProject ??= project,
       );
-      // Resolve the mutable reference again after the asynchronous policy and
-      // container reads. Docker has no atomic compare-and-remove for tags.
+      // Recheck the mutable reference after reading project policy. Docker
+      // has no atomic compare-and-remove for tags.
       await _checkIdentity(auditedReference, imageId, expectedProject);
       try {
         await _bridge.imageDelete(auditedReference);
@@ -229,15 +213,6 @@ class ImageService {
         hint: '通过 project_get 查询登记，再按记录 ID 显式解除保留。',
       );
     }
-    final users = await _containersUsing(parsed.reference, imageId);
-    if (users.isNotEmpty) {
-      throw ImageDeletionBlocked(
-        'containerReference',
-        '镜像 ${parsed.reference} 正被 ${users.length} 个容器引用：'
-            '${users.join('、')}',
-        hint: '先删除引用该镜像的容器。',
-      );
-    }
     return imageId;
   }
 
@@ -269,34 +244,6 @@ class ImageService {
       throw ImageDeletionBlocked('ownerChanged', '镜像 $reference 的项目归属已改变。');
     }
     return imageId;
-  }
-
-  Future<List<String>> _containersUsing(
-    String reference,
-    String imageId,
-  ) async {
-    final containers = _containerService;
-    if (containers == null) return const <String>[];
-    final all = await containers.listContainers(const ContainerQuery());
-    final users = <String>[];
-    Set<String>? aliases;
-    for (final container in all) {
-      final image = container.rawConfiguration['image'];
-      final descriptor = image is Map ? image['descriptor'] : null;
-      final digest = descriptor is Map ? descriptor['digest'] : null;
-      if (digest is String && isFullImageId(digest)) {
-        if (digest == imageId) users.add(container.id);
-      } else {
-        aliases ??= {
-          reference,
-          imageId,
-          for (final image in await listImages())
-            if (image.digest == imageId) image.reference,
-        };
-        if (aliases.contains(container.image)) users.add(container.id);
-      }
-    }
-    return users;
   }
 
   /// Generates a fresh pull id for [pull] / [cancelPull].
@@ -405,11 +352,13 @@ GcmException mapImageFailure(
       cause: error,
     );
   }
-  if (lower.contains('in use') || lower.contains('referenced')) {
+  if (lower.contains('conflict:') ||
+      lower.contains('in use') ||
+      lower.contains('being used') ||
+      lower.contains('referenced')) {
     return GcmException(
       GcmErrorCode.conflict,
-      '镜像 ${reference ?? ''} 正被容器引用，无法删除。',
-      hint: '先删除引用它的容器。',
+      message,
       source: 'cli',
       cause: error,
     );

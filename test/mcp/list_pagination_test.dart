@@ -114,10 +114,7 @@ void main() {
         );
         final registry = ToolCallbackRegistry();
         registerContainerTools(registry, containerService);
-        registerImageTools(
-          registry,
-          ImageService(bridge: bridge, containerService: containerService),
-        );
+        registerImageTools(registry, ImageService(bridge: bridge));
         registerNetworkTools(
           registry,
           NetworkService(bridge: bridge, containerService: containerService),

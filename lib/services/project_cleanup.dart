@@ -381,8 +381,10 @@ class ProjectCleanup {
             row.data['resultsCollected'] == true)) {
       return 'notSuperseded';
     }
-    final containers = await _containers.listContainers(const ContainerQuery());
     if (row.kind == 'container') {
+      final containers = await _containers.listContainers(
+        const ContainerQuery(),
+      );
       final live = containers.where((c) => c.id == row.reference).firstOrNull;
       if (live == null) return 'missing';
       if (live.createdAt?.toUtc().toIso8601String() != row.identity) {
@@ -409,24 +411,6 @@ class ProjectCleanup {
       if (inspection.labels[_projectLabel] case final String owner
           when owner != row.project) {
         return 'ownerChanged';
-      }
-      // A container's old tag may now resolve to different content. Its stored
-      // descriptor, when present, remains authoritative. Unknown digests retain.
-      for (final c in containers) {
-        final image = c.rawConfiguration['image'];
-        final descriptor = image is Map ? image['descriptor'] : null;
-        final digest = descriptor is Map ? descriptor['digest'] : null;
-        if (digest == row.identity) return 'containerReference';
-        if (digest == null) {
-          final aliases = {
-            row.reference,
-            for (final image in await _images.listImages())
-              if (image.digest == row.identity) image.reference,
-          };
-          return aliases.contains(c.image)
-              ? 'containerReference'
-              : 'unknownContainerReference';
-        }
       }
     }
     if (all.any(

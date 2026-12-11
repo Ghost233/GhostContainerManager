@@ -71,7 +71,7 @@ void main() {
     temp = Directory.systemTemp.createTempSync('gcm-registry-test-');
     bridge = FakeContainerBridge();
     containers = ContainerService(bridge: bridge);
-    images = ImageService(bridge: bridge, containerService: containers);
+    images = ImageService(bridge: bridge);
     cli = FakeProjectCli();
     progress = <RegistryProgress>[];
     registry = RegistryService(

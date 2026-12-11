@@ -74,7 +74,7 @@ _pumpPage(
   await readiness.refresh();
   final containers = ContainerService(bridge: fakeBridge);
   addTearDown(containers.dispose);
-  final images = ImageService(bridge: fakeBridge, containerService: containers);
+  final images = ImageService(bridge: fakeBridge);
   final service = ProjectService(
     cli: fakeCli,
     containerService: containers,
@@ -417,10 +417,7 @@ void main() {
       await readiness.refresh();
       final containers = ContainerService(bridge: fixture.bridge);
       addTearDown(containers.dispose);
-      final images = ImageService(
-        bridge: fixture.bridge,
-        containerService: containers,
-      );
+      final images = ImageService(bridge: fixture.bridge);
       final service = ProjectService(
         cli: fixture.cli,
         containerService: containers,
