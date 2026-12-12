@@ -679,11 +679,17 @@ extension KubernetesWorkspaceTests on KubernetesService {
         matching.length != nativeFailedPods) {
       return null;
     }
-    if (state == KubernetesTestState.succeeded || matching.length <= 1) {
-      return matching.singleOrNull;
-    }
-    final latest = matching.reduce((a, b) => _createdBefore(a, b) ? b : a);
-    return matching.every(
+    if (state == KubernetesTestState.succeeded) return matching.singleOrNull;
+    // Count every failed Pod above. Only a proven startup failure can be
+    // excluded when choosing the final test attempt.
+    final candidates = matching.where(
+      (entry) =>
+          entry.pod.terminating ||
+          KubernetesTestRetention._neverStartedReason(entry.raw) == null,
+    );
+    if (candidates.length <= 1) return candidates.singleOrNull;
+    final latest = candidates.reduce((a, b) => _createdBefore(a, b) ? b : a);
+    return candidates.every(
           (entry) =>
               entry.pod.uid == latest.pod.uid || _createdBefore(entry, latest),
         )

@@ -959,8 +959,57 @@ spec:
       expect(cluster.pods, contains('multi-failure'));
       await manifest.writeAsString(originalManifest);
 
+      final previous = await call(thirdApp.client, start, args);
+      final previousJob = previous['jobName'] as String;
+      cluster.finishWithPod(previousJob, failed: false);
+      final mixed = await call(thirdApp.client, start, args);
+      final mixedJob = mixed['jobName'] as String;
+      final mixedQuery = {'directory': args['directory'], 'runId': mixed['id']};
+      cluster.finishWithPod(mixedJob, failed: true, podName: 'older-failure');
+      cluster.finishWithPod(mixedJob, failed: true, podName: 'last-failure');
+      cluster.pods['last-failure']!['metadata']['creationTimestamp'] =
+          '2026-12-03T00:00:05Z';
+      cluster.jobs[mixedJob]!['status'] = {'active': 1, 'failed': 2};
+      expect(
+        (await call(thirdApp.client, status, mixedQuery))['state'],
+        'running',
+      );
+      expect(cluster.jobs, contains(previousJob));
+      cluster.finishWithPod(mixedJob, failed: true);
+      final unstartedRetry = 'pod-${mixed['jobUid']}';
+      final retryStatus = cluster.pods[unstartedRetry]!['status'] as Map;
+      retryStatus['containerStatuses'] = [];
+      expect(
+        (await call(thirdApp.client, status, mixedQuery))['executed'],
+        isFalse,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(cluster.jobs, contains(previousJob));
+      expect(cluster.pods, contains('older-failure'));
+      retryStatus['containerStatuses'] =
+          startupPod['status']['containerStatuses'];
+      final mixedResult = await call(thirdApp.client, status, mixedQuery);
+      expect(mixedResult['state'], 'failed');
+      expect(mixedResult['executed'], isTrue);
+      expect(mixedResult['finalPod']['uid'], 'last-failure');
+      await awaitCleanup(mixedQuery, previous['id'], 'gone');
+      expect(cluster.jobs, contains(mixedJob));
+      expect(cluster.pods, contains('last-failure'));
+      expect(cluster.pods, isNot(contains('older-failure')));
+      expect(cluster.pods, contains(unstartedRetry));
+
       await thirdApp.close();
       final fourthApp = await boot();
+      final readBack = await call(fourthApp.client, status, mixedQuery);
+      expect(readBack['finalPod']['uid'], 'last-failure');
+      expect(readBack['retryPodCleanup']['older-failure'], 'gone');
+      final logs = await call(
+        fourthApp.client,
+        'kubernetes_workspace_test_logs',
+        mixedQuery,
+      );
+      expect(logs['pod']['uid'], 'last-failure');
+      expect(logs['logs'], 'fixture logs');
       final historical = await call(fourthApp.client, status, startupQuery);
       expect(historical['state'], 'startupFailed');
       expect(historical['reason'], startupStatus['reason']);
