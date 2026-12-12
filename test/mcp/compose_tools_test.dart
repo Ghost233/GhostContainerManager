@@ -258,6 +258,143 @@ void main() {
     );
   });
 
+  test(
+    'background Compose returns verified exit when attachment disagrees',
+    () async {
+      final stage = await Directory.systemTemp.createTemp('gcm-compose104-');
+      addTearDown(() => stage.delete(recursive: true));
+      final path = await stage.resolveSymbolicLinks();
+      directoryRegistry = DirectoryRegistry(File('$path/registry.json'));
+      final id = 'a' * 64;
+      late String taskName;
+      final stopped = Completer<void>();
+      addTearDown(() {
+        if (!stopped.isCompleted) stopped.complete();
+      });
+      bridge = DockerContainerBridge(
+        runner: (arguments, _) async {
+          if (arguments.contains('run')) {
+            taskName = arguments[arguments.indexOf('--name') + 1];
+            await stopped.future;
+            return const BridgeCommandResult(
+              exitCode: 1,
+              stdout: 'evidence',
+              stderr: '',
+            );
+          }
+          String? output;
+          switch (arguments) {
+            case ['compose', '--help']:
+              output = 'up down';
+            case [
+              'compose',
+              ...,
+              'config',
+              '--no-consistency',
+              '--format',
+              'json',
+            ]:
+              output = '{"name":"probe"}';
+            case ['container', 'ls', ...]:
+              output = '';
+            case ['container', 'stop', final target]:
+              expect(target, id);
+              stopped.complete();
+              output = id;
+            case ['container', 'inspect', ...]:
+              final labels = {
+                composeTaskLabel: taskName,
+                'com.docker.compose.project': 'probe',
+                'com.docker.compose.service': 'task',
+              };
+              final state = {
+                'Status': stopped.isCompleted ? 'exited' : 'running',
+                'Running': !stopped.isCompleted,
+                'Error': '',
+                'ExitCode': stopped.isCompleted ? 42 : 0,
+                'FinishedAt': '2026-12-12T00:00:00Z',
+              };
+              output = arguments.contains('--format')
+                  ? jsonEncode([id, labels, state])
+                  : jsonEncode([
+                      {
+                        'Id': id,
+                        'Name': '/$taskName',
+                        'Config': {'Labels': labels},
+                        'State': state,
+                      },
+                    ]);
+            default:
+              fail('Unexpected Docker command: $arguments');
+          }
+          return BridgeCommandResult(exitCode: 0, stdout: output, stderr: '');
+        },
+        processStarter: (arguments) async {
+          expect(arguments, ['container', 'wait', id]);
+          await stopped.future;
+          return Process.start('/bin/echo', ['42']);
+        },
+      );
+      expect(await listTools(), contains('compose_task_wait'));
+      Future<Map<String, dynamic>> call(
+        String tool,
+        Map<String, Object?> arguments,
+      ) async {
+        final result = await callTool('gcm_call', {
+          'tool': tool,
+          'arguments': arguments,
+        });
+        expect(result['isError'], isNot(true), reason: '$result');
+        return (result['structuredContent'] as Map).cast<String, dynamic>();
+      }
+
+      final accepted = await call('compose_run', {
+        'path': path,
+        'file': '$path/compose.yaml',
+        'service': 'task',
+        'background': true,
+      });
+      final task = {'taskId': accepted['taskId']};
+      final cancelled = await call('compose_task_cancel', task);
+      expect(cancelled['stopStatus'], 'stopConfirmed');
+      final waited = await call('compose_task_wait', task);
+      expect(waited, {...cancelled}..remove('stopStatus'));
+      expect(waited, containsPair('containerId', id));
+      expect(waited, containsPair('exitCode', 42));
+      expect(waited, containsPair('stdout', 'evidence'));
+      expect(waited, containsPair('removed', false));
+      expect(waited['resourceWarning'], contains('exit 1'));
+      expect(await call('compose_task_status', task), waited);
+      final pending = await call('project_cleanup_plan', {'path': path});
+      expect(pending['candidates'], isEmpty);
+      expect(pending['retained'], [
+        allOf(
+          containsPair('identity', id),
+          containsPair('reason', 'resultsPending'),
+        ),
+      ]);
+      final denied = await callTool('gcm_call', {
+        'tool': 'project_cleanup_execute',
+        'arguments': {
+          'path': path,
+          'planId': pending['planId'],
+          'approved': [id],
+        },
+      });
+      expect(denied['isError'], isTrue);
+      await call('project_resource_record', {
+        'path': path,
+        'kind': 'container',
+        'reference': id,
+        'purpose': 'diagnosis',
+        'resultsCollected': true,
+        'keep': true,
+      });
+      final kept = await call('project_cleanup_plan', {'path': path});
+      expect(kept['retained'], [containsPair('reason', 'keep')]);
+    },
+  );
+
   final docker81 = Platform.environment['GCM_COMPOSE_81_TEST_BINARY'];
 
   test(

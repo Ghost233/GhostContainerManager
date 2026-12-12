@@ -443,7 +443,7 @@ class ComposeService {
     return _withManagedProject(input, path, (scope) async {
       final captured = await _captureTask(scope, arguments, stdin);
       final exit = await _verifyTaskExit(scope, service, name, captured);
-      return _collectTask(scope, exit.id, name, captured, rm: rm);
+      return _collectTask(scope, exit, name, captured, rm: rm);
     });
   }
 
@@ -550,22 +550,29 @@ class ComposeService {
 
   Future<_ComposeTaskResult> _collectTask(
     _ManagedComposeProject scope,
-    String id,
+    _ComposeTaskContainer exit,
     String name,
     BridgeExecResult result, {
     required bool rm,
   }) async {
+    final id = exit.id;
     final output = ContainerExecResult(
-      exitCode: result.exitCode,
+      exitCode: exit.exitCode,
       stdout: result.stdout,
       stderr: result.stderr,
       stdoutTruncated: result.stdoutTruncated,
       stderrTruncated: result.stderrTruncated,
     );
     var removed = false;
+    final attachmentWarning = output.exitCode == result.exitCode
+        ? null
+        : 'Compose attachment returned exit ${result.exitCode}; Docker verified '
+              'container exit ${output.exitCode}. Review the captured output and '
+              'retained container $id.';
+    final remove = rm && attachmentWarning == null;
     String? resourceWarning;
     try {
-      if (rm) {
+      if (remove) {
         final removal = await _bridge.cliRun([
           'container',
           'rm',
@@ -582,7 +589,7 @@ class ComposeService {
         await _registry.registerRetainedContainer(scope.directory, id, name);
       }
     } catch (_) {
-      resourceWarning = rm
+      resourceWarning = remove
           ? 'Docker did not confirm removal of container $id.'
           : 'Could not record retained container $id in the management directory.';
     }
@@ -590,7 +597,9 @@ class ComposeService {
       containerId: id,
       output: output,
       removed: removed,
-      resourceWarning: resourceWarning,
+      resourceWarning: attachmentWarning == null
+          ? resourceWarning
+          : [attachmentWarning, ?resourceWarning].join(' '),
     );
   }
 
@@ -600,6 +609,7 @@ class ComposeService {
     String name,
     BridgeExecResult result, {
     String? containerId,
+    int? waitedCode,
   }) async {
     if (result.timedOut) {
       throw GcmException(
@@ -618,9 +628,17 @@ class ComposeService {
     final container = inspection.container;
     if (container != null &&
         !scope.containers.containsKey(container.id) &&
-        container.status == 'exited' &&
-        container.exitCode == result.exitCode) {
-      return container;
+        container.status == 'exited') {
+      if (container.exitCode == (waitedCode ?? result.exitCode)) {
+        return container;
+      }
+      if (waitedCode != null) {
+        throw const GcmException(
+          GcmErrorCode.internal,
+          'Docker wait disagrees with the verified Compose task exit code.',
+          source: 'cli',
+        );
+      }
     }
     throw GcmException(
       inspection.timedOut ? GcmErrorCode.timeout : GcmErrorCode.internal,

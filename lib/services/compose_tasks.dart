@@ -186,17 +186,11 @@ class _ComposeTask {
             name,
             output,
             containerId: launch.id,
+            waitedCode: waitedCode,
           );
-          if (waitedCode != exit.exitCode) {
-            throw const GcmException(
-              GcmErrorCode.internal,
-              'Docker wait disagrees with the verified Compose task exit code.',
-              source: 'cli',
-            );
-          }
           result = await owner._collectTask(
             launch.scope,
-            exit.id,
+            exit,
             name,
             output,
             rm: rm,

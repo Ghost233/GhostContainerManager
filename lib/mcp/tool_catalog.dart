@@ -65,7 +65,7 @@ const _composeTaskOutputProperties = <String, JsonSchema>{
   'exitCode': JsonInteger(),
   ..._capturedOutputProperties,
   'removed': JsonBoolean(),
-  'resourceWarning': JsonString(description: '回收或登记未确认时的警告'),
+  'resourceWarning': JsonString(description: '附着进程退出异常、回收或登记未确认时的警告'),
   'error': JsonObject(
     properties: {
       'code': JsonString(),
@@ -1337,7 +1337,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
     description:
         '从管理目录选定服务运行一次性任务，沿用服务网络、挂载与环境。'
         '以非 TTY 运行，返回完整 Docker 容器 ID、经运行时核验的退出码及两路输出（各最多 64 KiB）。'
-        '非零退出作为执行结果返回。默认核验退出后回收任务容器；rm=false 时按管理目录登记。'
+        '非零退出作为执行结果返回。默认核验退出后回收任务容器；需要保留容器内产物时请用 rm=false，按管理目录登记。'
         'background=true 时立即返回任务 ID 和 starting 状态，可在同一 GCM 实例查询、等待或取消。',
     inputSchema: const JsonObject(
       properties: <String, JsonSchema>{
@@ -1395,7 +1395,9 @@ final List<ToolCatalogEntry> kToolCatalog = [
     name: 'compose_task_wait',
     domain: 'compose',
     title: 'Wait for Compose Task',
-    description: '等待 Docker 核实任务退出并保存两路输出，返回实际退出码和回收结果。',
+    description:
+        '等待 Docker 核实任务退出并保存两路输出，返回实际退出码和回收结果。'
+        'Docker wait 与 inspect 一致、附着进程退出码不同的任务会保留容器，以便取证。',
     inputSchema: _composeTaskInput,
     outputSchema: _composeTaskOutput,
     annotations: _readOnly('Wait for Compose Task'),
