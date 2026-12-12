@@ -81,7 +81,13 @@ class _KubernetesPageState extends State<KubernetesPage> {
   Future<void> _startWorkspaceServices(KubernetesTarget target) async {
     final observed = {for (final item in _namespaces) item.name: item.uid};
     final selection =
-        await showDialog<({String targetId, String namespaceUid})>(
+        await showDialog<
+          ({
+            String targetId,
+            String namespaceUid,
+            Map<String, Object?>? previewRollout,
+          })
+        >(
           context: context,
           builder: (_) => _StartWorkspaceServicesDialog(
             service: widget.service,
@@ -90,7 +96,43 @@ class _KubernetesPageState extends State<KubernetesPage> {
           ),
         );
     if (!mounted || selection == null) return;
-    await _refresh(select: selection);
+    await _refresh(
+      select: (
+        targetId: selection.targetId,
+        namespaceUid: selection.namespaceUid,
+      ),
+    );
+    final rollout = selection.previewRollout;
+    if (!mounted || rollout == null) return;
+    final message = switch (rollout['status']) {
+      'verified' => '新版本已接管，旧端点已排空。',
+      'recovered' => '新版本接管未通过，已核实旧镜像恢复服务。',
+      _ => '接管或恢复状态待核实，旧镜像已保留。',
+    };
+    final history = rollout['imageHistory'] as List;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        constraints: const BoxConstraints(maxWidth: 480),
+        title: Text('Preview · ${rollout['deployment']}'),
+        content: SelectableText(
+          [
+            message,
+            '${rollout['reason']}',
+            for (final item in history.cast<Map>())
+              '${item['reference'] ?? item['id']} · ${item['result']} · ${item['reason']}',
+          ].join('\n'),
+        ),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('完成'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _updatePublicNamespace(
@@ -384,6 +426,7 @@ class _StartWorkspaceServicesDialogState
       Navigator.of(context).pop((
         targetId: deployment.target.id,
         namespaceUid: deployment.namespace.uid,
+        previewRollout: deployment.previewRollout,
       ));
     } catch (error) {
       if (!mounted) return;

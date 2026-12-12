@@ -100,9 +100,12 @@ String _kubeImageRepository(String name) =>
     name.contains('@') ? name.split('@').first : splitImageReference(name).name;
 
 extension KubernetesImageReferenceInventory on KubernetesService {
-  Future<KubernetesImageReferences> readImageReferences() => _read((
-    session,
-  ) async {
+  Future<KubernetesImageReferences> readImageReferences({
+    String? expectedTargetId,
+  }) => _read((session) async {
+    if (expectedTargetId != null && session.target.id != expectedTargetId) {
+      throw KubernetesService._targetChanged;
+    }
     var complete = true;
     final references = <_KubernetesImageReference>[];
     Future<List<_CleanupKubeObject>> collect(String kind, String path) async {

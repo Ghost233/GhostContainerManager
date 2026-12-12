@@ -2227,6 +2227,8 @@ final List<ToolCatalogEntry> kToolCatalog = [
     title: 'Start Local Kubernetes Workspace Services',
     description:
         '在已核实的本机 Kubernetes 目标中，为管理目录创建或复用工作区命名空间，应用项目配置中的 Deployment 和 Service。'
+        '固定 Preview 换版使用 Deployment 注解 io.ghost233.gcm.rollout.mode（web 或 worker）、url（接管探针），web 还须指定 service。'
+        '换版只更新固定 Deployment 的选定容器，读取 previewRollout 查看接管、排空、恢复及旧镜像保留或回收结果。'
         '记录返回的目标、命名空间和对象。测试收尾时用 kubernetes_resource_list 核对本次服务，报告继续保留或待停止的服务。'
         'Pending（如 ErrImageNeverPull）表示当前工作负载未就绪。只删除 Pod 会被控制器重建。'
         '仅在确认 Deployment 归属、无后续依赖并获得授权后，通过项目的 Kubernetes 入口缩容。'
@@ -2256,6 +2258,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'target': JsonObject(),
         'namespace': JsonObject(),
         'resources': JsonArray(items: JsonObject()),
+        'previewRollout': JsonObject(description: '固定 Preview 换版与镜像历史结果'),
       },
       required: ['target', 'namespace', 'resources'],
     ),

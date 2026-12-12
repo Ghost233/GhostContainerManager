@@ -9,7 +9,9 @@ import 'image_models.dart' show isFullImageId, splitImageReference;
 import 'kubernetes_joint_test.dart';
 import 'kubernetes_project_config.dart';
 import 'kubernetes_test_run.dart';
-import 'project_cleanup.dart' show CleanupPreviewMode;
+import 'project_cleanup.dart'
+    show CleanupPreviewMode, ReadImageHistoryReplacement;
+import 'project_service.dart';
 export 'kubernetes_joint_test.dart';
 export 'kubernetes_test_run.dart' show KubernetesTestCleanup;
 
@@ -19,6 +21,7 @@ part 'kubernetes_test_cancellation.dart';
 part 'kubernetes_joint_tests.dart';
 part 'kubernetes_cleanup_preview.dart';
 part 'kubernetes_image_references.dart';
+part 'kubernetes_preview_rollout.dart';
 
 enum KubernetesOwnershipKind { workspace, system, public, unassociated }
 
@@ -77,6 +80,14 @@ abstract interface class KubernetesWriteSession
 
 abstract interface class KubernetesLogSession implements KubernetesReadSession {
   Future<String> readLog(String path);
+}
+
+abstract interface class KubernetesPreviewSession
+    implements KubernetesReadSession {
+  Future<Map<String, dynamic>> patchPreviewDeployment(
+    String path,
+    Map<String, dynamic> body,
+  );
 }
 
 abstract interface class KubernetesTestDeleteSession
@@ -197,12 +208,20 @@ class KubernetesService {
     required this.open,
     this.lookupOwnership,
     this.directoryRegistry,
+    this.projectService,
+    this.readComposeImageReferences,
+    this.previewObservationTimeout = const Duration(seconds: 60),
+    this.previewObservationInterval = const Duration(seconds: 1),
     this.testObservationInterval = const Duration(seconds: 1),
   });
 
   final Future<KubernetesReadSession> Function() open;
   final KubernetesOwnershipLookup? lookupOwnership;
   final DirectoryRegistry? directoryRegistry;
+  final ProjectService? projectService;
+  final ReadImageHistoryReplacement? readComposeImageReferences;
+  final Duration previewObservationTimeout;
+  final Duration previewObservationInterval;
   final Duration testObservationInterval;
   final _testObservers = <String, Timer>{};
   bool _disposed = false;
@@ -337,6 +356,7 @@ class KubernetesService {
       KubernetesTarget target,
       KubernetesNamespace namespace,
       List<KubernetesResource> resources,
+      Map<String, Object?>? previewRollout,
     })
   >
   startWorkspaceServices({
@@ -350,6 +370,7 @@ class KubernetesService {
     if (registry == null) throw _writeUnavailable;
     final workspace = await _canonicalWorkspace(registry, directory);
     final config = await KubernetesProjectConfig.load(workspace, files);
+    final preview = _PreviewConfig.from(config);
     return _read((session) async {
       if (session is! KubernetesWriteSession) throw _writeUnavailable;
       if (expectedTargetId != null && expectedTargetId != session.target.id) {
@@ -373,6 +394,7 @@ class KubernetesService {
                   _object(existing['metadata'])['uid'] != expectedUid)) {
             throw _namespaceChanged;
           }
+          if (preview != null && existing == null) throw _namespaceChanged;
           final raw =
               existing ??
               await session.post('/api/v1/namespaces', {
@@ -386,6 +408,19 @@ class KubernetesService {
             name,
             workspace,
           );
+          if (preview != null) {
+            if (selected.ownership.workspacePath != workspace) {
+              throw _namespaceProtected;
+            }
+            return _rolloutPreview(
+              session,
+              registry,
+              selected,
+              workspace,
+              files,
+              preview,
+            );
+          }
           await registry.registerKubernetesNamespace(
             workspace,
             session.target.id,
@@ -432,6 +467,7 @@ class KubernetesService {
             target: session.target,
             namespace: associated,
             resources: resources,
+            previewRollout: null,
           );
         },
       );

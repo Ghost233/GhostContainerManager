@@ -8,6 +8,12 @@ const _environmentFiles = 'com.docker.compose.project.environment_file';
 
 typedef _RouteResponse = ({String containerId, Set<String> drained});
 
+extension ComposeImageReferenceInventory on ComposeService {
+  Future<List<String>?> readStaticImageReferences(
+    ImageHistoryTransition transition,
+  ) => _registeredComposeImageReferences(transition);
+}
+
 extension _ComposeRollout on ComposeService {
   Future<ComposeRunResult> _protectedRollout(
     ComposeProjectInput input,
@@ -357,15 +363,34 @@ extension _ComposeRollout on ComposeService {
       currentReference: transition.currentReference,
     );
     if (references == null || references.isNotEmpty) return references;
+    return _registeredComposeImageReferences(
+      transition,
+      excludedProject: scope.project,
+      inspected: {...input.files},
+      seen: {
+        jsonEncode([scope.project, input.files, input.envFiles]),
+      },
+    );
+  }
 
+  Future<List<String>?> _registeredComposeImageReferences(
+    ImageHistoryTransition transition, {
+    String? excludedProject,
+    Set<String>? inspected,
+    Set<String>? seen,
+  }) async {
+    final aliases = {
+      transition.previousReference,
+      transition.previousImageId,
+      ...transition.previousAliases,
+    }.map(_normalizedReference).toSet();
+    final references = <String>[];
     final containers = await _containerService.readRuntimeContainers(
       labels: [ComposeService.projectLabel],
     );
     final owners = await _registry.containerOwners();
-    final inspected = <String>{...input.files};
-    final seen = {
-      jsonEncode([scope.project, input.files, input.envFiles]),
-    };
+    final inspectedFiles = inspected ?? <String>{};
+    final seenSources = seen ?? <String>{};
     Future<bool> inspectSource(String owner, ComposeProjectInput source) async {
       final key = jsonEncode([
         source.projectName,
@@ -381,8 +406,8 @@ extension _ComposeRollout on ComposeService {
       )) {
         return false;
       }
-      if (!seen.add(key)) return true;
-      inspected.addAll(source.files);
+      if (!seenSources.add(key)) return true;
+      inspectedFiles.addAll(source.files);
       final external = await _readConfig(
         ComposeProjectInput(
           files: source.files,
@@ -400,7 +425,7 @@ extension _ComposeRollout on ComposeService {
 
     for (final container in containers) {
       final project = container.labels[ComposeService.projectLabel];
-      if (project == scope.project) continue;
+      if (excludedProject != null && project == excludedProject) continue;
       final id = container.dockerId;
       final owner = owners[id];
       if (project == null ||
@@ -446,7 +471,7 @@ extension _ComposeRollout on ComposeService {
       }
       await for (final entry in directory.list(followLinks: false)) {
         if (!_composeFilename.hasMatch(entry.uri.pathSegments.last) ||
-            !inspected.add(entry.path)) {
+            !inspectedFiles.add(entry.path)) {
           continue;
         }
         if (entry is! File ||

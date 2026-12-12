@@ -228,6 +228,18 @@ extension ProjectImageHistory on ProjectCleanup {
               '提交前检测到新的静态引用。',
             );
           }
+          final currentKubernetes = await readKubernetesImages();
+          final currentProtection = currentKubernetes.protectionFor(
+            previous.identity,
+            knownReferences: {previous.reference, ...aliases},
+            verifiedLocalDigests: digests,
+          );
+          if (currentProtection.reasons.isNotEmpty) {
+            throw ImageDeletionBlocked(
+              currentProtection.reasons.first,
+              '提交前检测到 Kubernetes 镜像保护。',
+            );
+          }
           final latest = await _images.inspect(current.reference);
           if (_images.requireImageId(latest) != current.identity ||
               latest.labels[_projectLabel] != project) {

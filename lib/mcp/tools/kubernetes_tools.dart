@@ -120,12 +120,14 @@ void registerKubernetesTools(
         data: <String, Object?>{
           'target': result.target.toWire(),
           'namespace': result.namespace.toWire(),
+          'previewRollout': ?result.previewRollout,
           'resources': result.resources
               .map((resource) => resource.toWire())
               .toList(),
         },
-        summary:
-            '已在命名空间 ${result.namespace.name} 应用 ${result.resources.length} 个工作区服务对象。',
+        summary: result.previewRollout == null
+            ? '已在命名空间 ${result.namespace.name} 应用 ${result.resources.length} 个工作区服务对象。'
+            : '固定 Preview ${result.previewRollout!['deployment']} · ${result.previewRollout!['status']}（${result.previewRollout!['reason']}）',
       );
     }),
   );

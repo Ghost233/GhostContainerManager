@@ -333,6 +333,7 @@ class LocalKubernetes {
 class _LocalSession
     implements
         KubernetesWriteSession,
+        KubernetesPreviewSession,
         KubernetesLogSession,
         KubernetesTestStopSession {
   _LocalSession(this._client, this.target, this.defaultNamespace);
@@ -362,6 +363,17 @@ class _LocalSession
   @override
   Future<Map<String, dynamic>> apply(String path, Map<String, dynamic> body) =>
       _write('PATCH', path, body);
+
+  @override
+  Future<Map<String, dynamic>> patchPreviewDeployment(
+    String path,
+    Map<String, dynamic> body,
+  ) => _write(
+    'PATCH',
+    path,
+    body,
+    patchType: 'application/strategic-merge-patch+json',
+  );
 
   @override
   Future<void> deleteTestObject(

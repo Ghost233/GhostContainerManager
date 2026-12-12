@@ -128,6 +128,9 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
         KubernetesService(
           open: const LocalKubernetes().open,
           directoryRegistry: _projectService.directoryRegistry,
+          projectService: _projectService,
+          readComposeImageReferences: (transition) =>
+              _composeService.readStaticImageReferences(transition),
         );
     _composeService = ComposeService(
       bridge: bridge,

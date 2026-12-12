@@ -63,6 +63,7 @@ class _WorkspaceKubernetesService extends KubernetesService {
   final deployment = Completer<void>();
   final calls = <({String directory, List<String> files, String? targetId})>[];
   GcmException? startError;
+  Map<String, Object?>? previewRollout;
   var namespaceReads = 0;
   static const directory = '/工程/一个带有中文及空格的 Kubernetes 项目/服务部署配置';
   static const deploymentFile = '$directory/k8s/web.yaml';
@@ -145,6 +146,7 @@ class _WorkspaceKubernetesService extends KubernetesService {
       KubernetesTarget target,
       KubernetesNamespace namespace,
       List<KubernetesResource> resources,
+      Map<String, Object?>? previewRollout,
     })
   >
   startWorkspaceServices({
@@ -158,7 +160,12 @@ class _WorkspaceKubernetesService extends KubernetesService {
     calls.add((directory: directory, files: files, targetId: expectedTargetId));
     if (startError case final error?) throw error;
     await deployment.future;
-    return (target: fixture.target, namespace: namespace, resources: resources);
+    return (
+      target: fixture.target,
+      namespace: namespace,
+      resources: resources,
+      previewRollout: previewRollout,
+    );
   }
 }
 
@@ -443,6 +450,59 @@ void main() {
         scrollable: inventory.last,
       );
       expect(find.text('project-web'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Kubernetes shows the Preview result and retained image reasons at narrow scale',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 600);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final service = _WorkspaceKubernetesService(KubernetesFixture())
+        ..previewRollout = {
+          'deployment': 'project-web',
+          'status': 'verified',
+          'reason': 'takeoverAndDrainVerified',
+          'imageHistory': [
+            {
+              'reference': 'project-web-v1:latest',
+              'result': 'retained',
+              'reason': 'staticReference',
+            },
+          ],
+        };
+      await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
+      await tester.tap(find.text('Kubernetes'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '启动工作区服务'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '管理目录'),
+        _WorkspaceKubernetesService.directory,
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, '项目文件'),
+        _WorkspaceKubernetesService.deploymentFile,
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '启动'));
+      await tester.pump();
+      service.deployment.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Preview · project-web'), findsOneWidget);
+      expect(
+        find.textContaining(
+          'project-web-v1:latest · retained · staticReference',
+        ),
+        findsOneWidget,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );

@@ -1,6 +1,39 @@
 part of 'project_service.dart';
 
 extension ProjectServiceImageHistory on ProjectService {
+  /// Maps a native image or manifest digest without consulting mutable tags.
+  Future<String?> resolveKubernetesImageDigest(String digest) async {
+    if (!isFullImageId(digest)) return null;
+    final candidates = <String>{};
+    for (final image in await _imageService.listImages()) {
+      final id = image.digest;
+      if (id == null || !isFullImageId(id)) return null;
+      if (id == digest ||
+          image.repoDigests.any((alias) => alias.split('@').last == digest)) {
+        candidates.add(id);
+      }
+    }
+    return candidates.singleOrNull;
+  }
+
+  /// Pairs a native Pod image ID with two builds registered for this directory.
+  Future<({ImageHistoryReplacement replacement, String currentImageId})?>
+  kubernetesBuildReplacement({
+    required String path,
+    required String directoryIdentity,
+    required String previousImageId,
+    required String previousReference,
+    required String currentReference,
+  }) async => previousReference == currentReference
+      ? null
+      : _registeredBuildReplacement(
+          path: path,
+          directoryIdentity: directoryIdentity,
+          previousImageId: previousImageId,
+          currentReference: currentReference,
+          rollbackReference: previousReference,
+        );
+
   /// Resolves immutable runtime identities to the IDs returned by project_build.
   Future<({ImageHistoryReplacement replacement, String currentImageId})?>
   composeBuildReplacement({
@@ -8,6 +41,20 @@ extension ProjectServiceImageHistory on ProjectService {
     required String directoryIdentity,
     required String previousImageId,
     required String currentReference,
+  }) => _registeredBuildReplacement(
+    path: path,
+    directoryIdentity: directoryIdentity,
+    previousImageId: previousImageId,
+    currentReference: currentReference,
+  );
+
+  Future<({ImageHistoryReplacement replacement, String currentImageId})?>
+  _registeredBuildReplacement({
+    required String path,
+    required String directoryIdentity,
+    required String previousImageId,
+    required String currentReference,
+    String? rollbackReference,
   }) async {
     final scope = await _cleanupScope(path);
     final project = scope.project;
@@ -19,28 +66,43 @@ extension ProjectServiceImageHistory on ProjectService {
     final currentImageId = await _imageIdBeforeBuild(currentReference);
     if (currentImageId == null ||
         currentImageId == previousImageId ||
-        await _imageIdBeforeBuild(previousImageId) != previousImageId) {
+        await _imageIdBeforeBuild(previousImageId) != previousImageId ||
+        (rollbackReference != null &&
+            await _imageIdBeforeBuild(rollbackReference) != previousImageId)) {
       return null;
     }
     final rows = (await _cleanup.resources(project)).where(
       (row) =>
           row['kind'] == 'image' &&
           row['buildPath'] == scope.path &&
-          row['buildDirectoryIdentity'] == directoryIdentity &&
-          row['reference'] == currentReference,
+          row['buildDirectoryIdentity'] == directoryIdentity,
     );
-    final old = rows.where((row) => row['identity'] == previousImageId);
-    final current = rows.where((row) => row['identity'] == currentImageId);
-    if (old.length != 1 ||
-        current.length != 1 ||
-        current.single['buildPredecessor'] != old.single['id']) {
+    final oldReference = rollbackReference ?? currentReference;
+    final old = rows
+        .where(
+          (row) =>
+              row['reference'] == oldReference &&
+              row['identity'] == previousImageId,
+        )
+        .singleOrNull;
+    final current = rows
+        .where(
+          (row) =>
+              row['reference'] == currentReference &&
+              row['identity'] == currentImageId,
+        )
+        .singleOrNull;
+    if (old == null ||
+        current == null ||
+        (rollbackReference == null &&
+            current['buildPredecessor'] != old['id'])) {
       return null;
     }
     return (
       replacement: ImageHistoryReplacement(
         path: scope.path,
-        previousResourceId: old.single['id']! as String,
-        currentResourceId: current.single['id']! as String,
+        previousResourceId: old['id']! as String,
+        currentResourceId: current['id']! as String,
       ),
       currentImageId: currentImageId,
     );

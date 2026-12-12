@@ -61,6 +61,7 @@ class _WorkspaceKubernetesService extends KubernetesService {
       KubernetesTarget target,
       KubernetesNamespace namespace,
       List<KubernetesResource> resources,
+      Map<String, Object?>? previewRollout,
     })
   >
   startWorkspaceServices({
@@ -84,6 +85,7 @@ class _WorkspaceKubernetesService extends KubernetesService {
       targetId: expectedTargetId,
     ));
     return (
+      previewRollout: null,
       target: KubernetesTarget(
         context: 'fixture-local',
         server: Uri.parse('https://127.0.0.1:16443'),
