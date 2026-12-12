@@ -15,227 +15,282 @@ import '../../ui/text.dart';
 import 'mcp_settings_controller.dart';
 import '../system/readiness_controller.dart';
 
-class SettingsPage extends StatelessWidget {
+class SettingsPage extends StatefulWidget {
   const SettingsPage({
     super.key,
     required this.mcp,
     required this.menuBar,
     this.readiness,
     this.selectDirectory,
+    this.mcpFirst = false,
   });
 
   final McpSettingsController mcp;
   final MenuBarController menuBar;
   final ReadinessController? readiness;
   final Future<String?> Function()? selectDirectory;
+  final bool mcpFirst;
+
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  final _scroll = ScrollController();
+
+  @override
+  void didUpdateWidget(covariant SettingsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.mcpFirst != widget.mcpFirst && _scroll.hasClients) {
+      _scroll.jumpTo(0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: mcp,
-      builder: (context, _) {
-        return ListView(
-          padding: const EdgeInsets.all(24),
-          children: [
-            Text('设置', style: Theme.of(context).textTheme.titleLarge),
-            const SizedBox(height: 24),
-            _GeneralSection(menuBar: menuBar),
-            const SizedBox(height: 24),
-            _McpSection(mcp: mcp),
-            const SizedBox(height: 24),
-            if (readiness != null) ...[
-              _RuntimeDirectorySection(
-                controller: readiness!,
-                selectDirectory: selectDirectory,
+    final general = _GeneralSection(
+      key: const ValueKey('general'),
+      menuBar: widget.menuBar,
+    );
+    final mcpSection = _McpSection(key: const ValueKey('mcp'), mcp: widget.mcp);
+    return LayoutBuilder(
+      builder: (context, constraints) => SizedBox.expand(
+        child: SingleChildScrollView(
+          controller: _scroll,
+          padding: EdgeInsets.all(constraints.maxWidth < 600 ? 16 : 24),
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 640),
+              child: FocusTraversalGroup(
+                policy: WidgetOrderTraversalPolicy(),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      widget.mcpFirst ? 'MCP' : '设置',
+                      style: Theme.of(context).textTheme.titleLarge,
+                    ),
+                    const SizedBox(height: 24),
+                    if (widget.mcpFirst) ...[
+                      mcpSection,
+                      const SizedBox(height: 24),
+                    ],
+                    general,
+                    const SizedBox(height: 24),
+                    if (!widget.mcpFirst) ...[
+                      mcpSection,
+                      const SizedBox(height: 24),
+                    ],
+                    if (widget.readiness != null) ...[
+                      const SectionCard(
+                        title: 'Docker 连接',
+                        child: Text(
+                          '沿用当前 Docker context、DOCKER_HOST 与 TLS 配置。数据目录由所选引擎管理。',
+                        ),
+                      ),
+                      const SizedBox(height: 24),
+                    ],
+                    const _AboutSection(),
+                  ],
+                ),
               ),
-              const SizedBox(height: 24),
-            ],
-            const _AboutSection(),
-          ],
-        );
-      },
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
 
-class _RuntimeDirectorySection extends StatelessWidget {
-  const _RuntimeDirectorySection({
-    required this.controller,
-    this.selectDirectory,
-  });
-  final ReadinessController controller;
-  final Future<String?> Function()? selectDirectory;
-  @override
-  Widget build(BuildContext context) => const SectionCard(
-    title: 'Docker 连接',
-    child: Text('沿用当前 Docker context、DOCKER_HOST 与 TLS 配置。数据目录由所选引擎管理。'),
-  );
-}
-
 class _GeneralSection extends StatelessWidget {
-  const _GeneralSection({required this.menuBar});
+  const _GeneralSection({super.key, required this.menuBar});
 
   final MenuBarController menuBar;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return SectionCard(
-      title: '通用',
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            '外观',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: GcmColors.textSecondary(context),
+    return ListenableBuilder(
+      listenable: menuBar,
+      builder: (context, _) => SectionCard(
+        title: '通用',
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '外观',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: GcmColors.textSecondary(context),
+              ),
             ),
-          ),
-          ListenableBuilder(
-            listenable: menuBar,
-            builder: (context, _) => Column(
-              children: [
-                SwitchListTile(
-                  key: const Key('settings-menu-bar-visible'),
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('显示菜单栏图标'),
-                  subtitle: const Text('在 macOS 菜单栏显示运行状态和快捷操作'),
-                  value: menuBar.visible,
-                  onChanged: (value) => unawaited(menuBar.setVisible(value)),
-                ),
-                if (menuBar.lastError != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Text(
-                      '菜单栏操作失败：${menuBar.lastError}',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: GcmColors.stateFailed(context),
-                      ),
-                    ),
-                  ),
-              ],
+            SwitchListTile(
+              key: const Key('settings-menu-bar-visible'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('显示菜单栏图标'),
+              subtitle: const Text('在 macOS 菜单栏显示运行状态和快捷操作'),
+              value: menuBar.visible,
+              onChanged: menuBar.savingPreferences
+                  ? null
+                  : (value) => unawaited(menuBar.setVisible(value)),
             ),
-          ),
-          const SizedBox(height: 16),
-          Text(
-            '行为',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: GcmColors.textSecondary(context),
+            const SizedBox(height: 16),
+            Text(
+              '行为',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: GcmColors.textSecondary(context),
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
-          ListenableBuilder(
-            listenable: menuBar,
-            builder: (context, _) => DropdownButtonFormField<String>(
+            const SizedBox(height: 12),
+            InputDecorator(
               key: const Key('settings-default-start-page'),
-              initialValue: menuBar.defaultStartPage,
               decoration: const InputDecoration(
                 labelText: '默认启动页',
                 helperText: '下次启动主窗口时显示',
+                helperMaxLines: 2,
                 border: OutlineInputBorder(),
                 isDense: true,
               ),
-              items: kDefaultStartPages
-                  .map(
-                    (page) => DropdownMenuItem<String>(
-                      value: page,
-                      child: Text(page),
-                    ),
-                  )
-                  .toList(),
-              onChanged: (page) {
-                if (page != null) {
-                  unawaited(menuBar.setDefaultStartPage(page));
-                }
-              },
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<String>(
+                  value: menuBar.defaultStartPage,
+                  isExpanded: true,
+                  isDense: true,
+                  itemHeight: null,
+                  items: [
+                    for (final page in kDefaultStartPages)
+                      DropdownMenuItem(value: page, child: Text(page)),
+                  ],
+                  onChanged: menuBar.savingPreferences
+                      ? null
+                      : (page) {
+                          if (page != null) {
+                            unawaited(menuBar.setDefaultStartPage(page));
+                          }
+                        },
+                ),
+              ),
             ),
-          ),
-          const SizedBox(height: 16),
-          DropdownButtonFormField<String>(
-            key: const Key('settings-language'),
-            initialValue: 'zh',
-            decoration: const InputDecoration(
-              labelText: '语言',
-              helperText: 'v1 仅支持中文',
-              border: OutlineInputBorder(),
-              isDense: true,
+            if (menuBar.savingPreferences)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text('正在保存偏好…'),
+              ),
+            if (menuBar.lastError case final message?)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: _SettingsError(message: message),
+              ),
+            const SizedBox(height: 16),
+            DropdownButtonFormField<String>(
+              key: const Key('settings-language'),
+              initialValue: 'zh',
+              isExpanded: true,
+              decoration: const InputDecoration(
+                labelText: '语言',
+                helperText: 'v1 仅支持中文',
+                helperMaxLines: 2,
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+              items: const [
+                DropdownMenuItem<String>(value: 'zh', child: Text('中文')),
+              ],
+              onChanged: null,
             ),
-            items: const [
-              DropdownMenuItem<String>(value: 'zh', child: Text('中文')),
-            ],
-            onChanged: null,
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
 }
 
+class _SettingsError extends StatelessWidget {
+  const _SettingsError({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    liveRegion: true,
+    child: Text(
+      message,
+      style: Theme.of(context).textTheme.bodySmall
+          ?.copyWith(color: GcmColors.stateFailed(context)),
+    ),
+  );
+}
+
 class _McpSection extends StatelessWidget {
-  const _McpSection({required this.mcp});
+  const _McpSection({super.key, required this.mcp});
 
   final McpSettingsController mcp;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        SectionCard(
-          title: 'MCP 服务',
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('启用内置 MCP server'),
-                subtitle: const Text('HTTP（仅 127.0.0.1）+ stdio 瘦代理'),
-                value: mcp.enabled,
-                onChanged: mcp.setEnabled,
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  SizedBox(width: 160, child: _PortField(mcp: mcp)),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Text(
-                      mcp.running
-                          ? '运行中：${mcp.endpoint}'
-                          : (mcp.enabled ? '未运行' : '已停用'),
-                      style: theme.textTheme.bodySmall,
+    return ListenableBuilder(
+      listenable: mcp,
+      builder: (context, _) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SectionCard(
+            title: 'MCP 服务',
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('启用内置 MCP server'),
+                  subtitle: const Text('HTTP（仅 127.0.0.1）+ stdio 瘦代理'),
+                  value: mcp.enabled,
+                  onChanged: mcp.busy ? null : mcp.setEnabled,
+                ),
+                const SizedBox(height: 8),
+                _PortField(mcp: mcp, port: mcp.boundPort ?? mcp.port),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    StateDot(state: mcp.running ? 'running' : 'stopped'),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        mcp.running ? '运行中' : (mcp.enabled ? '未运行' : '已停用'),
+                        style: theme.textTheme.bodySmall,
+                      ),
                     ),
+                  ],
+                ),
+                if (mcp.running) ...[
+                  const SizedBox(height: 4),
+                  Tooltip(
+                    message: mcp.endpoint,
+                    child: CopyValue(value: mcp.endpoint),
                   ),
                 ],
-              ),
-              if (mcp.lastError != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  mcp.lastError!,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: GcmColors.stateFailed(context),
-                  ),
-                ),
+                if (mcp.busy) const Text('正在应用 MCP 设置…'),
+                if (mcp.lastError case final message?) ...[
+                  const SizedBox(height: 8),
+                  _SettingsError(message: message),
+                ],
               ],
-              if (mcp.running) ...[
-                const SizedBox(height: 8),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: CopyValue(value: mcp.endpoint),
-                ),
-              ],
-            ],
+            ),
           ),
-        ),
-        const SizedBox(height: 12),
-        SectionCard(
-          title: '最近调用',
-          child: mcp.recentCalls.isEmpty
-              ? Text('暂无 MCP 调用记录', style: theme.textTheme.bodySmall)
-              : _RecentCallsList(records: mcp.recentCalls),
-        ),
-      ],
+          const SizedBox(height: 12),
+          SectionCard(
+            title: '最近调用',
+            child: mcp.recentCalls.isEmpty
+                ? Text('暂无 MCP 调用记录', style: theme.textTheme.bodySmall)
+                : _RecentCallsList(records: mcp.recentCalls),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -258,42 +313,53 @@ class _RecentCallsList extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         for (final record in records)
-          SizedBox(
-            height: 32,
-            child: Row(
-              children: [
-                Icon(
-                  record.succeeded
-                      ? Icons.check_circle_outline
-                      : Icons.error_outline,
-                  size: 14,
-                  color: record.succeeded
-                      ? GcmColors.success
-                      : GcmColors.stateFailed(context),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    record.tool,
-                    style: mono,
-                    overflow: TextOverflow.ellipsis,
+          ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 32),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Tooltip(
+                    message: record.succeeded ? '成功' : '失败',
+                    child: Icon(
+                      record.succeeded
+                          ? Icons.check_circle_outline
+                          : Icons.error_outline,
+                      size: 16,
+                      color: GcmColors.stateColorOf(
+                        context,
+                        record.succeeded ? 'running' : 'failed',
+                      ),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  '${_two(record.startedAt.hour)}:'
-                  '${_two(record.startedAt.minute)}:'
-                  '${_two(record.startedAt.second)}',
-                  style: theme.textTheme.bodySmall,
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  '${record.duration.inMilliseconds}ms',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: GcmColors.textSecondary(context),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        Tooltip(
+                          message: record.tool,
+                          child: Text(record.tool, style: mono),
+                        ),
+                        Text(
+                          '${_two(record.startedAt.hour)}:'
+                          '${_two(record.startedAt.minute)}:'
+                          '${_two(record.startedAt.second)}',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                        Text(
+                          '${record.duration.inMilliseconds}ms',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: GcmColors.textSecondary(context),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
       ],
@@ -302,9 +368,10 @@ class _RecentCallsList extends StatelessWidget {
 }
 
 class _PortField extends StatefulWidget {
-  const _PortField({required this.mcp});
+  const _PortField({required this.mcp, required this.port});
 
   final McpSettingsController mcp;
+  final int port;
 
   @override
   State<_PortField> createState() => _PortFieldState();
@@ -312,7 +379,7 @@ class _PortField extends StatefulWidget {
 
 class _PortFieldState extends State<_PortField> {
   late final TextEditingController _controller = TextEditingController(
-    text: '${widget.mcp.port}',
+    text: '${widget.port}',
   );
 
   @override
@@ -321,22 +388,71 @@ class _PortFieldState extends State<_PortField> {
     super.dispose();
   }
 
+  String? _validationError;
+
+  @override
+  void didUpdateWidget(covariant _PortField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.port != widget.port) {
+      _controller.text = '${widget.port}';
+      _validationError = null;
+    }
+  }
+
+  Future<void> _submit() async {
+    if (!widget.mcp.enabled || widget.mcp.busy) return;
+    final value = int.tryParse(_controller.text);
+    if (value == null || value < 1 || value > 65535) {
+      setState(() => _validationError = '请输入 1–65535 之间的端口');
+      return;
+    }
+    setState(() => _validationError = null);
+    final mcp = widget.mcp;
+    await mcp.setPort(value);
+    if (mounted && mcp.lastError == null) {
+      _controller.text = '${mcp.boundPort ?? mcp.port}';
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return TextField(
-      decoration: const InputDecoration(labelText: '端口', isDense: true),
-      keyboardType: TextInputType.number,
-      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-      controller: _controller,
-      enabled: widget.mcp.enabled,
-      onSubmitted: (raw) {
-        final value = int.tryParse(raw);
-        if (value != null && value > 0 && value <= 65535) {
-          widget.mcp.setPort(value);
-        } else {
-          _controller.text = '${widget.mcp.port}'; // 非法输入回退
-        }
-      },
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.start,
+      children: [
+        SizedBox(
+          width: 220,
+          child: TextField(
+            decoration: InputDecoration(
+              labelText: '端口',
+              errorText: _validationError,
+              errorMaxLines: 3,
+              border: const OutlineInputBorder(),
+              isDense: true,
+            ),
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            controller: _controller,
+            enabled: widget.mcp.enabled,
+            readOnly: widget.mcp.busy,
+            onChanged: (_) {
+              if (_validationError != null) {
+                setState(() => _validationError = null);
+              }
+            },
+            onEditingComplete:
+                () {}, // Keep focus so a failed edit can be corrected.
+            onSubmitted: (_) => unawaited(_submit()),
+          ),
+        ),
+        OutlinedButton(
+          onPressed: widget.mcp.enabled && !widget.mcp.busy
+              ? () => unawaited(_submit())
+              : null,
+          child: const Text('应用端口'),
+        ),
+      ],
     );
   }
 }

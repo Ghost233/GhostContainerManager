@@ -135,6 +135,23 @@ void main() {
     expect(channel.startPageWrites, ['设置']);
   });
 
+  test('保存偏好后显示平台读回值并提示不一致', () async {
+    final containers = ContainerService(bridge: FakeContainerBridge());
+    addTearDown(containers.dispose);
+    final channel = _FakeMenuBarChannel();
+    final controller = MenuBarController(
+      containers: containers,
+      channel: channel,
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    channel.preferences = const MenuBarPreferences(defaultStartPage: '镜像');
+    await controller.setDefaultStartPage('设置');
+    expect(controller.defaultStartPage, '镜像');
+    expect(controller.lastError, contains('读回'));
+    expect(channel.loadPreferencesCalls, 2);
+  });
+
   test('菜单状态：空态、最多 5 项与快捷停止均经过 Service', () async {
     final bridge = FakeContainerBridge();
     final service = ContainerService(bridge: bridge);

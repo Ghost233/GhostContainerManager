@@ -215,11 +215,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
 
   @override
   void dispose() {
-    // E04: shut owned resources down in order — MCP server first (stops
-    // serving tool calls), then the container polling service, then the
-    // readiness controller. McpSettingsController keeps its own ownership;
-    // the public switch stops the server without reaching into settings.
-    unawaited(_mcp.setEnabled(false));
+    // Stop the MCP listener before disposing its shared services.
     _mcp.dispose();
     _kubernetesService.dispose();
     _auditLifecycle?.dispose();

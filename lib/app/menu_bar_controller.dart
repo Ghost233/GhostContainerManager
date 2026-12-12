@@ -172,6 +172,7 @@ class MenuBarController extends ChangeNotifier {
   String _defaultStartPage = '容器';
   String? _lastError;
   bool _initialized = false;
+  bool _disposed = false;
 
   List<MenuBarContainer> get runningContainers => _runningContainers;
   int get totalRunning => _totalRunning;
@@ -209,34 +210,59 @@ class MenuBarController extends ChangeNotifier {
 
   Future<void> showWindow() => _channel.showWindow();
 
+  bool _savingPreferences = false;
+  bool get savingPreferences => _savingPreferences;
+
   Future<void> setVisible(bool value) async {
-    if (_visible == value) return;
+    if (_savingPreferences || _visible == value) return;
     final previous = _visible;
     _visible = value;
-    notifyListeners();
-    try {
-      await _channel.setVisible(value);
-    } catch (error) {
-      _visible = previous;
-      _lastError = '$error';
-      notifyListeners();
-    }
+    await _savePreference(
+      label: '菜单栏图标',
+      write: () => _channel.setVisible(value),
+      matches: (preferences) => preferences.visible == value,
+      rollback: () => _visible = previous,
+    );
   }
 
   Future<void> setDefaultStartPage(String value) async {
     if (!kDefaultStartPages.contains(value)) {
       throw ArgumentError.value(value, 'value', 'Unsupported start page');
     }
-    if (_defaultStartPage == value) return;
+    if (_savingPreferences || _defaultStartPage == value) return;
     final previous = _defaultStartPage;
     _defaultStartPage = value;
+    await _savePreference(
+      label: '默认启动页',
+      write: () => _channel.setDefaultStartPage(value),
+      matches: (preferences) => preferences.defaultStartPage == value,
+      rollback: () => _defaultStartPage = previous,
+    );
+  }
+
+  Future<void> _savePreference({
+    required String label,
+    required Future<void> Function() write,
+    required bool Function(MenuBarPreferences) matches,
+    required VoidCallback rollback,
+  }) async {
+    _savingPreferences = true;
+    _lastError = null;
     notifyListeners();
+    var written = false;
     try {
-      await _channel.setDefaultStartPage(value);
+      await write();
+      written = true;
+      final preferences = await _channel.loadPreferences();
+      _visible = preferences.visible;
+      _defaultStartPage = preferences.defaultStartPage;
+      if (!matches(preferences)) _lastError = '$label的读回值与请求不一致';
     } catch (error) {
-      _defaultStartPage = previous;
-      _lastError = '$error';
-      notifyListeners();
+      rollback();
+      _lastError = written ? '无法读回$label：$error' : '无法保存$label：$error';
+    } finally {
+      _savingPreferences = false;
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -292,6 +318,7 @@ class MenuBarController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     unawaited(_snapshotSubscription?.cancel());
     unawaited(_activitySubscription?.cancel());
     unawaited(_actionSubscription?.cancel());

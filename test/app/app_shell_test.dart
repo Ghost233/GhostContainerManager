@@ -880,6 +880,59 @@ void main() {
     expect(find.text('暂无容器'), findsOneWidget);
   });
 
+  testWidgets('窄窗双倍中文下 MCP 和设置共用键盘表单与草稿', (tester) async {
+    tester.view.physicalSize = const Size(640, 480);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await _pumpApp(tester, FakeContainerBridge());
+    final mcpNav = find.byTooltip('MCP');
+    final settingsNav = find.byTooltip('设置');
+    final sidebar = find.descendant(
+      of: find.byKey(const Key('navigation-pane')),
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(settingsNav, 120, scrollable: sidebar);
+    await tester.ensureVisible(mcpNav);
+    await tester.tap(mcpNav);
+    await tester.pumpAndSettle();
+    final port = find.byType(TextField);
+    await tester.ensureVisible(port);
+    await tester.enterText(port, '65536');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    final input = find.byType(EditableText);
+    expect(
+      tester.widget<EditableText>(input).focusNode.hasPrimaryFocus,
+      isTrue,
+    );
+    expect(find.text('请输入 1–65535 之间的端口'), findsOneWidget);
+
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+    await tester.pumpAndSettle();
+    expect(Theme.of(tester.element(port)).brightness, Brightness.dark);
+    expect(tester.widget<TextField>(port).controller!.text, '65536');
+
+    await tester.tap(settingsNav);
+    await tester.pump();
+    await tester.tap(mcpNav);
+    await tester.pump();
+    expect(find.byType(SettingsPage), findsOneWidget);
+    expect(tester.widget<TextField>(port).controller!.text, '65536');
+    await tester.enterText(port, '045123');
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    final apply = find.widgetWithText(OutlinedButton, '应用端口');
+    expect(apply.hitTestable(), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(port).controller!.text, '45123');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('主内容 180ms easeInOut 渐隐渐现，侧栏高亮即时更新', (tester) async {
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1;

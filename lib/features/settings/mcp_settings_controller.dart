@@ -80,10 +80,10 @@ class McpSettingsController extends ChangeNotifier {
   /// 监听端口（issue #16：默认 35731）。
   int port = GcmMcpServer.defaultPort;
 
-  bool running = false;
+  bool get running => _server?.running ?? false;
 
   /// 实际绑定端口（启动后有效）。
-  int? boundPort;
+  int? get boundPort => _server?.boundPort;
 
   /// 最近一次启动/停止失败原因。
   String? lastError;
@@ -93,25 +93,51 @@ class McpSettingsController extends ChangeNotifier {
 
   String get endpoint => 'http://127.0.0.1:${boundPort ?? port}/mcp';
 
+  bool _busy = false;
+  bool get busy => _busy;
+
   /// App 启动时按 [enabled] 初始同步一次。
-  Future<void> sync() => enabled ? _start() : _stop();
+  Future<void> sync() => _run(enabled ? '启动' : '停止', () async {
+    if (enabled) {
+      if (!running) await _start(port);
+    } else {
+      await _stop();
+    }
+  });
 
   Future<void> setEnabled(bool value) async {
-    if (enabled == value) return;
+    if (_busy || _disposed || enabled == value) return;
     enabled = value;
-    notifyListeners();
     await sync();
   }
 
-  Future<void> setPort(int value) async {
-    if (port == value) return;
-    port = value;
-    notifyListeners();
-    if (running) await _start(); // 运行中改端口 → 重启生效
+  Future<void> setPort(int value) {
+    final bind = enabled && (running || lastError != null);
+    return _run('启动', () async {
+      if (bind && value != boundPort) {
+        await _start(value);
+      } else {
+        port = value;
+      }
+    });
   }
 
-  Future<void> _start() async {
-    await _stop();
+  Future<void> _run(String action, Future<void> Function() operation) async {
+    if (_busy || _disposed) return;
+    _busy = true;
+    lastError = null;
+    notifyListeners();
+    try {
+      await operation();
+    } catch (error) {
+      lastError = 'MCP server $action失败：$error';
+    } finally {
+      _busy = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<void> _start(int requestedPort) async {
     final server = GcmMcpServer(
       systemService: _systemService,
       containerService: _containerService,
@@ -122,36 +148,36 @@ class McpSettingsController extends ChangeNotifier {
       projectService: _projectService,
       registryService: _registryService,
       kubernetesService: _kubernetesService,
-      port: port,
+      port: requestedPort,
       auditor: _auditor,
     );
-    try {
-      await server.start();
-      _server = server;
-      running = true;
-      boundPort = server.boundPort;
-      lastError = null;
-    } catch (e) {
-      running = false;
-      boundPort = null;
-      lastError = 'MCP server 启动失败：$e';
+    // Bind the replacement first so a conflict keeps existing sessions live.
+    await server.start();
+    if (_disposed) {
+      await server.stop();
+      return;
     }
-    if (!_disposed) notifyListeners();
+    final previous = _server;
+    _server = server;
+    port = requestedPort;
+    await previous?.stop();
   }
 
   Future<void> _stop() async {
     final server = _server;
     _server = null;
-    running = false;
-    boundPort = null;
     await server?.stop();
-    if (!_disposed) notifyListeners();
   }
 
   @override
   void dispose() {
     _disposed = true;
-    _auditorSub?.cancel();
+    unawaited(
+      _stop().catchError((Object error) {
+        debugPrint('MCP server 停止失败：$error');
+      }),
+    );
+    unawaited(_auditorSub?.cancel());
     _auditorSub = null;
     if (_ownsAuditor) _auditor.dispose();
     super.dispose();

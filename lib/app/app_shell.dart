@@ -308,7 +308,11 @@ class _AppShellState extends State<AppShell> {
                               switchInCurve: GcmMotion.pageSwitchCurve,
                               switchOutCurve: GcmMotion.pageSwitchCurve,
                               child: KeyedSubtree(
-                                key: ValueKey(kSidebarItems[_selected]),
+                                key: ValueKey(
+                                  kSidebarItems[_selected] == 'MCP'
+                                      ? '设置'
+                                      : kSidebarItems[_selected],
+                                ),
                                 child: _page(context),
                               ),
                             ),
@@ -436,6 +440,7 @@ class _AppShellState extends State<AppShell> {
           mcp: widget.mcp,
           menuBar: widget.menuBar,
           readiness: widget.readiness,
+          mcpFirst: title == 'MCP',
         );
       default:
         return PlaceholderSectionPage(

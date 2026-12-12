@@ -226,7 +226,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(mcp.running, isTrue, reason: mcp.lastError ?? 'no error recorded');
-    expect(find.textContaining('运行中：http://127.0.0.1:'), findsOneWidget);
+    expect(find.text('运行中'), findsOneWidget);
+    expect(find.text(mcp.endpoint), findsOneWidget);
     expect(find.byKey(Key('copy-value-${mcp.endpoint}')), findsOneWidget);
 
     await tester.tap(find.widgetWithText(SwitchListTile, '启用内置 MCP server'));
@@ -237,14 +238,60 @@ void main() {
     expect(mcp.running, isFalse);
   });
 
+  testWidgets('非法端口保留键盘输入并就地提示，修正后显示当前端口', (tester) async {
+    final mcp = _controller();
+    addTearDown(mcp.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SettingsPage(mcp: mcp, menuBar: _menuBar()),
+        ),
+      ),
+    );
+    final port = find.byType(TextField);
+    await tester.ensureVisible(port);
+    await tester.enterText(port, '65536');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(port).controller!.text, '65536');
+    expect(find.text('请输入 1–65535 之间的端口'), findsOneWidget);
+    expect(mcp.port, 35731);
+
+    await tester.enterText(port, '045123');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(port).controller!.text, '45123');
+    expect(find.text('请输入 1–65535 之间的端口'), findsNothing);
+    expect(mcp.port, 45123);
+  });
+
   testWidgets('通用区块：菜单栏与默认启动页可用，中文语言按规格禁用', (tester) async {
     final methodChannel = const MethodChannel('gcm/menu_bar_settings_test');
     final nativeCalls = <MethodCall>[];
+    var nativeVisible = true;
+    var nativeStartPage = '容器';
+    var failStartPage = false;
+    var readBackDefault = false;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(methodChannel, (call) async {
           nativeCalls.add(call);
-          if (call.method == 'getPreferences') {
-            return <String, Object?>{'visible': true, 'defaultStartPage': '容器'};
+          switch (call.method) {
+            case 'getPreferences':
+              return <String, Object?>{
+                'visible': nativeVisible,
+                'defaultStartPage': nativeStartPage,
+              };
+            case 'setVisible':
+              nativeVisible =
+                  (call.arguments as Map<Object?, Object?>)['visible']! as bool;
+            case 'setDefaultStartPage':
+              if (failStartPage) {
+                throw PlatformException(code: 'writeFailed', message: '拒绝保存');
+              }
+              nativeStartPage = readBackDefault
+                  ? '容器'
+                  : (call.arguments as Map<Object?, Object?>)['page']!
+                        as String;
           }
           return null;
         });
@@ -301,7 +348,7 @@ void main() {
       isTrue,
     );
 
-    await tester.tap(find.byKey(const Key('settings-default-start-page')));
+    await tester.tap(find.byType(DropdownButton<String>).first);
     await tester.pumpAndSettle();
     await tester.tap(find.text('镜像').last);
     await tester.pump();
@@ -314,6 +361,24 @@ void main() {
       ),
       isTrue,
     );
+
+    final picker = find.byType(DropdownButton<String>).first;
+    failStartPage = true;
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置').last);
+    await tester.pumpAndSettle();
+    expect(tester.widget<DropdownButton<String>>(picker).value, '镜像');
+    expect(find.textContaining('拒绝保存'), findsOneWidget);
+
+    failStartPage = false;
+    readBackDefault = true;
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置').last);
+    await tester.pumpAndSettle();
+    expect(tester.widget<DropdownButton<String>>(picker).value, '容器');
+    expect(find.textContaining('读回值与请求不一致'), findsOneWidget);
 
     final language = tester.widget<DropdownButtonFormField<String>>(
       find.byKey(const Key('settings-language')),
