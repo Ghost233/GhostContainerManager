@@ -9,6 +9,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
+
 import '../bridge/container_bridge.dart' show BridgeCommandResult;
 import 'compose_project_input.dart';
 import 'container_models.dart';
@@ -24,6 +26,7 @@ import 'kubernetes_service.dart'
         KubernetesImageReferenceInventory,
         KubernetesImageReferences,
         KubernetesService,
+        KubernetesWorkspacePower,
         KubernetesWorkspaceRelease;
 import 'system_parser.dart';
 import 'workspace_drain.dart';
@@ -33,10 +36,13 @@ part 'project_image_history.dart';
 part 'workspace_release.dart';
 part 'workspace_release_images.dart';
 part 'workspace_release_networks.dart';
+part 'workspace_pause.dart';
 
 const _projectLabel = 'com.ghost233.project';
 
 enum CleanupPreviewMode { history, workspace, deep }
+
+enum WorkspacePowerAction { pause, resume }
 
 typedef ReadWorkspaceNetworkReferences = Future<List<String>?> Function(
   String path,
@@ -72,10 +78,12 @@ class _CleanupPlan {
     this.originalPlanId,
     this.batchPolicy,
     this.workspaceRelease = false,
+    this.workspaceAction,
     this.workspaceEngineId,
     this.workspaceKubernetes,
   });
   final bool workspaceRelease;
+  final WorkspacePowerAction? workspaceAction;
   final String? workspaceEngineId;
   final KubernetesService? workspaceKubernetes;
   final String? originalPlanId;
@@ -118,6 +126,8 @@ class ProjectCleanup {
   final ReadWorkspaceNetworkReferences? _readWorkspaceNetworkReferences;
   final DateTime Function() _clock;
   final Map<String, _CleanupPlan> _plans = {};
+  final Map<String, Map<String, _PausedWorkspaceResource>> _pausedWorkspaces =
+      {};
   Future<void> _tail = Future<void>.value();
 
   Future<T> _serial<T>(Future<T> Function() action) {
@@ -1091,6 +1101,9 @@ class ProjectCleanup {
     _validateApproved(plan, approved);
     // Consume before side effects: replay cannot broaden or repeat approval.
     _plans.remove(planId);
+    if (plan.workspaceAction != null) {
+      return _executeWorkspacePower(plan, planId, approved, registry!);
+    }
     if (plan.workspaceRelease) {
       return _executeWorkspaceRelease(
         plan,

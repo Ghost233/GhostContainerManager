@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
+
 import 'directory_registry.dart';
 import 'errors.dart';
 import 'image_models.dart' show isFullImageId, splitImageReference;
@@ -10,7 +12,7 @@ import 'kubernetes_joint_test.dart';
 import 'kubernetes_project_config.dart';
 import 'kubernetes_test_run.dart';
 import 'project_cleanup.dart'
-    show CleanupPreviewMode, ReadImageHistoryReplacement;
+    show CleanupPreviewMode, ReadImageHistoryReplacement, WorkspacePowerAction;
 import 'project_service.dart';
 import 'workspace_drain.dart';
 export 'kubernetes_joint_test.dart';
@@ -24,6 +26,7 @@ part 'kubernetes_cleanup_preview.dart';
 part 'kubernetes_image_references.dart';
 part 'kubernetes_preview_rollout.dart';
 part 'kubernetes_workspace_release.dart';
+part 'kubernetes_workspace_pause.dart';
 
 enum KubernetesOwnershipKind { workspace, system, public, unassociated }
 

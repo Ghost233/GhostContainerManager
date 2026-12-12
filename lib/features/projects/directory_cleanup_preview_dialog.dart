@@ -42,6 +42,7 @@ class _DirectoryCleanupPreviewDialogState
   String? _registeredPathsError;
   CleanupPreviewMode _mode = CleanupPreviewMode.history;
   Map<String, Object?>? _report;
+  Map<String, Object?>? _powerReport;
   Map<String, Object?>? _execution;
   Map<String, Object?>? _recheckReport;
   List<Map<String, Object?>>? _records;
@@ -73,6 +74,7 @@ class _DirectoryCleanupPreviewDialogState
     setState(() {
       _path = path;
       _report = null;
+      _powerReport = null;
       _execution = null;
       _recheckReport = null;
       _records = null;
@@ -138,7 +140,10 @@ class _DirectoryCleanupPreviewDialogState
           )
           .toList();
 
-  Future<void> _approve({Map<String, Object?>? recheck}) async {
+  Future<void> _approve({
+    Map<String, Object?>? recheck,
+    WorkspacePowerAction? power,
+  }) async {
     final path = _path;
     if (_busy || path == null) return;
     final workspace = recheck == null && _mode == CleanupPreviewMode.workspace;
@@ -150,21 +155,43 @@ class _DirectoryCleanupPreviewDialogState
       _error = null;
     });
     try {
-      final plan =
-          recheck ??
-          (workspace
-              ? await widget.service.planWorkspaceRelease(
-                  path: path,
-                  kubernetes: widget.kubernetes,
-                )
-              : await widget.service.planRetainedContainerCleanup(path));
+      final plan = power != null
+          ? await widget.service.planWorkspacePower(
+              path: path,
+              action: power,
+              kubernetes: widget.kubernetes,
+            )
+          : recheck ??
+                (workspace
+                    ? await widget.service.planWorkspaceRelease(
+                        path: path,
+                        kubernetes: widget.kubernetes,
+                      )
+                    : await widget.service.planRetainedContainerCleanup(path));
       if (!mounted) return;
+      if (power != null) {
+        setState(
+          () => _powerReport = {
+            'retained': plan['retained'],
+            'unavailable': plan['unavailable'],
+          },
+        );
+      }
       final candidates = (plan['candidates'] as List)
           .cast<Map<String, Object?>>()
-          .where((item) => recheck != null || shown.contains(item['id']))
+          .where(
+            (item) =>
+                power != null || recheck != null || shown.contains(item['id']),
+          )
           .toList();
       if (candidates.isEmpty) {
-        setState(() => _error = '可批准的资源已变化，请重新预览。');
+        setState(
+          () => _error = switch (power) {
+            WorkspacePowerAction.pause => '没有可以安全暂停的工作负载。',
+            WorkspacePowerAction.resume => '本次运行没有可恢复的工作负载。可按当前配置启动所需服务。',
+            null => '可批准的资源已变化，请重新预览。',
+          },
+        );
         return;
       }
       setState(() => _showingApproval = true);
@@ -173,6 +200,8 @@ class _DirectoryCleanupPreviewDialogState
         builder: (context) => _RetainedApprovalDialog(
           candidates: candidates,
           workspace: workspace,
+          power: power,
+          powerReport: power == null ? null : _powerReport,
         ),
       );
       if (!mounted || approved == null) return;
@@ -193,7 +222,13 @@ class _DirectoryCleanupPreviewDialogState
         });
       }
     } catch (_) {
-      if (mounted) setState(() => _error = '无法执行清理。请核对回收记录并重新预览。');
+      if (mounted) {
+        setState(
+          () => _error = power == null
+              ? '无法执行清理。请核对回收记录并重新预览。'
+              : '无法核实工作区${_powerLabel(power)}。请刷新并检查当前状态。',
+        );
+      }
     } finally {
       if (mounted) {
         setState(() {
@@ -266,7 +301,8 @@ class _DirectoryCleanupPreviewDialogState
     final registeredPathsError = _registeredPathsError;
     final recheck = _recheckReport;
     final recheckPlans = <String>{
-      if (_execution case {'planId': final String id})
+      if (_execution case {'planId': final String id}
+          when _execution?['workspaceAction'] == null)
         if ([
           'pending',
           'failed',
@@ -368,6 +404,7 @@ class _DirectoryCleanupPreviewDialogState
                             setState(() {
                               _mode = option.key;
                               _report = null;
+                              _powerReport = null;
                               _error = null;
                             });
                           },
@@ -395,6 +432,12 @@ class _DirectoryCleanupPreviewDialogState
                     onPressed: _busy ? null : _approve,
                     child: const Text('选择要释放的资源…'),
                   ),
+                if (_mode == CleanupPreviewMode.workspace && path != null)
+                  for (final action in WorkspacePowerAction.values)
+                    OutlinedButton(
+                      onPressed: _busy ? null : () => _approve(power: action),
+                      child: Text('${_powerLabel(action)}工作区…'),
+                    ),
                 if (_mode == CleanupPreviewMode.history &&
                     registeredPaths != null &&
                     registeredPaths.isNotEmpty)
@@ -433,7 +476,11 @@ class _DirectoryCleanupPreviewDialogState
             ],
             if (_execution case final execution?) ...[
               const SizedBox(height: 24),
-              Text('回收结果', style: theme.textTheme.titleSmall),
+              Text(switch (execution['workspaceAction']) {
+                'pause' => '暂停结果',
+                'resume' => '恢复结果',
+                _ => '回收结果',
+              }, style: theme.textTheme.titleSmall),
               _CleanupOutcome(execution: execution),
               for (final plan in recheckPlans)
                 OutlinedButton(
@@ -441,6 +488,8 @@ class _DirectoryCleanupPreviewDialogState
                   child: const Text('重查此计划'),
                 ),
             ],
+            if (_powerReport case final powerReport?)
+              _PreviewResults(report: powerReport),
             if (recheck != null) ...[
               const SizedBox(height: 24),
               Text('重查结果', style: theme.textTheme.titleSmall),
@@ -699,6 +748,7 @@ class _CleanupOutcome extends StatelessWidget {
     children: [
       if (execution['error'] case final String error) Text(_batchError(error)),
       for (final (key, label) in [
+        ('changed', execution['workspaceAction'] == 'pause' ? '已暂停' : '已恢复'),
         ('deleted', '已删除'),
         ('alreadyAbsent', '已不存在'),
         ('pending', '待核对'),
@@ -708,12 +758,20 @@ class _CleanupOutcome extends StatelessWidget {
         if (execution[key] case final List items when items.isNotEmpty) ...[
           Text('$label（${items.length}）'),
           for (final item in items)
-            SelectableText(
-              item is Map
-                  ? '${item['id']} · ${item['reason'] ?? item['error']}'
-                  : '$item',
-              style: monoTextStyle(context),
-            ),
+            if (key == 'changed' && item is Map<String, Object?>)
+              _PreviewItem(
+                item: {...item}
+                  ..remove('action')
+                  ..remove('reason')
+                  ..remove('reasons'),
+              )
+            else
+              SelectableText(
+                item is Map
+                    ? '${item['id']} · ${item['reason'] ?? item['error']}'
+                    : '$item',
+                style: monoTextStyle(context),
+              ),
         ],
     ],
   );
@@ -724,11 +782,15 @@ class _RetainedApprovalDialog extends StatefulWidget {
     this.candidates = const [],
     this.groups,
     this.workspace = false,
+    this.power,
+    this.powerReport,
   });
 
   final List<Map<String, Object?>> candidates;
   final List<Map<String, Object?>>? groups;
   final bool workspace;
+  final WorkspacePowerAction? power;
+  final Map<String, Object?>? powerReport;
 
   @override
   State<_RetainedApprovalDialog> createState() =>
@@ -755,6 +817,7 @@ class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
               when references.isNotEmpty)
             '相关引用：${references.join('、')}',
           if (item['dataEffect'] case final Object effect) '数据影响：$effect',
+          if (item['originalReplicas'] case final int count) '原副本数：$count',
         ].join('\n'),
         style: monoTextStyle(context),
       ),
@@ -773,15 +836,18 @@ class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final groups = widget.groups;
+    final power = widget.power;
     final bulkCandidates = groups != null
         ? groups.expand(_batchCandidates)
-        : widget.workspace
+        : widget.workspace || power != null
         ? widget.candidates
         : const <Map<String, Object?>>[];
     return AlertDialog(
       title: Text(
         groups != null
             ? '批准跨目录历史清理'
+            : power != null
+            ? '批准${_powerLabel(power)}工作区'
             : widget.workspace
             ? '批准释放工作区资源'
             : '批准回收留存容器',
@@ -806,6 +872,10 @@ class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
                 ),
               ),
             for (final item in widget.candidates) _candidate(context, item),
+            if (power == WorkspacePowerAction.pause)
+              const Text('只在本次运行中保留可恢复的对象和原副本数。'),
+            if (widget.powerReport case final report?)
+              _PreviewResults(report: report),
             if (groups != null) ...[
               for (final group in groups) ...[
                 SelectableText(
@@ -834,14 +904,18 @@ class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
           child: const Text('暂时保留'),
         ),
         FilledButton(
-          style: FilledButton.styleFrom(
-            backgroundColor: colors.error,
-            foregroundColor: colors.onError,
-          ),
+          style: power != null
+              ? null
+              : FilledButton.styleFrom(
+                  backgroundColor: colors.error,
+                  foregroundColor: colors.onError,
+                ),
           onPressed: _selected.isEmpty
               ? null
               : () => Navigator.of(context).pop(_selected.toList()),
-          child: Text('回收已选（${_selected.length}）'),
+          child: Text(
+            '${power == null ? '回收' : _powerLabel(power)}已选（${_selected.length}）',
+          ),
         ),
       ],
     );
@@ -889,12 +963,21 @@ class _PreviewResults extends StatelessWidget {
   }
 }
 
+String _powerLabel(WorkspacePowerAction action) => switch (action) {
+  WorkspacePowerAction.pause => '暂停',
+  WorkspacePowerAction.resume => '恢复',
+};
+
 String? _actionLabel(Object? action) => switch (action) {
   'delete' => '删除',
   'stopAndRemoveContainer' => '停止并移除容器',
   'removeStoppedContainer' => '移除已退出容器',
   'removeNetwork' => '移除网络',
   'deleteImage' => '删除镜像',
+  'stopContainer' => '停止此容器',
+  'startContainer' => '启动此容器',
+  'scaleDeploymentToZero' => '将 Deployment 缩至零副本',
+  'restoreDeploymentReplicas' => '将 Deployment 恢复到原副本数',
   _ => null,
 };
 
@@ -917,6 +1000,10 @@ class _PreviewItem extends StatelessWidget {
     }.nonNulls;
     final details = [
       if (item['kind'] case final Object kind) '类型：$kind',
+      if (item['originalReplicas'] case final int count) '原副本数：$count',
+      if (item['desiredReplicas'] case final int count) '期望副本数：$count',
+      if (item['replicas'] case final int count) '当前副本数：$count',
+      if (item['readyReplicas'] case final int count) '就绪副本数：$count',
       if (item['namespace'] case final String namespace) '命名空间：$namespace',
       if (item['namespaceUid'] case final String uid) '命名空间 UID：$uid',
       if (item['targetId'] case final String target) '目标：$target',

@@ -885,6 +885,41 @@ void main() {
     ]);
   });
 
+  testWidgets('桌面暂停和恢复均先展示原副本数并逐项批准', (tester) async {
+    final service = _CleanupPreviewProjectService();
+    await _pumpPage(
+      tester,
+      projectService: service,
+      selectCleanupDirectory: () async => '/workspace',
+    );
+    Future<void> tap(String label) async {
+      final target = find.text(label);
+      await tester.ensureVisible(target);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    await tap('目录清理预览…');
+    await tap('选择目录…');
+    await tap('工作区清理');
+    await tap('暂停工作区…');
+    expect(find.textContaining('原副本数：3'), findsOneWidget);
+    await tap('暂时保留');
+    expect(service.approvals, isEmpty);
+    await tap('暂停工作区…');
+    await tap('全选候选');
+    await tap('暂停已选（1）');
+    expect(find.text('已暂停（1）'), findsOneWidget);
+    await tap('恢复工作区…');
+    await tap('全选候选');
+    await tap('恢复已选（1）');
+    expect(find.text('已恢复（1）'), findsOneWidget);
+    expect(service.approvals, [
+      ['fixture-a'],
+      ['fixture-a'],
+    ]);
+  });
+
   testWidgets('桌面批量全选后可取消子项，并逐目录显示结果', (tester) async {
     tester.view.physicalSize = const Size(480, 700);
     tester.view.devicePixelRatio = 1;
@@ -1029,6 +1064,27 @@ class _CleanupPreviewProjectService implements ProjectService {
 
   final calls = <({String path, CleanupPreviewMode mode})>[];
   final approvals = <List<String>>[];
+  WorkspacePowerAction? workspaceAction;
+
+  @override
+  Future<Map<String, Object?>> planWorkspacePower({
+    required String path,
+    required WorkspacePowerAction action,
+    KubernetesService? kubernetes,
+  }) async {
+    workspaceAction = action;
+    return {
+      'planId': 'fixture-plan',
+      'candidates': [
+        {
+          ...candidate('a'),
+          'originalReplicas': 3,
+          'action': 'restoreDeploymentReplicas',
+        },
+      ],
+    };
+  }
+
   bool retained = false;
   int historyRevision = 0;
   int historyGlobalRevision = 0;
@@ -1140,6 +1196,16 @@ class _CleanupPreviewProjectService implements ProjectService {
     );
     expect(source, RetainedCleanupSource.desktop);
     approvals.add(approved);
+    if (workspaceAction case final action?) {
+      return {
+        'workspaceAction': action.name,
+        'changed': [
+          {...candidate('a'), 'originalReplicas': 3},
+        ],
+        'skipped': [],
+        'failed': [],
+      };
+    }
     return {'deleted': [], 'pending': approved, 'skipped': [], 'failed': []};
   }
 

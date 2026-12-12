@@ -95,6 +95,7 @@ Future<void> _appendWorkspaceNetworkCandidates({
   required List<ContainerSnapshotInfo> containers,
   required Map<String, _Resource> candidates,
   required List<Map<String, Object?>> retained,
+  required bool Function(String id, Object? project) isPausedDependency,
   required ReadWorkspaceNetworkReferences? readReferences,
 }) async {
   final registered = (await registry.query(path))
@@ -110,6 +111,7 @@ Future<void> _appendWorkspaceNetworkCandidates({
     final labels = network['Labels'];
     final project = labels is Map ? labels[_networkProject] : null;
     final reasons = <String>[];
+    if (isPausedDependency(id, project)) reasons.add('pausedThisRun');
     if (!_dedicatedWorkspaceNetwork(network)) {
       reasons.add('ownershipUnverified');
     }

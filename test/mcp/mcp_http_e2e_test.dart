@@ -42,13 +42,8 @@ void main() {
 
   Uri endpoint() => Uri.parse('http://127.0.0.1:${server.boundPort}/mcp');
 
-  setUp(() async {
-    clockOffset = Duration.zero;
-    workspace = await Directory.systemTemp.createTemp('gcm-http-preview-');
-    bridge = _DockerIdentityBridge();
+  Future<void> startServer() async {
     containers = ContainerService(bridge: bridge);
-    audit = ImageDeletionAudit(File('${workspace.path}/image-audit.sqlite3'));
-    kube = _KubernetesImageFixture();
     projects = ProjectService(
       cli: BridgeProjectCli(bridge),
       containerService: containers,
@@ -81,6 +76,15 @@ void main() {
       enableJsonResponse: true,
     );
     await server.start();
+  }
+
+  setUp(() async {
+    clockOffset = Duration.zero;
+    workspace = await Directory.systemTemp.createTemp('gcm-http-preview-');
+    bridge = _DockerIdentityBridge();
+    audit = ImageDeletionAudit(File('${workspace.path}/image-audit.sqlite3'));
+    kube = _KubernetesImageFixture();
+    await startServer();
   });
 
   tearDown(() async {
@@ -88,6 +92,7 @@ void main() {
     await containers.dispose();
     await workspace.delete(recursive: true);
   });
+  tearDownAll(() => http.close(force: true));
 
   /// Sends one JSON-RPC message; returns (statusCode, decoded body, headers).
   Future<(int, Map<String, dynamic>?, HttpHeaders)> rpc(
@@ -1899,6 +1904,220 @@ void main() {
     },
   );
 
+  test('HTTP workspace power approval restores only verified stops and rejects restart replay', () async {
+    final path = await workspace.resolveSymbolicLinks();
+    var (session, version) = await initialize();
+    var requestId = 1;
+    Future<Map> call(String name, Map<String, Object?> arguments) async {
+      final (status, body, _) = await rpc(
+        {
+          'jsonrpc': '2.0',
+          'id': ++requestId,
+          'method': 'tools/call',
+          'params': {'name': name, 'arguments': arguments},
+        },
+        sessionId: session,
+        protocolVersion: version,
+      );
+      expect(status, 200);
+      return body!['result'] as Map;
+    }
+
+    final help = await call('gcm_help', {'tool': 'project_cleanup_plan'});
+    expect(jsonEncode(help), contains('workspaceAction'));
+    final selector = {'path': path, 'mode': 'workspace'};
+    final denied = await call('gcm_call', {
+      'tool': 'project_cleanup_plan',
+      'arguments': {...selector, 'workspaceAction': 'pause'},
+    });
+    expect(denied['isError'], isTrue);
+    final resume = await call('gcm_call', {
+      'tool': 'project_cleanup_plan',
+      'arguments': {
+        ...selector,
+        'prepareApproval': true,
+        'workspaceAction': 'resume',
+      },
+    });
+    expect(resume['isError'], isNot(true), reason: '$resume');
+    expect(resume['structuredContent'], containsPair('candidates', isEmpty));
+    expect(bridge.startCalls, 0);
+
+    final registry = projects.directoryRegistry;
+    final compose = File('$path/compose.yaml');
+    await compose.writeAsString('services: {}');
+    final drain = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => drain.close(force: true));
+    drain.listen((request) async {
+      request.response.write(
+        jsonEncode({
+          'workspaceRelease': {
+            'containerId': request.uri.pathSegments.single,
+            'exclusive': true,
+            'admissionClosed': true,
+            'inFlight': 0,
+          },
+        }),
+      );
+      await request.response.close();
+    });
+    bridge.statusResult = const BridgeCommandResult(
+      exitCode: 0,
+      stdout: '{"ID":"power-fixture"}',
+      stderr: '',
+    );
+    final paused = ['a' * 64, 'b' * 64, 'c' * 64];
+    final stopped = 'd' * 64;
+    final failed = 'e' * 64;
+    final shared = 'f' * 64;
+    final consumer = '1' * 64;
+    final unknown = '2' * 64;
+    for (final id in [...paused, stopped, failed, shared, consumer, unknown]) {
+      final labels = {
+        'com.docker.compose.project': id == consumer ? 'other' : 'fixture',
+        'com.docker.compose.service': 'app',
+        'com.docker.compose.project.working_dir': path,
+        'com.docker.compose.project.config_files': compose.path,
+        if (id != unknown)
+          'io.ghost233.gcm.rollout.url': 'http://127.0.0.1:${drain.port}/$id',
+      };
+      final row = snapshotPayload(
+        id: 'fixture-${id[0]}',
+        labels: labels,
+        status: id == stopped ? 'stopped' : 'running',
+      );
+      (row['configuration'] as Map)['docker'] = <String, Object?>{
+        'Id': id,
+        'ExecIDs': null,
+        'State': <String, Object?>{
+          'Status': id == stopped ? 'exited' : 'running',
+          'Running': id != stopped,
+          'StartedAt': '2026-10-20T08:00:05Z',
+          if (id == stopped) 'FinishedAt': '2026-10-20T09:00:05Z',
+        },
+        'HostConfig': {
+          'AutoRemove': false,
+          if (id == consumer) 'NetworkMode': 'container:$shared',
+        },
+      };
+      bridge.containers.add(row);
+      if (id != consumer) {
+        await registry.registerContainers(
+          path,
+          [id],
+          composeSources: {
+            id: ComposeProjectInput(
+              files: [compose.path],
+              projectName: 'fixture',
+            ),
+          },
+        );
+      }
+    }
+    bridge.writeFailures['stop:$failed'] = 'permission denied';
+    Future<Map> plan(String? action) async {
+      final response = await call('gcm_call', {
+        'tool': 'project_cleanup_plan',
+        'arguments': {
+          ...selector,
+          'prepareApproval': true,
+          'workspaceAction': ?action,
+        },
+      });
+      expect(response['isError'], isNot(true), reason: '$response');
+      final data = response['structuredContent'] as Map<String, dynamic>;
+      catalogEntryByName('project_cleanup_plan')!.outputSchema.validate(data);
+      return data;
+    }
+
+    Future<Map> execute(Map plan, List<String> approved) => call('gcm_call', {
+      'tool': 'project_cleanup_execute',
+      'arguments': {
+        'path': path,
+        'planId': plan['planId'],
+        'approved': approved,
+      },
+    });
+    Iterable<String> ids(Object? items) =>
+        (items as List).map((item) => item['id'] as String);
+    final oldRelease = await plan(null);
+    expect(ids(oldRelease['candidates']), contains(paused.first));
+    await registry.setCleanupPolicy(path, longTermRetention: true);
+    final pause = await plan('pause');
+    expect(
+      ids(pause['candidates']),
+      unorderedEquals([...paused, failed]),
+      reason: '$pause',
+    );
+    expect(ids(pause['retained']), containsAll([stopped, shared, unknown]));
+    expect((await execute(pause, [shared]))['isError'], isTrue);
+    expect(bridge.stopCalls, 0);
+    final pauseResult =
+        (await execute(pause, [...paused, failed]))['structuredContent']
+            as Map<String, dynamic>;
+    catalogEntryByName('project_cleanup_execute')!.outputSchema
+        .validate(pauseResult);
+    expect(
+      ids(pauseResult['changed']),
+      unorderedEquals(paused),
+      reason: '$pauseResult',
+    );
+    expect(ids(pauseResult['failed']), [failed]);
+    expect(bridge.stopCalls, 4);
+    await registry.setCleanupPolicy(path, longTermRetention: false);
+    final blockedRelease =
+        (await execute(oldRelease, [paused.first]))['structuredContent'] as Map;
+    expect(blockedRelease['deleted'], isEmpty);
+    expect(ids(blockedRelease['skipped']), [paused.first]);
+    final release = await plan(null);
+    expect(
+      release['retained'],
+      contains(
+        allOf(
+          containsPair('id', paused.first),
+          containsPair('reason', 'pausedThisRun'),
+        ),
+      ),
+    );
+
+    final restore = await plan('resume');
+    expect(ids(restore['candidates']), unorderedEquals(paused));
+    final replacement =
+        bridge.containers.firstWhere(
+              (row) => (row['configuration'] as Map)['id'] == 'fixture-b',
+            )['configuration']
+            as Map;
+    (replacement['docker'] as Map)['Id'] = '9' * 64;
+    (replacement['labels'] as Map)['com.docker.compose.project'] =
+        'another-project';
+    final restored =
+        (await execute(restore, paused.take(2).toList()))['structuredContent']
+            as Map;
+    expect(ids(restored['changed']), [paused.first], reason: '$restored');
+    expect(ids(restored['skipped']), [paused[1]]);
+    expect(
+      (await plan('resume'))['retained'],
+      contains(containsPair('id', paused[1])),
+    );
+    expect(bridge.startCalls, 1);
+    expect(bridge.deleteCalls, 0);
+    expect(bridge.containers.length, 8);
+
+    final beforeRestart = await plan('resume');
+    expect(ids(beforeRestart['candidates']), [paused.last]);
+    await server.stop();
+    await containers.dispose();
+    await startServer();
+    (session, version) = await initialize();
+    expect((await execute(beforeRestart, [paused.last]))['isError'], isTrue);
+    expect((await plan('resume'))['candidates'], isEmpty);
+    expect(bridge.startCalls, 1);
+    expect(
+      bridge.containers.where((row) => row['status'] == 'stopped'),
+      hasLength(3),
+    );
+  });
+
   test(
     'HTTP workspace approval executes only the approved Compose container',
     () async {
@@ -2910,6 +3129,44 @@ class _KubernetesImageFixture implements KubernetesReadSession {
 }
 
 class _DockerIdentityBridge extends FakeContainerBridge {
+  @override
+  Future<bool> containerStop(String id, {int timeoutSeconds = 5}) async {
+    final result = await super.containerStop(
+      id,
+      timeoutSeconds: timeoutSeconds,
+    );
+    final state = _powerState(id);
+    if (state != null) {
+      state.addAll({
+        'Status': 'exited',
+        'Running': false,
+        'ExitCode': 0,
+        'FinishedAt': '2026-10-20T10:00:00Z',
+      });
+    }
+    return result;
+  }
+
+  @override
+  Future<void> containerStart(String id) async {
+    await super.containerStart(id);
+    _powerState(id)?.addAll({
+      'Status': 'running',
+      'Running': true,
+      'StartedAt': '2026-10-20T10:01:00Z',
+    });
+  }
+
+  Map<String, Object?>? _powerState(String id) {
+    for (final row in containers) {
+      final raw = (row['configuration'] as Map)['docker'];
+      if (raw is Map && raw['Id'] == id && raw.containsKey('ExecIDs')) {
+        return (raw['State'] as Map).cast<String, Object?>();
+      }
+    }
+    return null;
+  }
+
   void Function()? onComposeUp;
   Future<BridgeCommandResult> Function(List<String>)? onComposeCommand;
 

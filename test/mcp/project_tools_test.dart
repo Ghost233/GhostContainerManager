@@ -520,6 +520,13 @@ class _FakeProjectService implements ProjectService {
   }) => throw UnsupportedError('Not used');
 
   @override
+  Future<Map<String, Object?>> planWorkspacePower({
+    required String path,
+    required WorkspacePowerAction action,
+    KubernetesService? kubernetes,
+  }) => throw UnsupportedError('Not used');
+
+  @override
   DirectoryRegistry get directoryRegistry => throw UnsupportedError('Not used');
 
   final calls = <String>[];

@@ -791,6 +791,62 @@ class ContainerService {
     }
   }
 
+  /// Rechecks and changes one exact Docker identity while holding its write lock.
+  Future<({String? reason, ContainerSnapshotInfo? current})>
+  changeWorkspaceContainerPower(
+    String id, {
+    required String name,
+    required bool running,
+    required Future<String?> Function() recheck,
+    required Future<bool> Function() verifyEngine,
+    required int stopTimeoutSeconds,
+  }) async {
+    final keys = {name, id};
+    if (!_lockWorkspaceContainer(keys)) {
+      return (reason: 'operationPending', current: null);
+    }
+    try {
+      final reason = await recheck();
+      if (reason != null) return (reason: reason, current: null);
+      if (running) {
+        await _bridge.containerStart(id);
+      } else if (!await _bridge.containerStop(
+        id,
+        timeoutSeconds: stopTimeoutSeconds,
+      )) {
+        return (reason: 'exitUnverified', current: null);
+      }
+      final current = await inspectForCleanup(id);
+      if (!await verifyEngine() ||
+          current?.dockerId != id ||
+          current?.id != name) {
+        return (reason: 'readbackUnavailable', current: null);
+      }
+      _updateActionState(name, id, current!.state);
+      return (reason: null, current: current);
+    } on BridgeCallException catch (error) {
+      throw mapContainerFailure(
+        error,
+        operation: running ? 'start' : 'stop',
+        id: id,
+      );
+    } finally {
+      _workspaceReleases.removeAll(keys);
+    }
+  }
+
+  bool _lockWorkspaceContainer(Set<String> keys) {
+    if (keys.any(
+      (key) =>
+          _workspaceReleases.contains(key) ||
+          (_operations[key]?.isNotEmpty ?? false),
+    )) {
+      return false;
+    }
+    _workspaceReleases.addAll(keys);
+    return true;
+  }
+
   /// Removes the exact Docker identity without force or volume removal.
   Future<String?> deleteStoppedDockerContainer(
     String id, {
@@ -804,15 +860,9 @@ class ContainerService {
   }) {
     final workspaceRelease = verifyEngine != null;
     final keys = {name, id};
-    if (workspaceRelease &&
-        keys.any(
-          (key) =>
-              _workspaceReleases.contains(key) ||
-              (_operations[key]?.isNotEmpty ?? false),
-        )) {
+    if (workspaceRelease && !_lockWorkspaceContainer(keys)) {
       return Future.value('operationPending');
     }
-    if (workspaceRelease) _workspaceReleases.addAll(keys);
     final operation = _enqueue<String?>(
       id: name,
       kind: _ContainerWriteKind.delete,

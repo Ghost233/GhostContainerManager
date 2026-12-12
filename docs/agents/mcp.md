@@ -64,7 +64,13 @@ const status = gcm(["call", "system_status"]);
 显式 `mode: "workspace"` 默认只读；需要审批计划时同时传入管理目录 `path`
 和 `prepareApproval: true`。其他显式模式不接受该参数，省略 `mode` 保持旧行为。
 
-运行中工作负载要成为工作区释放候选，创建时需配置标签
+在工作区审批请求中加 `workspaceAction: "pause"` 或 `workspaceAction: "resume"`，
+再将返回的 `planId`、同一 `path` 及获批 `approved` 传给 `project_cleanup_execute`。
+暂停只停止已核实安全的运行中容器，或将符合条件的 Deployment 缩至零。恢复计划只列出本次 GCM
+运行中确认暂停成功且身份和状态匹配的对象。读取 `changed` 核对成功项的原副本数和当前期望副本数，
+另读 `skipped`、`failed` 和可用的实际就绪副本数。应用重启后按当前配置启动所需服务。
+
+运行中工作负载要成为工作区释放或暂停候选，创建时需配置标签
 `io.ghost233.gcm.rollout.url`，指向本机 `http://127.0.0.1:<port>/<path>` 排空接口。
 GET 必须返回 JSON：
 

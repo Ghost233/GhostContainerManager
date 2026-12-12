@@ -164,6 +164,9 @@ extension _WorkspaceImages on ProjectCleanup {
       final run = _runWorkspaceDocker;
       if (run == null) return skip('capabilityUnavailable');
       final project = row.data['composeProject'];
+      if (_pausedWorkspaceNetwork(path, row.id, project)) {
+        return skip('pausedThisRun');
+      }
       final references = project is String
           ? await _readWorkspaceNetworkReferences?.call(
               path,

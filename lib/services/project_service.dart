@@ -1071,7 +1071,19 @@ class ProjectService {
   Future<Map<String, Object?>> planWorkspaceRelease({
     required String path,
     KubernetesService? kubernetes,
-  }) async {
+  }) => _planWorkspace(path, kubernetes, null);
+
+  Future<Map<String, Object?>> planWorkspacePower({
+    required String path,
+    required WorkspacePowerAction action,
+    KubernetesService? kubernetes,
+  }) => _planWorkspace(path, kubernetes, action);
+
+  Future<Map<String, Object?>> _planWorkspace(
+    String path,
+    KubernetesService? kubernetes,
+    WorkspacePowerAction? workspaceAction,
+  ) async {
     final scope = await _cleanupScope(path);
     if (scope.project case final project?
         when _lockedProjects.contains(project)) {
@@ -1082,6 +1094,7 @@ class ProjectService {
       scope.path,
       scope.project,
       kubernetes: kubernetes,
+      workspaceAction: workspaceAction,
     );
   }
 

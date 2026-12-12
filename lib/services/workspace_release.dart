@@ -43,22 +43,42 @@ extension WorkspaceRelease on ProjectCleanup {
     String path,
     String? project, {
     KubernetesService? kubernetes,
+    WorkspacePowerAction? workspaceAction,
   }) => _serial(() async {
     final identity = await registry.directoryIdentity(path);
     final engine = await _containers.readEngineId();
-    final assessment = await _assessWorkspace(
-      registry,
-      path,
-      readKubernetesImages: kubernetes?.readImageReferences,
-    );
-    final kube = await kubernetes?.assessKubernetesWorkspaceRelease(path);
+    final assessment = workspaceAction == WorkspacePowerAction.resume
+        ? await _assessWorkspaceResume(
+            registry,
+            path,
+            identity,
+            engine,
+            kubernetes,
+          )
+        : await _assessWorkspace(
+            registry,
+            path,
+            readKubernetesImages: kubernetes?.readImageReferences,
+            containersOnly: workspaceAction != null,
+            workspaceAction: workspaceAction,
+          );
+    final kube = workspaceAction == WorkspacePowerAction.resume
+        ? null
+        : await kubernetes?.assessKubernetesWorkspaceRelease(
+            path,
+            workspaceAction: workspaceAction,
+          );
     if (kube != null) {
       assessment.retained.addAll(kube.retained);
       assessment.unavailable.addAll(kube.unavailable);
     }
     final dockerReady =
         engine != null && await _containers.readEngineId() == engine;
-    if (!dockerReady) assessment.candidates.clear();
+    if (!dockerReady) {
+      assessment.candidates.removeWhere(
+        (_, item) => item.data['engine'] != 'kubernetes',
+      );
+    }
     if (kube != null) {
       for (final row in kube.candidates) {
         final resource = _Resource(row);
@@ -69,7 +89,8 @@ extension WorkspaceRelease on ProjectCleanup {
     _plans.removeWhere((_, plan) => !_clock().isBefore(plan.expiresAt));
     final canApprove =
         identity != null &&
-        (dockerReady || assessment.candidates.isNotEmpty) &&
+        (assessment.candidates.isNotEmpty ||
+            (workspaceAction == null && dockerReady)) &&
         await registry.directoryIdentity(path) == identity;
     final planId = canApprove ? ProjectCleanup._token() : null;
     if (planId != null) {
@@ -81,6 +102,7 @@ extension WorkspaceRelease on ProjectCleanup {
         requestedPath: path,
         directoryIdentity: identity,
         workspaceRelease: true,
+        workspaceAction: workspaceAction,
         workspaceEngineId: dockerReady ? engine : null,
         workspaceKubernetes: kubernetes,
       );
@@ -88,6 +110,7 @@ extension WorkspaceRelease on ProjectCleanup {
     return {
       'path': path,
       'mode': CleanupPreviewMode.workspace.name,
+      'workspaceAction': ?workspaceAction?.name,
       'requiresApproval': true,
       'executable': canApprove,
       'planId': ?planId,
@@ -97,7 +120,9 @@ extension WorkspaceRelease on ProjectCleanup {
           for (final row in assessment.candidates.values)
             _workspaceCandidateForDisplay(row.data),
       ],
-      'retained': assessment.retained,
+      'retained': assessment.retained
+          .map(_workspaceCandidateForDisplay)
+          .toList(),
       'unavailable': assessment.unavailable,
     };
   });
@@ -159,6 +184,7 @@ extension WorkspaceRelease on ProjectCleanup {
     String? executingPlan,
     Future<KubernetesImageReferences> Function()? readKubernetesImages,
     bool containersOnly = false,
+    WorkspacePowerAction? workspaceAction,
   }) async {
     final candidates = <String, _Resource>{};
     final retained = <Map<String, Object?>>[];
@@ -214,6 +240,8 @@ extension WorkspaceRelease on ProjectCleanup {
             state['Running'] == true &&
             state['Status'] == 'running';
         final stopped = ProjectCleanup._stoppedExit(live) != null;
+        final power = workspaceAction != null;
+        final resume = workspaceAction == WorkspacePowerAction.resume;
         final workload = compose == null
             ? creation != null &&
                   creation.runtimeName == live.id &&
@@ -236,7 +264,9 @@ extension WorkspaceRelease on ProjectCleanup {
         ];
         final reason = <String>[
           if (!workload) 'exclusiveUseUnknown',
-          if (policy.longTermRetention) 'longTermRetention',
+          if (!power && policy.longTermRetention) 'longTermRetention',
+          if (!power && _pausedWorkspaces[path]?.containsKey(id) == true)
+            'pausedThisRun',
           if (pending ||
               auditPending.contains(id) ||
               busyCompose[compose] == true ||
@@ -266,10 +296,23 @@ extension WorkspaceRelease on ProjectCleanup {
               live.labels.containsKey('io.kubernetes.pod.uid'))
             'lifecycleUnverified',
           if (!running && !stopped) 'exitUnverified',
-          if (running &&
+          if (power && !(resume ? stopped : running))
+            resume ? 'stateChanged' : 'originallyStopped',
+          if (power && dependents.isNotEmpty) 'dependentContainer',
+          if (power &&
+              (state is! Map ||
+                  state['StartedAt'] is! String ||
+                  DateTime.tryParse(state['StartedAt'] as String) == null))
+            'identityUnverified',
+          if (!resume &&
+              running &&
               (_workspaceHasExec(raw) || !await _readWorkspaceDrain(live)))
             'exclusiveUseUnknown',
         ];
+        String? sourceDigest;
+        if (power && reason.isEmpty && source != null) {
+          sourceDigest = await _composeSourceDigest(source);
+        }
         final row = <String, Object?>{
           'id': id,
           'identity': id,
@@ -283,9 +326,16 @@ extension WorkspaceRelease on ProjectCleanup {
           'finishedAt': ProjectCleanup._stoppedExit(live),
           'dependsOn': dependents,
           'references': [if (live.image.isNotEmpty) live.image, ...dependents],
-          'dataEffect': '移除容器可写层，保留数据卷和宿主挂载。',
+          if (power) 'originalReplicas': 1,
+          if (power) 'networks': _workspaceNetworkIds(raw),
+          if (power) 'sourceDigest': ?sourceDigest,
+          if (power) 'restartCount': raw is Map ? raw['RestartCount'] : null,
+          if (power) 'drainUrl': ?live.labels[_workspaceDrainUrl],
+          'dataEffect': power ? '保留容器、镜像、数据卷和宿主挂载。' : '移除容器可写层，保留数据卷和宿主挂载。',
           'action': reason.isNotEmpty
               ? 'retain'
+              : power
+              ? (resume ? 'startContainer' : 'stopContainer')
               : running
               ? 'stopAndRemoveContainer'
               : 'removeStoppedContainer',
@@ -311,6 +361,8 @@ extension WorkspaceRelease on ProjectCleanup {
               containers: current,
               candidates: candidates,
               retained: retained,
+              isPausedDependency: (id, project) =>
+                  _pausedWorkspaceNetwork(path, id, project),
               readReferences: _readWorkspaceNetworkReferences,
             );
           } on Object {
@@ -601,7 +653,10 @@ extension WorkspaceRelease on ProjectCleanup {
 }
 
 Map<String, Object?> _workspaceCandidateForDisplay(Map<String, Object?> row) =>
-    row.containsKey('drainUrl') ? ({...row}..remove('drainUrl')) : row;
+    {...row}..removeWhere(
+      (key, _) =>
+          const {'drainUrl', 'sourceDigest', 'specDigest'}.contains(key),
+    );
 
 bool _isWorkspaceId(String? value) =>
     value != null && RegExp(r'^[0-9a-f]{64}$').hasMatch(value);

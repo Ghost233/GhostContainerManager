@@ -419,7 +419,7 @@ spec:
       expect(session.deleted, isEmpty);
     });
 
-    test('dedicated Service waits for approved controller and children to disappear', () async {
+    Future<void> registerService() async {
       final source = File('$path/service.yaml');
       final url = drainUri.replace(path: '/service').toString();
       await source.writeAsString('''
@@ -449,6 +449,97 @@ spec:
           files: [source.path],
         ),
       );
+    }
+
+    test('scale waits for exiting Pods, then restores only the prior replica count', () async {
+      await registerService();
+      final spec = session.deployment['spec'] as Map;
+      spec['replicas'] = 3;
+      (spec['template']['spec'] as Map)['containers'] = [
+        {
+          'name': 'fixture',
+          'image': 'fixture:local',
+          'imagePullPolicy': 'Never',
+        },
+      ];
+      session.deployment['metadata']['generation'] = 1;
+      session.deployment['status'] = {'observedGeneration': 1, 'replicas': 3};
+      session.zeroPodReads = 0;
+      final scaledZero = session.object(
+        'never-started',
+        'zero',
+        spec: {'replicas': 0},
+      );
+      session.extraDeployments.add(scaledZero);
+      final zeroPath = File('$path/zero.yaml');
+      await zeroPath.writeAsString('''
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: never-started
+  namespace: work
+spec:
+  replicas: 0
+''');
+      await registry.registerKubernetesServiceOwnership(
+        path,
+        KubernetesServiceOwnership(
+          targetId: 'cluster',
+          namespaceUid: 'ns',
+          kind: 'Deployment',
+          name: 'never-started',
+          uid: 'zero',
+          files: [zeroPath.path],
+        ),
+      );
+      Future<Map<String, Object?>> power(WorkspacePowerAction action) =>
+          projects.planWorkspacePower(
+            path: path,
+            action: action,
+            kubernetes: kube,
+          );
+      final pause = await power(WorkspacePowerAction.pause);
+      expect(pause['candidates'], [
+        containsPair('originalReplicas', 3),
+      ], reason: '$pause');
+      expect(pause['retained'], contains(containsPair('reason', 'scaledZero')));
+      final stopped = await execute(pause);
+      expect(stopped['changed'], [
+        allOf(containsPair('replicas', 0), containsPair('originalReplicas', 3)),
+      ], reason: '$stopped');
+      expect(session.zeroScaleReads, greaterThanOrEqualTo(3));
+      expect(session.zeroPodReads, 2);
+      expect((await approve())['candidates'], isEmpty);
+      expect(session.servicePresent, isTrue);
+      expect(
+        (await kube.readImageReferences())
+            .protectionFor(
+              'sha256:${'a' * 64}',
+              knownReferences: ['fixture:local'],
+            )
+            .references,
+        contains('work/Deployment/app'),
+      );
+      final resume = await power(WorkspacePowerAction.resume);
+      expect(resume['candidates'], [containsPair('originalReplicas', 3)]);
+      final restored = await execute(resume);
+      expect(restored['changed'], [
+        allOf(
+          containsPair('replicas', 3),
+          containsPair('readyReplicas', 0),
+          containsPair('state', 'replicasRestored'),
+        ),
+      ], reason: '$restored');
+      expect((await power(WorkspacePowerAction.resume))['candidates'], isEmpty);
+      expect(session.scales, [0, 3]);
+      expect(scaledZero['spec']['replicas'], 0);
+      expect(session.deleted, isEmpty);
+      expect(session.claim['metadata']['uid'], 'pvc');
+      expect(session.volume['metadata']['uid'], 'pv');
+    });
+
+    test('dedicated Service waits for approved controller and children to disappear', () async {
+      await registerService();
       final partial = await execute(await approve(), ['kubernetes:svc']);
       expect(
         partial['skipped'],
@@ -501,8 +592,12 @@ class _ReadbackSession implements KubernetesReadSession {
 }
 
 class _ReleaseSession extends _ReadbackSession
-    implements KubernetesReleaseDeleteSession {
+    implements KubernetesReleaseDeleteSession, KubernetesPreviewSession {
   bool deploymentPresent = true;
+  final extraDeployments = <Map<String, dynamic>>[];
+  final scales = <int>[];
+  int zeroScaleReads = 0;
+  int? zeroPodReads;
   bool servicePresent = false;
   bool removeImmediately = false;
   final deleted = <(String, String, String)>[];
@@ -517,7 +612,7 @@ class _ReleaseSession extends _ReadbackSession
         'metadata': {
           'labels': {'app': 'fixture'},
         },
-        'spec': {
+        'spec': <String, Object?>{
           'volumes': [
             {
               'persistentVolumeClaim': {'claimName': 'data'},
@@ -590,12 +685,22 @@ class _ReleaseSession extends _ReadbackSession
     if (uri.path == '/apis') return {'groups': []};
     if (uri.path == '/api/v1') return {'resources': []};
     if (uri.queryParameters.containsKey('limit')) {
+      final collection = uri.pathSegments.last;
+      if (collection == 'pods' &&
+          scales.lastOrNull == 0 &&
+          zeroPodReads != null &&
+          zeroPodReads! < 2) {
+        zeroPodReads = zeroPodReads! + 1;
+      }
       final items = switch (uri.pathSegments.last) {
         'namespaces' => [await super.get('/api/v1/namespaces/work')],
-        'deployments' => [if (deploymentPresent) deployment],
+        'deployments' => [
+          if (deploymentPresent) deployment,
+          ...extraDeployments,
+        ],
         'replicasets' => [if (deploymentPresent) replicaSet],
         'services' => [if (servicePresent) service],
-        'pods' => [if (deploymentPresent) pod],
+        'pods' => [if (deploymentPresent && zeroPodReads != 2) pod],
         'persistentvolumeclaims' => [claim],
         'persistentvolumes' => [volume],
         _ => <Map<String, dynamic>>[],
@@ -612,8 +717,45 @@ class _ReleaseSession extends _ReadbackSession
       'app-pod' when deploymentPresent => pod,
       _ => null,
     };
+    if (match == deployment && scales.lastOrNull == 0) {
+      zeroScaleReads++;
+      if (zeroScaleReads == 2) {
+        (deployment['status'] as Map).remove('terminatingReplicas');
+      }
+    }
     if (match != null) return match;
     throw const GcmException(GcmErrorCode.notFound, 'missing');
+  }
+
+  @override
+  Future<Map<String, dynamic>> patchPreviewDeployment(
+    String path,
+    Map<String, dynamic> body,
+  ) async {
+    expect(path, '/apis/apps/v1/namespaces/work/deployments/app');
+    expect(body['metadata'], {
+      'uid': 'dep',
+      'resourceVersion': deployment['metadata']['resourceVersion'],
+    });
+    final replicas = body['spec']['replicas'] as int;
+    expect(body['spec'], {'replicas': replicas});
+    scales.add(replicas);
+    final metadata = deployment['metadata'] as Map;
+    final generation = (metadata['generation'] as int) + 1;
+    metadata['generation'] = generation;
+    metadata['resourceVersion'] =
+        '${int.parse(metadata['resourceVersion'] as String) + 1}';
+    (deployment['spec'] as Map)['replicas'] = replicas;
+    deployment['status'] = {
+      'observedGeneration': generation,
+      'replicas': replicas,
+      'readyReplicas': 0,
+      if (replicas == 0) 'terminatingReplicas': 1,
+    };
+    if (replicas == 0) {
+      (pod['metadata'] as Map)['deletionTimestamp'] = '2026-12-12T00:00:00Z';
+    }
+    return deployment;
   }
 
   @override

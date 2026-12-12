@@ -9,10 +9,17 @@ typedef KubernetesWorkspaceReleaseReport = ({
 
 extension KubernetesWorkspaceRelease on KubernetesService {
   Future<KubernetesWorkspaceReleaseReport> assessKubernetesWorkspaceRelease(
-    String directory,
-  ) async {
+    String directory, {
+    WorkspacePowerAction? workspaceAction,
+  }) async {
     try {
-      return await _read((session) => _inspectRelease(session, directory));
+      return await _read(
+        (session) => _inspectRelease(
+          session,
+          directory,
+          workspaceAction: workspaceAction,
+        ),
+      );
     } on Object catch (error) {
       return (
         candidates: <Map<String, Object?>>[],
@@ -36,6 +43,7 @@ extension KubernetesWorkspaceRelease on KubernetesService {
     KubernetesReadSession session,
     String directory, {
     bool executing = false,
+    WorkspacePowerAction? workspaceAction,
   }) async {
     final registry = directoryRegistry;
     if (registry == null) throw KubernetesService._registryUnavailable;
@@ -47,6 +55,7 @@ extension KubernetesWorkspaceRelease on KubernetesService {
       registry,
       await registry.kubernetesServiceOwnerships(directory),
       executing: executing,
+      workspaceAction: workspaceAction,
     );
     final preview = _KubernetesCleanupPreview(
       registry,
@@ -356,12 +365,14 @@ class _KubernetesReleaseInspection {
     this.registry,
     this.ownerships, {
     required this.executing,
+    this.workspaceAction,
   });
 
   final String directory;
   final DirectoryRegistry registry;
   final List<KubernetesServiceOwnership> ownerships;
   final bool executing;
+  final WorkspacePowerAction? workspaceAction;
   final rows = <Map<String, Object?>>[];
 
   Future<void> considerNamespace(
@@ -409,8 +420,12 @@ class _KubernetesReleaseInspection {
         );
     final protections = [
       ?directoryProtection,
-      if (session is! KubernetesReleaseDeleteSession) 'capabilityUnavailable',
-      if (policy.longTermRetention) 'longTermRetention',
+      if (workspaceAction == null
+          ? session is! KubernetesReleaseDeleteSession
+          : session is! KubernetesPreviewSession)
+        'capabilityUnavailable',
+      if (workspaceAction == null && policy.longTermRetention)
+        'longTermRetention',
       if (operationPending) 'operationPending',
       if (namespaceInUse) 'workspaceInUse',
       if (namespace.metadata['deletionTimestamp'] != null ||
@@ -451,19 +466,37 @@ class _KubernetesReleaseInspection {
       }
     }
     for (final item in registered) {
+      if (workspaceAction != null && item.kind != 'Deployment') continue;
       final id = 'kubernetes:${item.uid}';
       final reasons = [...protections];
       final children = <_CleanupKubeObject>[];
       final dependsOn = <String>{};
       Uri? route;
+      String? sourceDigest;
       if (reasons.isEmpty) {
         if (pending.contains(id) && !executing) reasons.add('deletePending');
         if (item.metadata['deletionTimestamp'] != null) {
           reasons.add('terminating');
         }
         if (item.owners.isNotEmpty) reasons.add('externalController');
-        if (item.kind == 'Deployment' && item.spec['replicas'] == 0) {
+        if (item.kind == 'Deployment' &&
+            item.spec['replicas'] == 0 &&
+            workspaceAction != WorkspacePowerAction.resume) {
           reasons.add('scaledZero');
+        }
+        if (workspaceAction case final action?) {
+          final replicas = item.spec['replicas'];
+          final generation = item.metadata['generation'];
+          if (replicas is! int ||
+              generation is! int ||
+              generation < 1 ||
+              (action == WorkspacePowerAction.resume
+                  ? replicas != 0
+                  : replicas <= 0) ||
+              item.spec['paused'] == true ||
+              !_deploymentScaleObserved(item, generation, replicas)) {
+            reasons.add('replicasUnverified');
+          }
         }
         if (item.kind == 'Service' &&
             ((item.spec['type'] ?? 'ClusterIP') != 'ClusterIP' ||
@@ -505,6 +538,10 @@ class _KubernetesReleaseInspection {
         }
         if ([item, ...children].any(_releaseHasUnsafeStorage)) {
           reasons.add('storageCascadeUnverified');
+        }
+        if (workspaceAction == WorkspacePowerAction.resume &&
+            children.any((child) => child.kind == 'Pod')) {
+          reasons.add('podExitUnverified');
         }
         final claims = {
           for (final participant in [item, ...children])
@@ -595,12 +632,15 @@ class _KubernetesReleaseInspection {
           }
         }
         final registration = registrations[(item.kind, item.name, item.uid)]!;
-        route = await _releaseRoute(
+        final source = await _releaseSource(
           registration,
           directory,
           namespace.name,
           item,
+          captureDigest: workspaceAction != null,
         );
+        route = source?.route;
+        sourceDigest = source?.digest;
         if (route == null) reasons.add('exclusiveUseUnknown');
         if (_optionalText(item.metadata['resourceVersion']) == null) {
           reasons.add('identityUnverified');
@@ -622,8 +662,16 @@ class _KubernetesReleaseInspection {
             'id': id,
             'dependsOn': dependsOn.toList()..sort(),
             'action': reasons.isEmpty
-                ? 'drainAndDeleteKubernetesObject'
+                ? switch (workspaceAction) {
+                    WorkspacePowerAction.pause => 'scaleDeploymentToZero',
+                    WorkspacePowerAction.resume => 'restoreDeploymentReplicas',
+                    null => 'drainAndDeleteKubernetesObject',
+                  }
                 : 'retain',
+            if (workspaceAction != null) ..._deploymentPowerState(item),
+            'sourceDigest': ?sourceDigest,
+            if (workspaceAction == WorkspacePowerAction.pause)
+              'originalReplicas': item.spec['replicas'],
             'children': [
               for (final child
                   in children..sort((a, b) => a.uid.compareTo(b.uid)))
@@ -636,6 +684,7 @@ class _KubernetesReleaseInspection {
           });
       if (reasons.isEmpty &&
           route != null &&
+          workspaceAction != WorkspacePowerAction.resume &&
           !await readWorkspaceDrain(route, _releaseDrainIdentity(row))) {
         row.addAll({
           'action': 'retain',
@@ -650,12 +699,13 @@ class _KubernetesReleaseInspection {
   }
 }
 
-Future<Uri?> _releaseRoute(
+Future<({Uri route, String? digest})?> _releaseSource(
   KubernetesServiceOwnership registration,
   String directory,
   String namespace,
-  _CleanupKubeObject live,
-) async {
+  _CleanupKubeObject live, {
+  required bool captureDigest,
+}) async {
   const annotation = 'io.ghost233.gcm.rollout.url';
   try {
     final config = await KubernetesProjectConfig.load(
@@ -678,7 +728,22 @@ Future<Uri?> _releaseRoute(
         sourceUrl) {
       return null;
     }
-    return workspaceDrainUri(sourceUrl);
+    final route = workspaceDrainUri(sourceUrl);
+    if (route == null) return null;
+    return (
+      route: route,
+      digest: captureDigest
+          ? sha256
+                .convert(
+                  utf8.encode(
+                    jsonEncode(
+                      config.documents.map((doc) => doc.body).toList(),
+                    ),
+                  ),
+                )
+                .toString()
+          : null,
+    );
   } on Object {
     return null;
   }

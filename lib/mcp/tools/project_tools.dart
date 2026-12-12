@@ -178,6 +178,13 @@ void registerProjectTools(
     service,
     'project_cleanup_plan',
     callback: (args, extra) => guardToolCall(() async {
+      final workspaceAction = args['workspaceAction'] as String?;
+      if (workspaceAction != null && args['prepareApproval'] != true) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          '暂停与恢复必须使用工作区审批计划。',
+        );
+      }
       if (args.containsKey('prepareApproval') &&
           (args['mode'] != 'workspace' ||
               args['path'] == null ||
@@ -196,11 +203,25 @@ void registerProjectTools(
           );
         }
         if (args['prepareApproval'] == true) {
-          final plan = await projectService.planWorkspaceRelease(
-            path: path,
-            kubernetes: kubernetes,
+          final plan = workspaceAction == null
+              ? await projectService.planWorkspaceRelease(
+                  path: path,
+                  kubernetes: kubernetes,
+                )
+              : await projectService.planWorkspacePower(
+                  path: path,
+                  kubernetes: kubernetes,
+                  action: WorkspacePowerAction.values.byName(workspaceAction),
+                );
+          final action = switch (workspaceAction) {
+            'pause' => '暂停',
+            'resume' => '恢复',
+            _ => '释放',
+          };
+          return (
+            data: plan,
+            summary: '工作区$action计划 ${plan['planId'] ?? '无可批准项'}',
           );
-          return (data: plan, summary: '工作区释放计划 ${plan['planId']} 待确认');
         }
         final preview = await projectService.previewDirectoryCleanup(
           path: path,
@@ -264,11 +285,14 @@ void registerProjectTools(
       );
       return (
         data: result,
-        summary:
-            '清理结果：已删除 ${(result['deleted'] as List).length} 项，'
-            '已不存在 ${(result['alreadyAbsent'] as List?)?.length ?? 0} 项，'
-            '待核对 ${(result['pending'] as List?)?.length ?? 0} 项，'
-            '跳过 ${(result['skipped'] as List).length} 项，失败 ${(result['failed'] as List).length} 项',
+        summary: result['workspaceAction'] != null
+            ? '工作区${result['workspaceAction'] == 'pause' ? '暂停' : '恢复'}：'
+                  '成功 ${(result['changed'] as List).length} 项，'
+                  '跳过 ${(result['skipped'] as List).length} 项，失败 ${(result['failed'] as List).length} 项'
+            : '清理结果：已删除 ${(result['deleted'] as List).length} 项，'
+                  '已不存在 ${(result['alreadyAbsent'] as List?)?.length ?? 0} 项，'
+                  '待核对 ${(result['pending'] as List?)?.length ?? 0} 项，'
+                  '跳过 ${(result['skipped'] as List).length} 项，失败 ${(result['failed'] as List).length} 项',
       );
     }),
   );

@@ -1840,6 +1840,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
         '开工先检查以复用已有环境，结束后在移除工作树前检查，并分别报告业务测试与资源收尾结果。'
         '显式模式默认只读；mode=workspace 且 prepareApproval=true 时签发审批计划。'
         '工作区计划按原生身份逐项列出符合条件的 Docker 与 Kubernetes 对象，并保留数据卷和命名空间。'
+        'workspaceAction 可选择暂停或按本次 GCM 运行中确认成功暂停的对象恢复。须逐项批准，重启后重新按当前配置启动。'
         '如帮助未声明 mode，请报告未检查，禁止回退调用旧计划。'
         '省略 mode 沿用旧客户端范围和 30 分钟审批计划；显式同范围旧计划会替换先前计划。',
     inputSchema: _selectorInput(
@@ -1849,6 +1850,10 @@ final List<ToolCatalogEntry> kToolCatalog = [
         ),
         'prepareApproval': const JsonBoolean(
           description: '仅配合 path 和 mode=workspace 使用；true 签发审批计划',
+        ),
+        'workspaceAction': const JsonString(
+          enumValues: ['pause', 'resume'],
+          description: '仅配合 path、mode=workspace 和 prepareApproval=true 使用',
         ),
       },
     ),
@@ -1862,6 +1867,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'candidates': JsonArray(items: JsonObject()),
         'retained': JsonArray(items: JsonObject()),
         'mode': JsonString(enumValues: ['history', 'workspace', 'deep']),
+        'workspaceAction': JsonString(enumValues: ['pause', 'resume']),
         'executable': JsonBoolean(),
         'directoryStatus': JsonString(
           enumValues: [
@@ -1946,13 +1952,14 @@ final List<ToolCatalogEntry> kToolCatalog = [
     title: 'Execute Approved Cleanup',
     description:
         '仅执行 agent 明确批准的计划候选 ID。使用同一管理目录或项目，执行前重查归属、'
-        '身份、状态及引用，保留变化项。计划一次性消费。留存容器按完整 ID 非强制删除，保留卷和宿主挂载数据。',
+        '身份、状态及引用，保留变化项。计划一次性消费。留存容器按完整 ID 非强制删除，保留卷和宿主挂载数据。'
+        '暂停或恢复使用相应的 workspaceAction 计划，返回已读回的 changed 对象及原副本数。',
     inputSchema: _selectorInput(
       properties: <String, JsonSchema>{
         'planId': const JsonString(),
         'approved': const JsonArray(
           items: JsonString(),
-          description: '明确批准删除的候选资源 ID，非空且不重复',
+          description: '明确批准执行计划动作的候选资源 ID，非空且不重复',
         ),
       },
       required: ['planId', 'approved'],
@@ -1963,6 +1970,8 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'path': JsonString(),
         'planId': JsonString(),
         'deleted': JsonArray(items: JsonString()),
+        'workspaceAction': JsonString(enumValues: ['pause', 'resume']),
+        'changed': JsonArray(items: JsonObject()),
         'alreadyAbsent': JsonArray(items: JsonString()),
         'pending': JsonArray(items: JsonString()),
         'skipped': JsonArray(items: JsonObject()),
