@@ -1,8 +1,12 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/services/compose_service.dart';
+import 'package:ghost_container_manager/services/compose_project_input.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
+import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 
 import 'container_service_test.dart' show snapshotPayload;
@@ -88,6 +92,221 @@ void main() {
       },
     );
   });
+
+  test(
+    'browse keeps same-name Compose projects with different sources separate',
+    () async {
+      bridge.containers = [
+        snapshotPayload(
+          id: 'one',
+          labels: const {
+            'com.docker.compose.project': 'shop',
+            'com.docker.compose.service': 'web',
+            'com.docker.compose.project.working_dir': '/one',
+            'com.docker.compose.project.config_files': '/one/compose.yaml',
+          },
+        ),
+        snapshotPayload(
+          id: 'two',
+          labels: const {
+            'com.docker.compose.project': 'shop',
+            'com.docker.compose.service': 'db',
+            'com.docker.compose.project.working_dir': '/two',
+            'com.docker.compose.project.config_files': '/two/compose.yaml',
+          },
+        ),
+      ];
+      final entries = await service.listBrowseProjects();
+      expect(entries, hasLength(2));
+      expect(entries.map((e) => e.workingDirectory), ['/one', '/two']);
+      expect(
+        entries.every((e) => e.managedDirectory == null && e.source == null),
+        isTrue,
+      );
+      expect((await service.listProjects()).single.services, hasLength(2));
+    },
+  );
+
+  test('browse reports failure without changing legacy wire output', () async {
+    final row = snapshotPayload(
+      id: 'web',
+      status: 'stopped',
+      labels: const {'com.docker.compose.project': 'shop'},
+    );
+    (row['configuration']! as Map<String, Object?>)['docker'] = {
+      'State': {'Status': 'exited', 'ExitCode': 42},
+    };
+    bridge.containers = [row];
+    final entry = (await service.listBrowseProjects()).single.services.single;
+    expect(entry.failure, '异常退出（42）');
+    expect(entry.toWire(), isNot(contains('failure')));
+    expect(
+      (await service.listProjects()).single.services.single.toWire(),
+      entry.toWire(),
+    );
+  });
+
+  test('browse exposes only currently registered matching source', () async {
+    final temp = await Directory.systemTemp.createTemp('gcm-compose-browse-');
+    addTearDown(() => temp.delete(recursive: true));
+    final path = await temp.resolveSymbolicLinks();
+    final registry = DirectoryRegistry(File('$path/registry.json'));
+    final id = 'a' * 64;
+    final source = ComposeProjectInput(
+      files: ['$path/compose.yaml'],
+      projectName: 'shop',
+    );
+    await registry.registerContainers(path, [id], composeSources: {id: source});
+    final row = snapshotPayload(
+      id: 'web',
+      labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.service': 'web',
+        'com.docker.compose.project.working_dir': path,
+        'com.docker.compose.project.config_files': '$path/compose.yaml',
+      },
+    );
+    (row['configuration']! as Map<String, Object?>)['docker'] = {'Id': id};
+    bridge.containers = [row];
+    service = ComposeService(
+      bridge: bridge,
+      containerService: containerService,
+      directoryRegistry: registry,
+    );
+    final entry = (await service.listBrowseProjects()).single;
+    expect(entry.managedDirectory, path);
+    expect(entry.directoryIdentity, await registry.directoryIdentity(path));
+    expect(entry.directoryIdentity, isNotNull);
+    expect(entry.source?.files, ['$path/compose.yaml']);
+    (row['configuration']! as Map<String, Object?>)['labels'] = {
+      'com.docker.compose.project': 'shop',
+      'com.docker.compose.project.working_dir': path,
+      'com.docker.compose.project.config_files': '/untrusted/compose.yaml',
+    };
+    expect((await service.listBrowseProjects()).single.source, isNull);
+    (row['configuration']! as Map<String, Object?>)['labels'] = {
+      'com.docker.compose.project': 'shop',
+      'com.docker.compose.project.working_dir': '/untrusted',
+      'com.docker.compose.project.config_files': '$path/compose.yaml',
+    };
+    expect((await service.listBrowseProjects()).single.source, isNull);
+  });
+
+  test('browse rejects a directory with mixed historical identities', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-compose-stale-');
+    addTearDown(() => root.delete(recursive: true));
+    final base = await root.resolveSymbolicLinks();
+    final work = Directory('$base/work');
+    await work.create();
+    final registry = DirectoryRegistry(File('$base/registry.json'));
+    await registry.registerContainers(work.path, ['a' * 64]);
+    await work.rename('$base/old');
+    await work.create();
+    final id = 'b' * 64;
+    await registry.registerContainers(work.path, [id]);
+    final row = snapshotPayload(
+      id: 'web',
+      labels: {
+        'com.docker.compose.project': 'shop',
+        'com.docker.compose.project.working_dir': work.path,
+        'com.docker.compose.project.config_files': '${work.path}/compose.yaml',
+      },
+    );
+    (row['configuration']! as Map<String, Object?>)['docker'] = {'Id': id};
+    bridge.containers = [row];
+    service = ComposeService(
+      bridge: bridge,
+      containerService: containerService,
+      directoryRegistry: registry,
+    );
+    expect(
+      await registry.cleanupDirectoryStatus(
+        work.path,
+        await registry.directoryIdentity(work.path),
+      ),
+      'identityChanged',
+    );
+    final entry = (await service.listBrowseProjects()).single;
+    expect(entry.managedDirectory, isNull);
+    expect(entry.directoryIdentity, isNull);
+    expect(entry.source, isNull);
+  });
+
+  test(
+    'same-name projects in different directories reject Compose logs',
+    () async {
+      final root = await Directory.systemTemp.createTemp('gcm-compose-logs-');
+      addTearDown(() => root.delete(recursive: true));
+      final base = await root.resolveSymbolicLinks();
+      final registry = DirectoryRegistry(File('$base/registry.json'));
+      final paths = ['$base/one', '$base/two'];
+      final ids = ['a' * 64, 'b' * 64];
+      final rows = <Map<String, Object?>>[];
+      for (var i = 0; i < paths.length; i++) {
+        await Directory(paths[i]).create();
+        final input = ComposeProjectInput(
+          files: ['${paths[i]}/compose.yaml'],
+          projectName: 'shop',
+        );
+        await registry.registerContainers(
+          paths[i],
+          [ids[i]],
+          composeSources: {ids[i]: input},
+        );
+        final row = snapshotPayload(
+          id: 'web$i',
+          labels: {
+            'com.docker.compose.project': 'shop',
+            'com.docker.compose.service': 'web',
+            'com.docker.compose.project.working_dir': paths[i],
+            'com.docker.compose.project.config_files':
+                '${paths[i]}/compose.yaml',
+          },
+        );
+        (row['configuration']! as Map<String, Object?>)['docker'] = {
+          'Id': ids[i],
+        };
+        rows.add(row);
+      }
+      bridge.containers = rows;
+      bridge.composeRunScript = [
+        const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '{"name":"shop"}',
+          stderr: '',
+        ),
+      ];
+      service = ComposeService(
+        bridge: bridge,
+        containerService: containerService,
+        directoryRegistry: registry,
+      );
+      for (final path in paths) {
+        await expectLater(
+          service.readServiceLogs(
+            ComposeProjectInput(
+              files: ['$path/compose.yaml'],
+              projectName: 'shop',
+            ),
+            path: path,
+            service: 'web',
+            tail: 10,
+          ),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.conflict,
+            ),
+          ),
+        );
+      }
+      expect(
+        bridge.calls.where((call) => call.startsWith('composeCapture')),
+        isEmpty,
+      );
+    },
+  );
 
   group('up', () {
     test('relative file path → INVALID_ARGUMENT', () {

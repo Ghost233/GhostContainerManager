@@ -19,12 +19,14 @@ class DirectoryCleanupPreviewDialog extends StatefulWidget {
     this.kubernetes,
     this.selectDirectory,
     this.initialDirectory,
+    this.initialMode = CleanupPreviewMode.history,
   });
 
   final ProjectService service;
   final KubernetesService? kubernetes;
   final Future<String?> Function()? selectDirectory;
   final String? initialDirectory;
+  final CleanupPreviewMode initialMode;
 
   @override
   State<DirectoryCleanupPreviewDialog> createState() =>
@@ -42,7 +44,7 @@ class _DirectoryCleanupPreviewDialogState
   String? _path;
   List<String>? _registeredPaths;
   String? _registeredPathsError;
-  CleanupPreviewMode _mode = CleanupPreviewMode.history;
+  late CleanupPreviewMode _mode;
   Map<String, Object?>? _report;
   Map<String, Object?>? _powerReport;
   Map<String, Object?>? _volumePlan;
@@ -61,6 +63,7 @@ class _DirectoryCleanupPreviewDialogState
   void initState() {
     super.initState();
     _path = widget.initialDirectory;
+    _mode = widget.initialMode;
     unawaited(_loadRegisteredDirectories());
   }
 
@@ -576,11 +579,13 @@ class _DirectoryCleanupPreviewDialogState
                           '核对并确认 ${volume['reference'] ?? volume['id']}…',
                         ),
                       ),
-              _PreviewResults(report: {...volumePlan}..remove('candidates')),
+              CleanupPreviewResults(
+                report: {...volumePlan}..remove('candidates'),
+              ),
             ],
             if (report != null) ...[
               const SizedBox(height: 24),
-              _PreviewResults(report: report),
+              CleanupPreviewResults(report: report),
             ],
             if (_execution case final execution?) ...[
               const SizedBox(height: 24),
@@ -603,7 +608,7 @@ class _DirectoryCleanupPreviewDialogState
                 ),
             ],
             if (_powerReport case final powerReport?)
-              _PreviewResults(report: powerReport),
+              CleanupPreviewResults(report: powerReport),
             if (recheck != null) ...[
               const SizedBox(height: 24),
               Text('重查结果', style: theme.textTheme.titleSmall),
@@ -1130,7 +1135,7 @@ class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
             if (power == WorkspacePowerAction.pause)
               const Text('只在本次运行中保留可恢复的对象和原副本数。'),
             if (widget.powerReport case final report?)
-              _PreviewResults(report: report),
+              CleanupPreviewResults(report: report),
             if (groups != null) ...[
               for (final group in groups) ...[
                 SelectableText(
@@ -1145,7 +1150,7 @@ class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
                     _candidate(context, item),
                   if (group['retained'] case final List retained
                       when retained.isNotEmpty)
-                    _PreviewResults(report: {'retained': retained}),
+                    CleanupPreviewResults(report: {'retained': retained}),
                 ],
               ],
             ],
@@ -1177,8 +1182,8 @@ class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
   }
 }
 
-class _PreviewResults extends StatelessWidget {
-  const _PreviewResults({required this.report});
+class CleanupPreviewResults extends StatelessWidget {
+  const CleanupPreviewResults({super.key, required this.report});
 
   static const _groupLabels = {
     'candidates': '清理候选',

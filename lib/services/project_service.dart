@@ -42,6 +42,47 @@ extension ProjectDesktopProtection on ProjectService {
     String kind, {
     KubernetesService? kubernetes,
   }) => _cleanup.readResourceProtection(directoryRegistry, kind, kubernetes);
+
+  Future<Map<String, String>> managedDirectoryStatuses() async => {
+    for (final path in await registeredCleanupDirectories())
+      path: await Directory(path).exists()
+          ? await directoryRegistry.cleanupDirectoryStatus(
+              path,
+              await directoryRegistry.directoryIdentity(path),
+            )
+          : 'missing',
+  };
+
+  Future<
+    ({
+      Set<String> containerIds,
+      List<ContainerSnapshotInfo> containers,
+      Map<String, List<String>> namespaces,
+    })
+  >
+  readManagedDirectoryResources(String path) async {
+    final identity = await directoryRegistry.directoryIdentity(path);
+    if (identity == null ||
+        await directoryRegistry.cleanupDirectoryStatus(path, identity) !=
+            'available') {
+      throw const GcmException(GcmErrorCode.conflict, '无法核实管理目录身份。');
+    }
+    final ids = await directoryRegistry.currentContainerIds(path);
+    final runtime = ids.isEmpty
+        ? const <ContainerSnapshotInfo>[]
+        : await _containerService.readRuntimeContainers();
+    final namespaces = await directoryRegistry.kubernetesNamespaceRegistrations(
+      path,
+    );
+    if (await directoryRegistry.directoryIdentity(path) != identity) {
+      throw const GcmException(GcmErrorCode.conflict, '管理目录身份已变更。');
+    }
+    return (
+      containerIds: ids,
+      containers: runtime.where((row) => ids.contains(row.dockerId)).toList(),
+      namespaces: namespaces,
+    );
+  }
 }
 
 /// One-shot and streaming CLI operations required by the project workflow.

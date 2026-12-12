@@ -69,12 +69,14 @@ class ComposeProjectService {
     required this.containerId,
     required this.state,
     this.health,
+    this.failure,
   });
 
   final String serviceName;
   final String containerId;
   final ContainerState state;
   final String? health;
+  final String? failure;
 
   Map<String, Object?> toWire() => <String, Object?>{
     'service': serviceName,
@@ -102,6 +104,30 @@ class ComposeProject {
         .map((service) => service.toWire())
         .toList(growable: false),
   };
+}
+
+/// Observed Compose identity and, when verified, its registered source.
+class ComposeBrowseProject extends ComposeProject {
+  const ComposeBrowseProject({
+    required super.name,
+    required super.services,
+    required this.identity,
+    this.workingDirectory,
+    this.configFiles,
+    this.managedDirectory,
+    this.directoryIdentity,
+    this.source,
+  });
+
+  /// Stable within the observed inventory; opaque to callers.
+  final String identity;
+  final String? workingDirectory;
+  final String? configFiles;
+  final String? managedDirectory;
+
+  /// Verified directory lifetime, to be rechecked before an action.
+  final String? directoryIdentity;
+  final ComposeProjectInput? source;
 }
 
 typedef _ManagedComposeProject = ({
@@ -141,6 +167,8 @@ class ComposeService {
   static const String serviceLabel = 'com.docker.compose.service';
   static const String workingDirectoryLabel =
       'com.docker.compose.project.working_dir';
+  static const String configFilesLabel =
+      'com.docker.compose.project.config_files';
 
   static const String installHint =
       'Install standard Docker Compose and verify docker compose version.';
@@ -218,6 +246,136 @@ class ComposeService {
           ),
         )
         .toList(growable: false);
+  }
+
+  /// Browses observed identities without changing the legacy name aggregation.
+  /// Labels alone never establish managed ownership or a trusted input.
+  Future<List<ComposeBrowseProject>> listBrowseProjects() async {
+    final containers = await _containerService.readRuntimeContainers(
+      labels: [projectLabel],
+    );
+    final groups = <String, List<ContainerSnapshotInfo>>{};
+    for (final container in containers) {
+      final name = container.labels[projectLabel];
+      if (name == null || name.isEmpty) continue;
+      final working = container.labels[workingDirectoryLabel];
+      final files = container.labels[configFilesLabel];
+      final key = jsonEncode([
+        name,
+        working,
+        files,
+        if (working == null ||
+            working.isEmpty ||
+            files == null ||
+            files.isEmpty)
+          container.dockerId ?? container.id,
+      ]);
+      groups.putIfAbsent(key, () => []).add(container);
+    }
+    final registry = _directoryRegistry;
+    final owners = registry == null
+        ? <String, String>{}
+        : await registry.containerOwners();
+    final active = <String, Set<String>>{};
+    final sources = <String, Map<String, ComposeProjectInput>>{};
+    final result = <ComposeBrowseProject>[];
+    for (final entry in groups.entries) {
+      final first = entry.value.first;
+      final name = first.labels[projectLabel]!;
+      final working = first.labels[workingDirectoryLabel];
+      final files = first.labels[configFilesLabel];
+      String? owner;
+      String? directoryIdentity;
+      ComposeProjectInput? source;
+      if (registry != null) {
+        final candidate = owners[first.dockerId];
+        if (candidate != null) {
+          final ids = active[candidate] ??= await registry.currentContainerIds(
+            candidate,
+          );
+          final currentIdentity = await registry.directoryIdentity(candidate);
+          if (currentIdentity != null &&
+              await registry.cleanupDirectoryStatus(
+                    candidate,
+                    currentIdentity,
+                  ) ==
+                  'available' &&
+              entry.value.every(
+                (c) =>
+                    c.dockerId != null &&
+                    owners[c.dockerId] == candidate &&
+                    ids.contains(c.dockerId),
+              )) {
+            final recorded = sources[candidate] ??= await registry
+                .composeSources(candidate);
+            final inputs = entry.value
+                .map((c) => recorded[c.dockerId])
+                .toList();
+            final firstInput = inputs.first;
+            var workingMatches = false;
+            if (firstInput != null) {
+              try {
+                workingMatches = await _matchesWorkingDirectory(
+                  first,
+                  await _canonicalDirectory(
+                    File(firstInput.files.first).parent.path,
+                  ),
+                );
+              } on GcmException {
+                // A missing or changed source cannot establish a trusted input.
+              }
+            }
+            if (firstInput != null &&
+                firstInput.projectName == name &&
+                firstInput.files.join(',') == files &&
+                workingMatches &&
+                inputs.every(
+                  (input) =>
+                      input != null &&
+                      jsonEncode(input.arguments) ==
+                          jsonEncode(firstInput.arguments),
+                )) {
+              source = firstInput;
+            }
+            if (await registry.directoryIdentity(candidate) ==
+                    currentIdentity &&
+                await registry.cleanupDirectoryStatus(
+                      candidate,
+                      currentIdentity,
+                    ) ==
+                    'available') {
+              owner = candidate;
+              directoryIdentity = currentIdentity;
+            } else {
+              source = null;
+            }
+          }
+        }
+      }
+      result.add(
+        ComposeBrowseProject(
+          name: name,
+          identity: entry.key,
+          workingDirectory: working,
+          configFiles: files,
+          managedDirectory: owner,
+          directoryIdentity: directoryIdentity,
+          source: source,
+          services: List.unmodifiable(
+            entry.value.map(
+              (c) => ComposeProjectService(
+                serviceName: c.labels[serviceLabel] ?? '',
+                containerId: c.dockerId ?? c.id,
+                state: c.state,
+                health: c.dockerHealth,
+                failure: c.failure,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    return result;
   }
 
   Future<Map<String, Object?>> validateConfig(

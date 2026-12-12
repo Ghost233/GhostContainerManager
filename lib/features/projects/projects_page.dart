@@ -60,6 +60,8 @@ class _ProjectsPageState extends State<ProjectsPage> {
   Object? _error;
   String _search = '';
   String? _selectedProject;
+  final _searchController = TextEditingController();
+  final _searchFocus = FocusNode();
   late final ImageFootprintService _footprintService;
 
   /// 磁盘占用快照（bytes）：仅手动刷新更新（终轮拍板，无自动校准）。
@@ -82,6 +84,8 @@ class _ProjectsPageState extends State<ProjectsPage> {
   @override
   void dispose() {
     widget.controller.removeListener(_syncWithReadiness);
+    _searchController.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -233,7 +237,12 @@ class _ProjectsPageState extends State<ProjectsPage> {
         footprintService: _footprintService,
         appRoot: widget.controller.statusData?.appRoot,
         project: selected,
-        onBack: () => setState(() => _selectedProject = null),
+        onBack: () {
+          setState(() => _selectedProject = null);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _searchFocus.requestFocus();
+          });
+        },
       );
     }
     return Column(
@@ -259,6 +268,8 @@ class _ProjectsPageState extends State<ProjectsPage> {
             child: SizedBox(
               height: 32,
               child: TextField(
+                controller: _searchController,
+                focusNode: _searchFocus,
                 decoration: const InputDecoration(
                   hintText: '搜索项目',
                   prefixIcon: Icon(Icons.search, size: 18),

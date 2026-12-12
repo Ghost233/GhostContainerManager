@@ -4,6 +4,19 @@ library;
 
 import 'package:flutter/material.dart';
 
+/// Retains enough parent components to distinguish a long path from its peers.
+String compactPathDisplay(String path, {Iterable<String> peers = const []}) {
+  if (path.length <= 48) return path;
+  final parts = path.split('/');
+  for (var start = parts.length - 2; start > 1; start--) {
+    final tail = parts.sublist(start).join('/');
+    if (!peers.any((peer) => peer != path && peer.endsWith('/$tail'))) {
+      return '…/$tail';
+    }
+  }
+  return path;
+}
+
 /// 系统等宽字体（标识值：容器 id、镜像引用、路径、label、日志），中文回退保留。
 TextStyle? monoTextStyle(BuildContext context) {
   return Theme.of(context).textTheme.bodySmall?.copyWith(

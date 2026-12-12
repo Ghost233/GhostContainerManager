@@ -16,11 +16,15 @@ import 'package:flutter/services.dart';
 import '../../services/compose_project_input.dart';
 import '../../services/compose_service.dart';
 import '../../services/errors.dart';
+import '../../services/project_cleanup.dart';
 import '../system/readiness_controller.dart';
+import '../projects/directory_cleanup_preview_dialog.dart';
 import '../../app/placeholders.dart';
 import '../../app/section_widgets.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
+import '../../ui/desktop_layout.dart';
+import '../../ui/text.dart';
 
 /// Compose 页数据状态（页面级 ChangeNotifier）。up/down 参数（文件路径等）
 /// 是页面局部 State，不进 controller。
@@ -30,28 +34,42 @@ class ComposeController extends ChangeNotifier {
   final ComposeService _service;
 
   ComposePluginStatus? plugin;
-  List<ComposeProject> projects = const [];
+  List<ComposeBrowseProject> projects = const [];
   ComposeRunResult? lastRun;
   bool loading = false;
   bool running = false;
   GcmException? lastError;
+  bool _disposed = false;
+  int _inventoryRequest = 0;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 
   /// 每次进入/重试都重新探测（升级 container 会清空插件目录，绝不缓存）。
   Future<void> refresh() async {
     if (loading) return;
+    final request = ++_inventoryRequest;
     loading = true;
     lastError = null;
     notifyListeners();
     try {
-      plugin = await _service.detect();
-      projects = await _service.listProjects();
+      final detected = await _service.detect();
+      final found = await _service.listBrowseProjects();
+      if (_disposed || request != _inventoryRequest) return;
+      plugin = detected;
+      projects = found;
     } on GcmException catch (error) {
       lastError = error;
     } catch (error) {
       lastError = GcmException(GcmErrorCode.internal, '未预期的错误', cause: error);
     } finally {
-      loading = false;
-      notifyListeners();
+      if (!_disposed) {
+        loading = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -62,14 +80,15 @@ class ComposeController extends ChangeNotifier {
     String? path,
     String? protectedService,
   }) => _run(() {
-    if (path == null || protectedService == null) {
+    if (path == null) {
       return _service.up(file: file, projectName: projectName, dryRun: dryRun);
     }
     return _service.upProject(
       ComposeProjectInput(files: [file], projectName: projectName),
       path: path,
-      services: [protectedService],
-      protectRollout: true,
+      services: protectedService == null ? const [] : [protectedService],
+      protectRollout: protectedService != null,
+      dryRun: dryRun,
     );
   });
 
@@ -78,21 +97,29 @@ class ComposeController extends ChangeNotifier {
 
   Future<void> _run(Future<ComposeRunResult> Function() action) async {
     if (running) return;
+    ++_inventoryRequest;
     running = true;
     lastError = null;
     lastRun = null;
     notifyListeners();
     try {
-      lastRun = await action();
+      final result = await action();
+      if (_disposed) return;
+      lastRun = result;
+      final request = ++_inventoryRequest;
       // up/down 改变项目集合，成功后刷新一次。
-      projects = await _service.listProjects();
+      final found = await _service.listBrowseProjects();
+      if (_disposed || request != _inventoryRequest) return;
+      projects = found;
     } on GcmException catch (error) {
       lastError = error;
     } catch (error) {
       lastError = GcmException(GcmErrorCode.internal, '未预期的错误', cause: error);
     } finally {
-      running = false;
-      notifyListeners();
+      if (!_disposed) {
+        running = false;
+        notifyListeners();
+      }
     }
   }
 }
@@ -103,11 +130,13 @@ class ComposePage extends StatefulWidget {
     required this.service,
     required this.controller,
     required this.onOpenRuntime,
+    this.layout,
   });
 
   final ComposeService service;
   final ReadinessController controller;
   final VoidCallback onOpenRuntime;
+  final DesktopLayout? layout;
 
   @override
   State<ComposePage> createState() => _ComposePageState();
@@ -119,8 +148,18 @@ class _ComposePageState extends State<ComposePage> {
   final _projectController = TextEditingController();
   final _directoryController = TextEditingController();
   final _serviceController = TextEditingController();
+  final _searchController = TextEditingController();
+  final _searchFocus = FocusNode();
+  final _browserFocus = FocusNode();
   bool _protected = false;
   bool _dryRun = false;
+  late final DesktopLayout _layout = widget.layout ?? DesktopLayout();
+  String? _selectedProject;
+  int _detailTab = 0;
+  bool _showList = false;
+  int _detailRequest = 0;
+  bool _detailLoading = false;
+  String? _detailText;
 
   @override
   void initState() {
@@ -138,6 +177,10 @@ class _ComposePageState extends State<ComposePage> {
     _projectController.dispose();
     _directoryController.dispose();
     _serviceController.dispose();
+    _searchController.dispose();
+    _searchFocus.dispose();
+    _browserFocus.dispose();
+    if (widget.layout == null) _layout.dispose();
     super.dispose();
   }
 
@@ -161,32 +204,287 @@ class _ComposePageState extends State<ComposePage> {
               title: 'Compose 项目',
               subtitle: '标准 Docker Compose· 项目按容器 label 聚合',
               loading: _compose.loading,
-              onRefresh: _compose.refresh,
+              onRefresh: () {
+                setState(() {
+                  _detailRequest++;
+                  _detailText = null;
+                  _detailLoading = false;
+                });
+                unawaited(_compose.refresh());
+              },
             ),
             if (_compose.lastError case final error?)
               SectionErrorBanner(error: error, onRetry: _compose.refresh),
             if (plugin != null && !plugin.installed)
               _PluginMissingBanner(status: plugin, onRetry: _compose.refresh)
             else
-              Expanded(
-                child: ListView(
-                  padding: const EdgeInsets.symmetric(horizontal: 24),
-                  children: [
-                    _ProjectList(projects: _compose.projects),
-                    const SizedBox(height: 16),
-                    _buildRunCard(context),
-                    if (_compose.lastRun case final run?) ...[
-                      const SizedBox(height: 16),
-                      _OutputCard(result: run),
-                    ],
-                    const SizedBox(height: 24),
-                  ],
-                ),
-              ),
+              Expanded(child: _buildBrowser(context)),
           ],
         );
       },
     );
+  }
+
+  Widget _buildBrowser(BuildContext context) {
+    final query = _searchController.text.toLowerCase();
+    final projects = _compose.projects
+        .where(
+          (p) => '${p.name} ${p.workingDirectory ?? ""} ${p.configFiles ?? ""}'
+              .toLowerCase()
+              .contains(query),
+        )
+        .toList();
+    final selected = _compose.projects
+        .where((p) => p.identity == _selectedProject)
+        .firstOrNull;
+    final list = ListView(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      children: [
+        TextField(
+          controller: _searchController,
+          focusNode: _searchFocus,
+          decoration: const InputDecoration(labelText: '搜索 Compose 项目'),
+          onChanged: (value) => setState(() {
+            if (_selectedProject != null &&
+                !_compose.projects.any(
+                  (p) =>
+                      p.identity == _selectedProject &&
+                      '${p.name} ${p.workingDirectory ?? ""} ${p.configFiles ?? ""}'
+                          .toLowerCase()
+                          .contains(value.toLowerCase()),
+                )) {
+              _selectedProject = null;
+              _detailRequest++;
+            }
+          }),
+          onSubmitted: (_) {
+            if (projects.length == 1) _selectProject(projects.single);
+          },
+        ),
+        if (_compose.lastError == null && !_compose.loading)
+          _ProjectList(projects: projects, onSelect: _selectProject),
+        const SizedBox(height: 16),
+        _buildRunCard(context),
+        if (_compose.lastRun case final run?) _OutputCard(result: run),
+      ],
+    );
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyF, meta: true): () {
+          setState(() => _showList = true);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _searchFocus.requestFocus();
+          });
+        },
+        const SingleActivator(LogicalKeyboardKey.escape): _backToList,
+      },
+      child: Focus(
+        focusNode: _browserFocus,
+        autofocus: true,
+        child: ListenableBuilder(
+          listenable: _layout,
+          builder: (context, _) => LayoutBuilder(
+            builder: (context, constraints) {
+              final detail = selected == null
+                  ? const Center(child: Text('选择 Compose 项目以查看详情'))
+                  : _buildDetails(context, selected);
+              if (constraints.maxWidth < 690) {
+                return selected == null || _showList ? list : detail;
+              }
+              final width = _layout
+                  .listWidth('compose')
+                  .clamp(280.0, constraints.maxWidth - 320);
+              return Row(
+                children: [
+                  SizedBox(width: width, child: list),
+                  PaneDivider(
+                    label: '调整 Compose 列表宽度',
+                    onResize: (delta) =>
+                        _layout.setListWidth('compose', width + delta),
+                  ),
+                  Expanded(child: detail),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _selectProject(ComposeBrowseProject project) {
+    setState(() {
+      if (_selectedProject != project.identity) {
+        _detailRequest++;
+        _detailText = null;
+        _detailLoading = false;
+        _detailTab = 0;
+      }
+      _selectedProject = project.identity;
+      _showList = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _browserFocus.requestFocus();
+    });
+  }
+
+  void _backToList() {
+    setState(() => _showList = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _searchFocus.requestFocus();
+    });
+  }
+
+  Widget _buildDetails(BuildContext context, ComposeBrowseProject project) {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: _backToList,
+            icon: const Icon(Icons.arrow_back),
+            label: const Text('返回列表'),
+          ),
+        ),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(project.name, style: Theme.of(context).textTheme.titleMedium),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final (index, label) in ['概览', '服务', '日志', '配置'].indexed)
+                  ChoiceChip(
+                    label: Text(label),
+                    selected: _detailTab == index,
+                    onSelected: (_) {
+                      setState(() {
+                        _detailTab = index;
+                        _detailText = null;
+                        _detailLoading = false;
+                        _detailRequest++;
+                      });
+                      if (index >= 2) unawaited(_loadDetail(project, index));
+                    },
+                  ),
+              ],
+            ),
+            if (_detailTab == 0)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${project.runningCount}/${project.services.length} 个服务运行中',
+                  ),
+                  if (project.services.any((s) => s.failure != null))
+                    Text(
+                      '异常服务：${project.services.where((s) => s.failure != null).length}',
+                    ),
+                  if (project.managedDirectory != null &&
+                      project.directoryIdentity != null &&
+                      widget.service.projectService != null) ...[
+                    const Text('审批范围是整个管理目录，可能包含该目录中的其他项目。'),
+                    OutlinedButton(
+                      onPressed: () => _openReleasePreview(project),
+                      child: const Text('打开管理目录释放预览'),
+                    ),
+                  ],
+                  _pathRow('管理目录', project.managedDirectory),
+                  _pathRow('工作目录', project.workingDirectory),
+                  _pathRow('配置来源', project.configFiles),
+                ],
+              )
+            else if (_detailTab == 1)
+              for (final service in project.services)
+                _ComposeServiceRow(service: service)
+            else if (_detailLoading)
+              const LinearProgressIndicator()
+            else
+              SelectableText(_detailText ?? '当前项目缺少可核实的目录和配置来源，无法读取。'),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Future<void> _openReleasePreview(ComposeBrowseProject project) async {
+    try {
+      final fresh = await widget.service.listBrowseProjects();
+      if (!mounted || _selectedProject != project.identity) return;
+      if (!fresh.any(
+        (p) =>
+            p.identity == project.identity &&
+            p.managedDirectory == project.managedDirectory &&
+            p.directoryIdentity == project.directoryIdentity &&
+            p.directoryIdentity != null &&
+            p.managedDirectory != null,
+      )) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('目录身份已变化，请刷新后重试。')));
+        return;
+      }
+      await showDialog<void>(
+        context: context,
+        builder: (_) => DirectoryCleanupPreviewDialog(
+          service: widget.service.projectService!,
+          kubernetes: widget.service.kubernetes,
+          initialDirectory: project.managedDirectory,
+          initialMode: CleanupPreviewMode.workspace,
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('无法核实目录：$error')));
+      }
+    }
+  }
+
+  Future<void> _loadDetail(ComposeBrowseProject project, int tab) async {
+    final source = project.source;
+    final directory = project.managedDirectory;
+    if (source == null || directory == null) return;
+    final request = _detailRequest;
+    setState(() => _detailLoading = true);
+    String text;
+    try {
+      if (tab == 3) {
+        final config = await widget.service.effectiveConfig(source);
+        final services = config['services'];
+        text = services is Map
+            ? '配置中的服务：${services.keys.join(", ")}'
+            : '配置中没有可显示的服务。';
+      } else {
+        final entries = <String>[];
+        for (final service
+            in project.services
+                .map((s) => s.serviceName)
+                .where((s) => s.isNotEmpty)
+                .toSet()) {
+          final logs = await widget.service.readServiceLogs(
+            source,
+            path: directory,
+            service: service,
+            tail: 200,
+          );
+          entries.add('$service\n${logs.stdout}${logs.stderr}');
+        }
+        text = entries.isEmpty ? '没有可读取的服务日志' : entries.join('\n\n');
+      }
+    } catch (error) {
+      text = '读取失败：$error';
+    }
+    if (!mounted ||
+        request != _detailRequest ||
+        _selectedProject != project.identity ||
+        _detailTab != tab) {
+      return;
+    }
+    setState(() {
+      _detailLoading = false;
+      _detailText = text;
+    });
   }
 
   Widget _buildRunCard(BuildContext context) {
@@ -215,7 +513,9 @@ class _ComposePageState extends State<ComposePage> {
                 isDense: true,
               ),
             ),
-            Row(
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
               children: [
                 Checkbox(
                   value: _dryRun,
@@ -224,12 +524,7 @@ class _ComposePageState extends State<ComposePage> {
                       : (value) => setState(() => _dryRun = value ?? false),
                 ),
                 Text('dry-run（只打印计划，不改动资源）', style: theme.textTheme.bodySmall),
-                const Spacer(),
-                OutlinedButton(
-                  onPressed: _compose.running ? null : _runDown,
-                  child: const Text('down'),
-                ),
-                const SizedBox(width: 8),
+                OutlinedButton(onPressed: null, child: const Text('down')),
                 FilledButton(
                   onPressed: _compose.running ? null : _runUp,
                   child: Text(
@@ -242,6 +537,13 @@ class _ComposePageState extends State<ComposePage> {
                 ),
               ],
             ),
+            const Text('down 暂不可用：无法核实同名项目的全部网络归属。'),
+            TextField(
+              controller: _directoryController,
+              decoration: const InputDecoration(
+                labelText: '管理目录绝对路径（执行 up 时必填）',
+              ),
+            ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               controlAffinity: ListTileControlAffinity.leading,
@@ -252,11 +554,6 @@ class _ComposePageState extends State<ComposePage> {
                   : (value) => setState(() => _protected = value),
             ),
             if (_protected) ...[
-              TextField(
-                controller: _directoryController,
-                decoration: const InputDecoration(labelText: '管理目录绝对路径'),
-              ),
-              const SizedBox(height: 8),
               TextField(
                 controller: _serviceController,
                 decoration: const InputDecoration(labelText: 'Compose 服务名'),
@@ -275,17 +572,8 @@ class _ComposePageState extends State<ComposePage> {
       file: _fileController.text.trim(),
       projectName: _projectOrEmpty.isEmpty ? null : _projectOrEmpty,
       dryRun: _dryRun,
-      path: _protected ? _directoryController.text.trim() : null,
+      path: _dryRun ? null : _directoryController.text.trim(),
       protectedService: _protected ? _serviceController.text.trim() : null,
-    ),
-  );
-
-  void _runDown() => unawaited(
-    _compose.down(
-      file: _fileController.text.trim().isEmpty
-          ? null
-          : _fileController.text.trim(),
-      projectName: _projectOrEmpty.isEmpty ? null : _projectOrEmpty,
     ),
   );
 }
@@ -360,9 +648,10 @@ class _PluginMissingBanner extends StatelessWidget {
 }
 
 class _ProjectList extends StatelessWidget {
-  const _ProjectList({required this.projects});
+  const _ProjectList({required this.projects, required this.onSelect});
 
-  final List<ComposeProject> projects;
+  final List<ComposeBrowseProject> projects;
+  final ValueChanged<ComposeBrowseProject> onSelect;
 
   @override
   Widget build(BuildContext context) {
@@ -382,7 +671,11 @@ class _ProjectList extends StatelessWidget {
         for (final project in projects)
           Padding(
             padding: const EdgeInsets.only(bottom: 16),
-            child: _ProjectCard(project: project),
+            child: InkWell(
+              key: ValueKey(project.identity),
+              onTap: () => onSelect(project),
+              child: _ProjectCard(project: project, peers: projects),
+            ),
           ),
       ],
     );
@@ -390,9 +683,10 @@ class _ProjectList extends StatelessWidget {
 }
 
 class _ProjectCard extends StatefulWidget {
-  const _ProjectCard({required this.project});
+  const _ProjectCard({required this.project, required this.peers});
 
-  final ComposeProject project;
+  final ComposeBrowseProject project;
+  final List<ComposeBrowseProject> peers;
 
   @override
   State<_ProjectCard> createState() => _ProjectCardState();
@@ -415,9 +709,24 @@ class _ProjectCardState extends State<_ProjectCard> {
             '${project.runningCount}/${project.services.length} 个服务运行中',
           ),
           _KvRow('服务数', '${project.services.length} 个'),
+          if (project.services.any((s) => s.failure != null))
+            _KvRow(
+              '异常',
+              '${project.services.where((s) => s.failure != null).length} 个服务异常',
+            ),
+          _pathRow(
+            '工作目录',
+            project.workingDirectory,
+            peers: widget.peers.map((p) => p.workingDirectory).nonNulls,
+          ),
+          _pathRow(
+            '管理目录',
+            project.managedDirectory,
+            peers: widget.peers.map((p) => p.managedDirectory).nonNulls,
+          ),
           const SizedBox(height: 8),
           InkWell(
-            key: Key('compose-services-toggle-${project.name}'),
+            key: ValueKey(project.identity),
             borderRadius: BorderRadius.circular(4),
             onTap: () {
               setState(() => _servicesExpanded = !_servicesExpanded);
@@ -493,6 +802,8 @@ class _ComposeServiceRow extends StatelessWidget {
             service.containerId,
             valueWidget: CopyValue(value: service.containerId),
           ),
+          if (service.failure case final failure?) Text(failure),
+          if (service.health case final health?) Text('健康状态：$health'),
         ],
       ),
     );
@@ -506,8 +817,27 @@ String _composeStateLabel(String state) => switch (state) {
   'starting' => '启动中',
   'stopping' => '停止中',
   'restarting' => '重启中',
+  'unknown' => '未知',
   _ => state,
 };
+
+Widget _pathRow(
+  String label,
+  String? path, {
+  Iterable<String> peers = const [],
+}) => _KvRow(
+  label,
+  path ?? '未知',
+  valueWidget: path == null
+      ? const Text('未知')
+      : Tooltip(
+          message: path,
+          child: CopyValue(
+            value: path,
+            display: compactPathDisplay(path, peers: peers),
+          ),
+        ),
+);
 
 /// label 灰 + value 两列行。
 class _KvRow extends StatelessWidget {

@@ -210,6 +210,19 @@ void main() {
     expect(find.widgetWithText(InkWell, 'blog'), findsNothing);
   });
 
+  testWidgets('返回列表保留搜索内容和焦点', (tester) async {
+    final fixture = _mysiteFixture();
+    await _pumpPage(tester, bridge: fixture.bridge, cli: fixture.cli);
+    await tester.enterText(find.byType(TextField).first, 'mysite');
+    await tester.tap(find.widgetWithText(InkWell, 'mysite'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('返回'));
+    await tester.pumpAndSettle();
+    final field = tester.widget<TextField>(find.byType(TextField).first);
+    expect(field.controller?.text, 'mysite');
+    expect(field.focusNode?.hasFocus, isTrue);
+  });
+
   testWidgets('行点击 → 详情：镜像列表徽标 + 成员容器表', (tester) async {
     final fixture = _mysiteFixture();
     await _pumpPage(tester, bridge: fixture.bridge, cli: fixture.cli);

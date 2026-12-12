@@ -17,6 +17,21 @@ Widget _wrap(Widget child) {
 }
 
 void main() {
+  test('紧凑路径保留短路径和同尾长路径的区分目录', () {
+    const short = '/parent/child/shop';
+    const first = '/workspace/long-common-root/第一团队/测试环境/shared/shop';
+    const second = '/workspace/long-common-root/第二团队/测试环境/shared/shop';
+    expect(compactPathDisplay(short), short);
+    expect(
+      compactPathDisplay(first, peers: [second]),
+      '…/第一团队/测试环境/shared/shop',
+    );
+    expect(
+      compactPathDisplay(second, peers: [first]),
+      '…/第二团队/测试环境/shared/shop',
+    );
+  });
+
   testWidgets('明暗选中行的名称、副行和状态达到正文对比度', (tester) async {
     double contrast(Color a, Color b) {
       final l1 = a.computeLuminance();

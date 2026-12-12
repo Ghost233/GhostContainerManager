@@ -12,6 +12,7 @@ import '../features/mounts/mounts_page.dart';
 import '../features/networks/networks_page.dart';
 import '../features/projects/directory_cleanup_preview_dialog.dart';
 import '../features/projects/projects_page.dart';
+import '../features/projects/management_directories_page.dart';
 import '../features/projects/reclamation_page.dart';
 import '../features/settings/mcp_settings_controller.dart';
 import '../features/settings/settings_page.dart';
@@ -371,6 +372,7 @@ class _AppShellState extends State<AppShell> {
       case 'Compose 项目':
         return ComposePage(
           service: widget.compose,
+          layout: _layout,
           controller: widget.readiness,
           onOpenRuntime: () =>
               setState(() => _selected = kSidebarItems.indexOf('运行时')),
@@ -412,14 +414,19 @@ class _AppShellState extends State<AppShell> {
               setState(() => _selected = kSidebarItems.indexOf('运行时')),
         );
       case '项目':
-        return ProjectsPage(
+        return ManagementDirectoriesPage(
           service: widget.projects,
-          containerService: widget.containers,
-          imageService: widget.images,
+          layout: _layout,
           kubernetes: widget.kubernetes,
-          controller: widget.readiness,
-          onOpenRuntime: () =>
-              setState(() => _selected = kSidebarItems.indexOf('运行时')),
+          legacyProjects: ProjectsPage(
+            service: widget.projects,
+            containerService: widget.containers,
+            imageService: widget.images,
+            kubernetes: widget.kubernetes,
+            controller: widget.readiness,
+            onOpenRuntime: () =>
+                setState(() => _selected = kSidebarItems.indexOf('运行时')),
+          ),
         );
       case '运行时':
         return RuntimePage(controller: widget.readiness);
