@@ -10,7 +10,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | mount | `mount_list`, `mount_inspect` |
 | network | `network_list`, `network_get` |
 | compose | `compose_list`, `compose_events`, `compose_config`, `compose_up`, `compose_run`, `compose_task_status`, `compose_task_wait`, `compose_task_cancel`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
-| project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute`, `project_cleanup_records`, `project_cleanup_recheck` |
+| project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute`, `project_cleanup_records`, `project_cleanup_recheck`, `project_startup_inventory` |
 | registry | `registry_status`, `registry_start`, `registry_stop` |
 | kubernetes | `kubernetes_namespace_list`, `kubernetes_namespace_register_public`, `kubernetes_namespace_unregister_public`, `kubernetes_resource_list`, `kubernetes_workspace_services_start`, `kubernetes_workspace_test_start`, `kubernetes_workspace_test_status`, `kubernetes_workspace_test_cancel`, `kubernetes_workspace_test_logs`, `kubernetes_joint_test_bind`, `kubernetes_joint_test_list`, `kubernetes_joint_test_status` |
 
@@ -134,6 +134,12 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 用 `project_cleanup_recheck` 传绝对 `path` 和原 `planId`，可在重启后重新核对原失败和在途项。命中当前归属、身份与保护条件的原失败项进入 `candidates`。只有存在候选时才会返回新的 `planId` 和过期时间，需要通过 `project_cleanup_execute` 逐项重新批准。成功项、未批准项和新对象不会加入重查。
 
 `records` 返回在途情况和无法继续的原失败项。`progress` 区分 `accepted`（已受理）、`deleting`（仍在删除）、`submissionUnverified`（提交未确认）、`alreadyAbsent`（原生 ID 已消失）、`drifted`（保护条件或身份变化）和 `unavailable`（无法读回）。在途项确认消失且登记身份仍匹配时，显式重查更新本地登记和回执，返回 `reconciliation: "settled"`。当前观察为消失、原登记无法核实时返回 `reconciliation: "deferred"`，保留原回执。该工具只查询引擎，适用的登记更新由 GCM 在本机完成。
+
+### 启动盘点
+
+可用桌面「管理目录」页的「启动盘点」或只读 `project_startup_inventory` 查询本次应用启动的盘点快照。MCP 接受 `limit` 和 `offset`，`status` 为 `notStarted`、`running`、`complete` 或 `partial`，每条记录包含 `kind`、适用的 `path`、身份及核对状态。`partial` 表示部分登记或原生对象无法核实。查询使用内存快照，手动重查仍使用 `project_cleanup_recheck`。
+
+启动时检查已登记目录和已有在途记录。已提交的容器或镜像删除仅在原生对象和提交时的 Docker 引擎身份都能核实时结算本地登记和审计。引擎变化时报告 `engineChanged`，旧回执缺少引擎标识或当前引擎身份未知时报告 `engineIdentityUnverified`，原回执继续待核对。Kubernetes 仅观察已登记的在途 Job 和 Pod。B 级预授权不触发环境释放或恢复。旧镜像的构建链只提供历史候选线索，缺少可核实的换版接管与排空证据时保留。策略关闭时记录 `imageHistoryDisabled`，已提交的记录仍可读回。
 
 ### 目录清理策略
 

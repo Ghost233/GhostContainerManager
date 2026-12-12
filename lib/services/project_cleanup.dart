@@ -17,6 +17,7 @@ import 'image_deletion_audit.dart';
 import 'image_models.dart';
 import 'image_service.dart';
 import 'kubernetes_service.dart' show KubernetesImageReferences;
+import 'system_parser.dart';
 
 part 'directory_cleanup_preview.dart';
 part 'project_image_history.dart';
@@ -487,11 +488,15 @@ class ProjectCleanup {
   Future<Map<String, Object?>> observeRetainedCleanupRecord(
     RetainedCleanupRecord record, {
     bool includeProgress = false,
+    Future<List<ContainerSnapshotInfo>> Function()? readInventory,
   }) async {
     final data = record.toJson();
     if (!record.outcome.status.needsReadback) return data;
     try {
-      final live = await _containers.inspectForCleanup(record.id);
+      final live = await _containers.inspectForCleanup(
+        record.id,
+        readInventory: readInventory,
+      );
       data['observation'] = switch (live) {
         null => 'absent',
         _ when live.dockerId == record.id => 'present',
@@ -514,6 +519,63 @@ class ProjectCleanup {
       if (includeProgress) data['progress'] = 'unavailable';
     }
     return data;
+  }
+
+  Future<Map<String, Object?>> reconcileRetainedCleanup(
+    DirectoryRegistry registry,
+    RetainedCleanupRecord record, {
+    Future<List<ContainerSnapshotInfo>> Function()? readInventory,
+    Future<String?> Function()? readEngineId,
+  }) async {
+    Future<Map<String, Object?>> observe() => observeRetainedCleanupRecord(
+      record,
+      includeProgress: true,
+      readInventory: readInventory,
+    );
+    var observation = await observe();
+    if (observation['observation'] != 'absent') return observation;
+    final engineId = record.engineId;
+    String? issue;
+    if (readEngineId != null || engineId != null) {
+      issue = dockerEngineIdentityIssue(
+        engineId,
+        await (readEngineId ?? _containers.readEngineId)(),
+      );
+      if (issue != null) {
+        return {
+          ...observation,
+          'progress': 'unavailable',
+          'reason': issue,
+          'reconciliation': 'deferred',
+        };
+      }
+    }
+    final settled = await registry.confirmRetainedCleanupAbsent(
+      record,
+      () async {
+        observation = await observe();
+        if (observation['observation'] != 'absent') return false;
+        if (engineId != null) {
+          issue = dockerEngineIdentityIssue(
+            engineId,
+            await _containers.readEngineId(),
+          );
+        }
+        return issue == null;
+      },
+    );
+    if (settled) {
+      observation['status'] = RetainedCleanupStatus.alreadyAbsent.name;
+      observation['reason'] = 'absenceVerified';
+    }
+    if (observation['observation'] == 'absent') {
+      if (issue != null) {
+        observation['progress'] = 'unavailable';
+        observation['reason'] = issue;
+      }
+      observation['reconciliation'] = settled ? 'settled' : 'deferred';
+    }
+    return observation;
   }
 
   Future<ContainerSnapshotInfo?> _inspectContainer(String ref) async {
@@ -809,30 +871,7 @@ class ProjectCleanup {
     final records = <Map<String, Object?>>[];
     for (final record in original) {
       if (record.outcome.status.needsReadback) {
-        var observation = await observeRetainedCleanupRecord(
-          record,
-          includeProgress: true,
-        );
-        if (observation['observation'] == 'absent') {
-          final settled = await registry.confirmRetainedCleanupAbsent(
-            record,
-            () async {
-              observation = await observeRetainedCleanupRecord(
-                record,
-                includeProgress: true,
-              );
-              return observation['observation'] == 'absent';
-            },
-          );
-          if (settled) {
-            observation['status'] = RetainedCleanupStatus.alreadyAbsent.name;
-            observation['reason'] = 'absenceVerified';
-          }
-          if (observation['observation'] == 'absent') {
-            observation['reconciliation'] = settled ? 'settled' : 'deferred';
-          }
-        }
-        records.add(observation);
+        records.add(await reconcileRetainedCleanup(registry, record));
         continue;
       }
       if (record.outcome.status != RetainedCleanupStatus.failed ||
@@ -1030,7 +1069,8 @@ class ProjectCleanup {
                   }
                   return _directoryRetention(row, retained, await _all());
                 },
-                beforeDelete: beforeDelete,
+                beforeDelete: () async =>
+                    beforeDelete(engineId: await _containers.readEngineId()),
               );
               return switch (reason) {
                 null => (

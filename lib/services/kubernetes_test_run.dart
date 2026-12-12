@@ -1,4 +1,12 @@
-enum KubernetesTestCleanup { accepted, deleting, gone, protected, unavailable }
+enum KubernetesTestCleanup {
+  accepted,
+  deleting,
+  gone,
+  protected,
+  unavailable;
+
+  bool get needsReadback => this == accepted || this == deleting;
+}
 
 enum KubernetesTestCancellation { requested, confirmed }
 

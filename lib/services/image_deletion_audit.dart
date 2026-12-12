@@ -66,13 +66,14 @@ class ImageDeletionAudit {
     required String? imageId,
     required String reason,
     required ImageDeletionResult result,
+    String? engineId,
   }) {
     try {
       _withDatabase((db) {
         db.execute(
           'INSERT INTO image_deletion_audit '
-          '(time_us, source, project, reference, image_id, reason, result) '
-          'VALUES (?, ?, ?, ?, ?, ?, ?)',
+          '(time_us, source, project, reference, image_id, reason, result, engine_id) '
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
           [
             _clock().microsecondsSinceEpoch,
             source.name,
@@ -81,6 +82,7 @@ class ImageDeletionAudit {
             imageId != null && isFullImageId(imageId) ? imageId : null,
             reason,
             result.name,
+            engineId,
           ],
         );
       });
@@ -97,12 +99,13 @@ class ImageDeletionAudit {
     required String imageId,
     required ImageDeletionResult result,
     required String reason,
+    String? engineId,
   }) {
     try {
       _withDatabase((db) {
         db.execute(
           'UPDATE image_deletion_audit SET result = ?, reason = ? '
-          'WHERE source = ? AND project = ? AND reference = ? AND image_id = ? AND result = ?',
+          'WHERE source = ? AND project = ? AND reference = ? AND image_id = ? AND result = ? AND engine_id IS ?',
           [
             result.name,
             reason,
@@ -111,6 +114,7 @@ class ImageDeletionAudit {
             reference,
             imageId,
             ImageDeletionResult.pending.name,
+            engineId,
           ],
         );
       });
@@ -129,6 +133,7 @@ class ImageDeletionAudit {
     String? imageId,
     String? result,
     ImageDeletionSource? source,
+    bool includeEngineId = false,
     required int limit,
     required int offset,
   }) {
@@ -182,6 +187,8 @@ class ImageDeletionAudit {
                 'imageId': row['image_id'],
                 'reason': row['reason'],
                 'result': row['result'],
+                if (includeEngineId && row.keys.contains('engine_id'))
+                  'engineId': row['engine_id'],
               },
             )
             .toList(growable: false);
@@ -238,9 +245,26 @@ class ImageDeletionAudit {
           id INTEGER PRIMARY KEY,
           time_us INTEGER NOT NULL, source TEXT NOT NULL, project TEXT,
           reference TEXT NOT NULL, image_id TEXT, reason TEXT NOT NULL,
-          result TEXT NOT NULL
+          result TEXT NOT NULL, engine_id TEXT
         )
       ''');
+    bool hasEngineId() => db
+        .select('PRAGMA table_info(image_deletion_audit)')
+        .any((row) => row['name'] == 'engine_id');
+    if (!hasEngineId()) {
+      db.execute('BEGIN IMMEDIATE');
+      try {
+        if (!hasEngineId()) {
+          db.execute(
+            'ALTER TABLE image_deletion_audit ADD COLUMN engine_id TEXT',
+          );
+        }
+        db.execute('COMMIT');
+      } on Object {
+        db.execute('ROLLBACK');
+        rethrow;
+      }
+    }
     db.execute('''
         CREATE INDEX IF NOT EXISTS image_deletion_audit_recent
         ON image_deletion_audit (time_us DESC, id DESC)

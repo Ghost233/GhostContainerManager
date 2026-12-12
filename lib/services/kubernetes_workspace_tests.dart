@@ -67,6 +67,90 @@ class KubernetesTestStatus {
 }
 
 extension KubernetesWorkspaceTests on KubernetesService {
+  /// Reads the original Job and known pending Pod UIDs without starting retention.
+  Future<List<Map<String, Object?>>> observeStartupTests(
+    DirectoryRegistry registry,
+    List<KubernetesTestRun> runs,
+  ) async {
+    try {
+      return await _read(
+        (session) async => [
+          for (final run in runs)
+            ...await _observeStartupTest(session, registry, run),
+        ],
+      );
+    } on Object {
+      return [for (final run in runs) _startupTestRow(run, 'unavailable')];
+    }
+  }
+
+  Future<List<Map<String, Object?>>> _observeStartupTest(
+    KubernetesReadSession session,
+    DirectoryRegistry registry,
+    KubernetesTestRun run,
+  ) async {
+    try {
+      await _verifyTestNamespace(session, registry, run);
+      final raw = await KubernetesService._getIfPresent(
+        session,
+        '${_jobCollection(run)}/${run.jobName}',
+      );
+      final job = raw == null ? null : _checkedJob(run, raw);
+      final status = switch (raw) {
+        null => run.jobUid == null ? 'submissionUnverified' : 'absent',
+        _ when _object(raw['metadata'])['deletionTimestamp'] != null =>
+          'deleting',
+        _ => 'present',
+      };
+      final rows = [_startupTestRow(run, status, uid: job?.uid)];
+      for (final entry in run.retryPodCleanup.entries) {
+        if (!entry.value.needsReadback) continue;
+        final name = entry.key;
+        final uid = run.podUids?[name];
+        var observation = 'identityUnverified';
+        if (uid != null) {
+          try {
+            final pod = await KubernetesService._getIfPresent(
+              session,
+              '/api/v1/namespaces/${run.namespace}/pods/$name',
+            );
+            final metadata = pod == null ? null : _object(pod['metadata']);
+            observation = switch (metadata) {
+              null => 'absent',
+              _ when metadata['uid'] != uid => 'identityChanged',
+              _ when metadata['deletionTimestamp'] != null => 'deleting',
+              _ => 'present',
+            };
+          } on Object {
+            observation = 'unavailable';
+          }
+        }
+        rows.add({
+          ..._startupTestRow(run, observation),
+          'kind': 'kubernetesTestPod',
+          'identity': uid,
+          'reference': name,
+        });
+      }
+      return rows;
+    } on Object {
+      return [_startupTestRow(run, 'unavailable')];
+    }
+  }
+
+  static Map<String, Object?> _startupTestRow(
+    KubernetesTestRun run,
+    String status, {
+    String? uid,
+  }) => {
+    'kind': 'kubernetesTest',
+    'path': run.workspace,
+    'id': run.id,
+    'identity': uid ?? run.jobUid,
+    'reference': run.jobName,
+    'status': status,
+  };
+
   Future<KubernetesTestStatus> startWorkspaceTest({
     required String directory,
     required String file,

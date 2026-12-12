@@ -2011,6 +2011,28 @@ final List<ToolCatalogEntry> kToolCatalog = [
     ),
   ),
   ToolCatalogEntry(
+    name: 'project_startup_inventory',
+    domain: 'project',
+    title: 'Read Startup Inventory',
+    description: '读取应用本次启动后的后台盘点快照。结果包含管理目录和已登记操作的核对状态。查询不启动盘点或执行资源操作。',
+    inputSchema: const JsonObject(
+      properties: _listPageInputProperties,
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {
+        'status': JsonString(
+          enumValues: ['notStarted', 'running', 'complete', 'partial'],
+        ),
+        'records': JsonArray(items: JsonObject()),
+        ..._listPageOutputProperties,
+      },
+      required: ['status', 'records', ..._listPageRequired],
+      additionalProperties: false,
+    ),
+    annotations: _readOnly('Read Startup Inventory'),
+  ),
+  ToolCatalogEntry(
     name: 'project_cleanup_records',
     domain: 'project',
     title: 'Read Retained Container Cleanup Records',

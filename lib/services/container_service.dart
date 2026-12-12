@@ -12,6 +12,7 @@ import 'container_logs_parser.dart';
 import 'container_models.dart';
 import 'errors.dart';
 import 'image_models.dart';
+import 'system_parser.dart';
 
 class ContainerQuery {
   const ContainerQuery({this.includeStopped = true, this.label, this.state});
@@ -281,6 +282,9 @@ class ContainerService {
         .toList(growable: false);
   }
 
+  /// A validated identifier for the actual daemon selected by Docker.
+  Future<String?> readEngineId() => readDockerEngineId(_bridge);
+
   /// Full inspect (configuration included) for one container.
   Future<ContainerSnapshotInfo> inspect(String id) async {
     try {
@@ -292,12 +296,30 @@ class ContainerService {
 
   /// Cleanup relies on an authoritative inventory when the CLI reports a
   /// missing object. The generic error mapping can also match missing contexts.
-  Future<ContainerSnapshotInfo?> inspectForCleanup(String reference) async {
+  Future<ContainerSnapshotInfo?> inspectForCleanup(
+    String reference, {
+    Future<List<ContainerSnapshotInfo>> Function()? readInventory,
+  }) async {
     try {
       return await inspect(reference);
     } on GcmException catch (error) {
       if (error.code != GcmErrorCode.notFound) rethrow;
-      final inventory = await readRuntimeContainers();
+      if (readInventory != null) {
+        // A previously read inventory cannot validate a later endpoint failure.
+        final cause = error.cause;
+        if (cause is! BridgeCallException ||
+            !cause.message
+                .split('\n')
+                .any(
+                  (line) =>
+                      line.trim().endsWith('No such container: $reference') ||
+                      line.trim().endsWith('No such object: $reference') ||
+                      line.trim() == 'container "$reference" not found',
+                )) {
+          rethrow;
+        }
+      }
+      final inventory = await (readInventory ?? readRuntimeContainers)();
       final live = inventory
           .where((row) => row.dockerId == reference || row.id == reference)
           .firstOrNull;

@@ -53,8 +53,8 @@ void main() {
   });
 
   group('tool catalog', () {
-    test('70 entries across nine domains', () {
-      expect(kToolCatalog, hasLength(70));
+    test('71 entries across nine domains', () {
+      expect(kToolCatalog, hasLength(71));
       final byDomain = catalogByDomain();
       expect(byDomain.keys, <String>[
         'system',
@@ -73,7 +73,7 @@ void main() {
       expect(byDomain['mount'], hasLength(2));
       expect(byDomain['network'], hasLength(2));
       expect(byDomain['compose'], hasLength(12));
-      expect(byDomain['project'], hasLength(18));
+      expect(byDomain['project'], hasLength(19));
       expect(byDomain['registry'], hasLength(3));
       expect(byDomain['kubernetes'], hasLength(12));
     });
@@ -230,6 +230,7 @@ void main() {
         'project_cleanup_history_batch_plan': false,
         'project_cleanup_history_batch_execute': false,
         'project_cleanup_records': true,
+        'project_startup_inventory': true,
         'project_cleanup_recheck': false,
         'project_resource_release_keep': true,
         'project_publish': true,

@@ -28,6 +28,7 @@ class RetainedCleanupRecord {
     required this.time,
     required this.outcome,
     this.directoryIdentity,
+    this.engineId,
   });
 
   final String planId;
@@ -38,6 +39,7 @@ class RetainedCleanupRecord {
   final DateTime time;
   final RetainedCleanupOutcome outcome;
   final String? directoryIdentity;
+  final String? engineId;
 
   Map<String, Object?> toJson() => {
     'planId': planId,
@@ -77,6 +79,7 @@ class RetainedCleanupRecord {
           reason: reason,
         ),
         directoryIdentity: (raw as Map)['directoryIdentity'] as String?,
+        engineId: raw['engineId'] as String?,
       );
     }
     throw const FormatException('Invalid retained cleanup record');

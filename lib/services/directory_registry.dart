@@ -343,6 +343,7 @@ class _RegistryData {
           (key, record) => MapEntry(key, {
             ...record.toJson(),
             'directoryIdentity': ?record.directoryIdentity,
+            'engineId': ?record.engineId,
           }),
         ),
     };
@@ -830,6 +831,36 @@ class DirectoryRegistry {
     return _registeredPaths(await _read()).toList()..sort();
   }
 
+  Future<
+    ({
+      List<String> paths,
+      List<CreationIntent> intents,
+      List<RetainedCleanupRecord> cleanup,
+      List<KubernetesTestRun> tests,
+    })
+  >
+  startupInventoryRecords() async {
+    final data = await _read();
+    return (
+      paths: _registeredPaths(data).toList()..sort(),
+      intents: _pendingIntents(data).toList(),
+      cleanup: data.retainedCleanup.values
+          .where((row) => row.outcome.status.needsReadback)
+          .toList(),
+      tests: data.testRuns.values
+          .where(
+            (run) =>
+                !run.rejected &&
+                (!run.finished ||
+                    (run.cleanup?.needsReadback ?? false) ||
+                    run.retryPodCleanup.values.any(
+                      (state) => state.needsReadback,
+                    )),
+          )
+          .toList(),
+    );
+  }
+
   static Set<String> _registeredPaths(_RegistryData data) => {
     ...data.entries.keys,
     for (final key in data.directoryIdentities.keys)
@@ -1310,6 +1341,7 @@ class DirectoryRegistry {
         record.path != original.path ||
         record.reference != original.reference ||
         record.directoryIdentity != identity ||
+        record.engineId != original.engineId ||
         data.directoryIdentities[resourceKey] != identity ||
         data.retained[original.id]?.name != original.reference ||
         resources == null ||
@@ -1330,6 +1362,7 @@ class DirectoryRegistry {
       source: record.source,
       time: record.time,
       directoryIdentity: identity,
+      engineId: record.engineId,
       outcome: (
         status: RetainedCleanupStatus.alreadyAbsent,
         reason: 'absenceVerified',
@@ -1353,7 +1386,7 @@ class DirectoryRegistry {
     required Future<RetainedCleanupOutcome> Function(
       RetainedContainer,
       Iterable<RetainedContainer>,
-      Future<void> Function(),
+      Future<void> Function({String? engineId}),
     )
     reclaim,
   }) async {
@@ -1361,6 +1394,7 @@ class DirectoryRegistry {
       final data = await _read();
       final key = '$planId:$id';
       final resourceKey = _resourceKey(path, 'container:$id');
+      String? submittedEngineId;
       Future<void> record(RetainedCleanupOutcome outcome) {
         data.retainedCleanup[key] = RetainedCleanupRecord(
           planId: planId,
@@ -1371,6 +1405,7 @@ class DirectoryRegistry {
           time: time,
           outcome: outcome,
           directoryIdentity: expectedDirectoryIdentity,
+          engineId: submittedEngineId,
         );
         return _write(data);
       }
@@ -1429,8 +1464,9 @@ class DirectoryRegistry {
       }
       RetainedCleanupOutcome outcome;
       try {
-        outcome = await reclaim(row, data.retained.values, () async {
+        outcome = await reclaim(row, data.retained.values, ({engineId}) async {
           await _requireIdentity(path, expectedDirectoryIdentity);
+          submittedEngineId = engineId;
           await record((
             status: RetainedCleanupStatus.submitted,
             reason: 'eligible',

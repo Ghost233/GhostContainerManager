@@ -15,6 +15,7 @@ import 'errors.dart';
 import 'image_archive.dart';
 import 'image_deletion_audit.dart';
 import 'image_models.dart';
+import 'system_parser.dart';
 
 /// A verified reason that GCM retained a local image reference.
 class ImageDeletionBlocked extends GcmException {
@@ -194,6 +195,7 @@ class ImageService {
     }
     var submitted = false;
     String? failure;
+    String? engineId;
     try {
       await _checkDeletion(
         reference,
@@ -201,6 +203,7 @@ class ImageService {
         expectedProject: project,
       );
       await verifyBeforeSubmit();
+      engineId = await readDockerEngineId(_bridge);
       await _checkIdentity(reference, imageId, project);
       await authorizeSubmission(() {
         final auditStatus = _recordHistory(
@@ -209,6 +212,7 @@ class ImageService {
           imageId,
           ImageDeletionResult.pending,
           'verifiedReplacement',
+          engineId: engineId,
         );
         if (auditStatus != ImageDeletionAuditStatus.recorded) {
           throw const ImageDeletionBlocked('auditUnavailable', '无法登记待核对的镜像删除。');
@@ -226,7 +230,13 @@ class ImageService {
         return (result: result, reason: failure);
       }
     }
-    return _finishHistorySubmission(path, reference, imageId, failure);
+    return _finishHistorySubmission(
+      path,
+      reference,
+      imageId,
+      failure,
+      engineId: engineId,
+    );
   }
 
   Future<({ImageDeletionResult result, String reason})?>
@@ -244,16 +254,76 @@ class ImageService {
             reference: reference,
             imageId: imageId,
             source: ImageDeletionSource.automaticHistory,
+            includeEngineId: true,
             limit: 1,
             offset: 0,
           )
           .entries
           .firstOrNull;
       if (last?['result'] == ImageDeletionResult.pending.name) {
-        return _finishHistorySubmission(path, reference, imageId, null);
+        return _finishHistorySubmission(
+          path,
+          reference,
+          imageId,
+          null,
+          engineId: last?['engineId'] as String?,
+        );
       }
     }
     return null;
+  }
+
+  Future<List<Map<String, Object?>>> reconcilePendingHistoryDeletions() =>
+      serializeImageRetention(() async {
+        final audit = deletionAudit;
+        if (audit == null) return const [];
+        // Capture the work list before settlement changes the pending set.
+        final pending = audit
+            .query(
+              source: ImageDeletionSource.automaticHistory,
+              result: ImageDeletionResult.pending.name,
+              includeEngineId: true,
+              limit: -1,
+              offset: 0,
+            )
+            .entries;
+        Future<String?>? engine;
+        Future<String?> readEngine() => engine ??= readDockerEngineId(_bridge);
+        return [
+          for (final row in pending)
+            await _reconcilePendingHistoryDeletion(row, readEngine),
+        ];
+      });
+
+  Future<Map<String, Object?>> _reconcilePendingHistoryDeletion(
+    Map<String, Object?> row,
+    Future<String?> Function() readEngine,
+  ) async {
+    final path = row['project'];
+    final reference = row['reference'];
+    final imageId = row['imageId'];
+    final engineId = row['engineId'] as String?;
+    final observed =
+        path is String &&
+            path.startsWith('/') &&
+            reference is String &&
+            imageId is String &&
+            isFullImageId(imageId)
+        ? await _finishHistorySubmission(
+            path,
+            reference,
+            imageId,
+            null,
+            engineId: engineId,
+            readEngine: readEngine,
+          )
+        : (result: ImageDeletionResult.pending, reason: 'identityUnverified');
+    return {
+      ...(Map.of(row)..remove('engineId')),
+      'path': path,
+      'result': observed.result.name,
+      'reason': observed.reason,
+    };
   }
 
   ImageDeletionAuditStatus? _recordHistory(
@@ -261,14 +331,16 @@ class ImageService {
     String reference,
     String imageId,
     ImageDeletionResult result,
-    String reason,
-  ) => deletionAudit?.record(
+    String reason, {
+    String? engineId,
+  }) => deletionAudit?.record(
     source: ImageDeletionSource.automaticHistory,
     project: path,
     reference: reference,
     imageId: imageId,
     result: result,
     reason: reason,
+    engineId: engineId,
   );
 
   Future<({ImageDeletionResult result, String reason})>
@@ -276,8 +348,20 @@ class ImageService {
     String path,
     String reference,
     String imageId,
-    String? failure,
-  ) async {
+    String? failure, {
+    String? engineId,
+    Future<String?> Function()? readEngine,
+  }) async {
+    Future<String?> readCurrentEngine() => readDockerEngineId(_bridge);
+    if (readEngine != null || engineId != null) {
+      final current = engineId == null
+          ? null
+          : await (readEngine ?? readCurrentEngine)();
+      final reason = dockerEngineIdentityIssue(engineId, current);
+      if (reason != null) {
+        return (result: ImageDeletionResult.pending, reason: reason);
+      }
+    }
     final ({ImageDeletionResult result, String reason}) observed;
     try {
       observed = await _observeHistoryDeletion(reference, imageId, failure);
@@ -288,12 +372,22 @@ class ImageService {
       );
     }
     if (observed.result != ImageDeletionResult.pending) {
+      if (engineId != null) {
+        final reason = dockerEngineIdentityIssue(
+          engineId,
+          await readCurrentEngine(),
+        );
+        if (reason != null) {
+          return (result: ImageDeletionResult.pending, reason: reason);
+        }
+      }
       final receipt = deletionAudit?.settleHistorySubmission(
         path: path,
         reference: reference,
         imageId: imageId,
         result: observed.result,
         reason: observed.reason,
+        engineId: engineId,
       );
       if (receipt != ImageDeletionAuditStatus.recorded) {
         return (
@@ -314,7 +408,17 @@ class ImageService {
       try {
         return requireImageId(await inspect(name));
       } on GcmException catch (error) {
-        if (error.code != GcmErrorCode.notFound) rethrow;
+        final cause = error.cause;
+        if (error.code != GcmErrorCode.notFound ||
+            cause is! BridgeCallException ||
+            !cause.message.split('\n').any((line) {
+              final message = line.trim().toLowerCase();
+              return message.endsWith('no such image: ${name.toLowerCase()}') ||
+                  message ==
+                      'image with reference ${name.toLowerCase()} not found';
+            })) {
+          rethrow;
+        }
         return null;
       }
     }

@@ -426,6 +426,17 @@ void main() {
 
 class _FakeProjectService implements ProjectService {
   @override
+  ProjectStartupInventory get startupInventory =>
+      (status: 'notStarted', records: const []);
+
+  @override
+  Future<void>? get startupInventoryCompletion => null;
+
+  @override
+  Future<void> startInventory({KubernetesService? kubernetes}) =>
+      throw UnsupportedError('Not used');
+
+  @override
   Future<List<Map<String, Object?>>> planCleanupHistoryBatch(
     List<String> paths,
   ) => throw UnsupportedError('Not used');

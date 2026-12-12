@@ -21,6 +21,7 @@ import '../containers/containers_page.dart' show AppOwnedTag;
 import '../system/readiness_controller.dart';
 import 'directory_cleanup_preview_dialog.dart';
 import 'project_detail.dart';
+import 'startup_inventory_dialog.dart';
 
 /// 项目列表页：工具栏（搜索/磁盘快照刷新/新建）+ 表头 + 行列表。
 class ProjectsPage extends StatefulWidget {
@@ -205,7 +206,11 @@ class _ProjectsPageState extends State<ProjectsPage> {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(24, 12, 24, 8),
-            child: _cleanupPreviewButton(),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [_cleanupPreviewButton(), _startupInventoryButton()],
+            ),
           ),
           Expanded(
             child: PlaceholderSectionPage(
@@ -297,6 +302,7 @@ class _ProjectsPageState extends State<ProjectsPage> {
             ),
           ),
           _cleanupPreviewButton(),
+          _startupInventoryButton(),
         ],
       ),
     );
@@ -320,6 +326,11 @@ class _ProjectsPageState extends State<ProjectsPage> {
       ),
     );
   }
+
+  Widget _startupInventoryButton() => OutlinedButton(
+    onPressed: () => showStartupInventory(context, widget.service),
+    child: const Text('启动盘点'),
+  );
 
   Widget _buildBody(BuildContext context) {
     if (_loading && _projects.isEmpty) {

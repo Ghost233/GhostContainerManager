@@ -20,6 +20,7 @@ import '../launcher/maclauncher_bridge.dart';
 import '../services/app_constants.dart';
 import '../services/compose_service.dart';
 import '../services/container_service.dart';
+import '../services/directory_registry.dart';
 import '../services/image_deletion_audit.dart';
 import '../services/image_service.dart';
 import '../services/kubernetes_service.dart';
@@ -42,6 +43,8 @@ class GhostContainerManagerApp extends StatefulWidget {
     this.enableMcp = true,
     this.enableLauncher = true,
     this.menuBarChannel,
+    this.directoryRegistry,
+    this.mcpPort,
   });
 
   /// 测试注入点：fake 桥接；缺省用 Docker 适配器。
@@ -56,6 +59,8 @@ class GhostContainerManagerApp extends StatefulWidget {
 
   /// 测试注入点；生产环境由 macOS AppKit 实现状态栏和偏好持久化。
   final MenuBarChannel? menuBarChannel;
+  final DirectoryRegistry? directoryRegistry;
+  final int? mcpPort;
 
   @override
   State<GhostContainerManagerApp> createState() =>
@@ -114,6 +119,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       bridge: bridge,
     );
     _projectService = ProjectService(
+      directoryRegistry: widget.directoryRegistry,
       cli: BridgeProjectCli(bridge),
       containerService: _containerService,
       imageService: _imageService,
@@ -157,8 +163,17 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
     );
     _menuInitialization = _menuBar.initialize();
     if (widget.enableMcp) {
+      if (widget.mcpPort case final port?) _mcp.port = port;
       unawaited(_mcp.sync());
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          (widget.bridge == null || widget.directoryRegistry != null)) {
+        unawaited(
+          _projectService.startInventory(kubernetes: _kubernetesService),
+        );
+      }
+    });
     if (widget.enableLauncher) {
       // MacLauncher 是可选集成：未安装或连接失败不影响主功能。
       final launcher = MacLauncherBridge(

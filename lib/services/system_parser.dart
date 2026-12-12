@@ -2,7 +2,28 @@ library;
 
 import 'dart:convert';
 
+import '../bridge/container_bridge.dart';
 import 'errors.dart';
+
+/// A daemon reports its own ID. A socket, context name or data path can be reused.
+Future<String?> readDockerEngineId(ContainerBridge bridge) async {
+  try {
+    final result = await bridge.systemStatus();
+    if (!result.ok || result.outputMayBeIncomplete) return null;
+    final data = jsonDecode(result.stdout);
+    final id = data is Map ? data['ID'] : null;
+    return id is String && id.isNotEmpty && id == id.trim() ? id : null;
+  } on Object {
+    return null;
+  }
+}
+
+String? dockerEngineIdentityIssue(String? recorded, String? current) =>
+    switch ((recorded, current)) {
+      (null, _) || (_, null) => 'engineIdentityUnverified',
+      _ when recorded != current => 'engineChanged',
+      _ => null,
+    };
 
 /// Minimal semantic version (major.minor.patch, optional suffix ignored).
 class RuntimeVersion implements Comparable<RuntimeVersion> {

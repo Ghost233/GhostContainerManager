@@ -17,6 +17,7 @@ import 'package:ghost_container_manager/services/image_deletion_audit.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/project_cleanup.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
+import 'package:ghost_container_manager/services/kubernetes_test_run.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
 
@@ -33,6 +34,7 @@ void main() {
   late Directory workspace;
   late ContainerService containers;
   late ProjectService projects;
+  late ImageDeletionAudit audit;
   late _KubernetesImageFixture kube;
   var clockOffset = Duration.zero;
   final http = HttpClient();
@@ -44,11 +46,12 @@ void main() {
     workspace = await Directory.systemTemp.createTemp('gcm-http-preview-');
     bridge = _DockerIdentityBridge();
     containers = ContainerService(bridge: bridge);
+    audit = ImageDeletionAudit(File('${workspace.path}/image-audit.sqlite3'));
     kube = _KubernetesImageFixture();
     projects = ProjectService(
       cli: BridgeProjectCli(bridge),
       containerService: containers,
-      imageService: ImageService(bridge: bridge),
+      imageService: ImageService(bridge: bridge, deletionAudit: audit),
       resourceDirectory: '${workspace.path}/resources',
       clock: () => DateTime.now().add(clockOffset),
       directoryRegistry: DirectoryRegistry(File('${workspace.path}/registry')),
@@ -148,6 +151,233 @@ void main() {
     expect(notifyStatus, 202);
     return (sessionId, protocolVersion);
   }
+
+  test(
+    'startup inventory is discovered and only its saved result is readable',
+    () async {
+      final (session, version) = await initialize();
+      Future<Map<String, dynamic>> call(
+        int id,
+        String name,
+        Map<String, Object?> arguments,
+      ) async {
+        final (status, body, _) = await rpc(
+          {
+            'jsonrpc': '2.0',
+            'id': id,
+            'method': 'tools/call',
+            'params': {'name': name, 'arguments': arguments},
+          },
+          sessionId: session,
+          protocolVersion: version,
+        );
+        expect(status, 200);
+        return body!['result'] as Map<String, dynamic>;
+      }
+
+      final help = await call(190, 'gcm_help', {
+        'tool': 'project_startup_inventory',
+      });
+      expect(help['isError'], isNot(true));
+      final arguments = <String, Object?>{'tool': 'project_startup_inventory'};
+      final result = await call(191, 'gcm_call', arguments);
+      expect(result['structuredContent'], containsPair('status', 'notStarted'));
+      final rejected = await call(192, 'gcm_call', {
+        ...arguments,
+        'arguments': {'mode': 'workspace'},
+      });
+      expect(rejected['isError'], isTrue);
+
+      final path = await workspace.resolveSymbolicLinks();
+      final registry = projects.directoryRegistry;
+      final gone = Directory('$path/gone')..createSync();
+      await registry.registerContainer(gone.path, '1' * 64);
+      await gone.delete();
+      final current = Directory('$path/current')..createSync();
+      final currentPath = await current.resolveSymbolicLinks();
+      const engineId = 'fixture-original-daemon';
+      const otherEngineId = 'fixture-other-daemon';
+      bridge.statusResult = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: '{"ID":"$engineId"}',
+        stderr: '',
+      );
+      Future<String> seedContainer(String digit, String? daemon) async {
+        final id = digit * 64;
+        final name = 'gcm-task-${digit * 32}';
+        await registry.registerRetainedContainer(currentPath, id, name);
+        await registry.reclaimRetainedContainer(
+          currentPath,
+          id,
+          planId: 'before-restart',
+          reference: name,
+          source: RetainedCleanupSource.desktop,
+          time: DateTime.now(),
+          expectedDirectoryIdentity: (await registry.directoryIdentity(
+            currentPath,
+          ))!,
+          reclaim: (_, _, markSubmitted) async {
+            await markSubmitted(engineId: daemon);
+            return (
+              status: RetainedCleanupStatus.pending,
+              reason: 'stillPresent',
+            );
+          },
+        );
+        return id;
+      }
+
+      final containerId = await seedContainer('2', engineId);
+      final foreignContainer = await seedContainer('3', otherEngineId);
+      final legacyContainer = await seedContainer('4', null);
+      await registry.createIntent(
+        operationId: 'pending-create',
+        directory: currentPath,
+        businessName: 'fixture-service',
+        runtimeName: 'fixture-service',
+        shouldStart: true,
+      );
+      await projects.setImageHistoryGlobalEnabled(false);
+      final policy = await projects.readDirectoryCleanupPolicy(currentPath);
+      expect(
+        (await projects.saveDirectoryCleanupPolicy(
+          policy,
+          workspacePreauthorization: true,
+          treePreauthorization: false,
+          longTermRetention: false,
+        )).workspaceReleasePreauthorized,
+        isTrue,
+      );
+      await registry.registerKubernetesNamespace(
+        currentPath,
+        kube.target.id,
+        'work-uid',
+      );
+      final runId = 'c' * 32;
+      final run = KubernetesTestRun(
+        id: runId,
+        workspace: currentPath,
+        targetId: kube.target.id,
+        namespace: 'work',
+        namespaceUid: 'work-uid',
+        jobName: 'gcm-test-$runId',
+      );
+      await registry.reserveKubernetesTestRun(run);
+      await registry.recordKubernetesTestSubmission(runId, uid: 'fixture-job');
+      kube.startupJob = run;
+      final oldImage = 'sha256:${'a' * 64}';
+      final pendingImage = 'sha256:${'b' * 64}';
+      final unreadableImage = 'sha256:${'c' * 64}';
+      final legacyImage = 'sha256:${'d' * 64}';
+      final foreignImage = 'sha256:${'e' * 64}';
+      addImage(bridge, pendingImage, imageId: pendingImage);
+      bridge.imageInspectFailures[unreadableImage] =
+          'context fixture does not exist';
+      for (final id in [
+        oldImage,
+        pendingImage,
+        unreadableImage,
+        legacyImage,
+        foreignImage,
+      ]) {
+        expect(
+          audit.record(
+            source: ImageDeletionSource.automaticHistory,
+            project: currentPath,
+            reference: id,
+            imageId: id,
+            reason: 'verifiedReplacement',
+            result: ImageDeletionResult.pending,
+            engineId: id == legacyImage
+                ? null
+                : id == foreignImage
+                ? otherEngineId
+                : engineId,
+          ),
+          ImageDeletionAuditStatus.recorded,
+        );
+      }
+      final start = projects.startInventory(
+        kubernetes: KubernetesService(
+          open: () async => kube,
+          directoryRegistry: registry,
+        ),
+      );
+      expect(projects.startupInventory.status, 'running');
+      await start;
+      final report = await call(193, 'gcm_call', arguments);
+      final data = report['structuredContent'] as Map;
+      expect(data['status'], 'partial');
+      final rows = (data['records'] as List).cast<Map>();
+      Map row(String key, String value) =>
+          rows.singleWhere((item) => item[key] == value);
+      expect(row('path', gone.path)['status'], 'missing');
+      expect(row('id', containerId)['status'], 'alreadyAbsent');
+      expect(row('id', foreignContainer)['reason'], 'engineChanged');
+      expect(row('id', legacyContainer)['reason'], 'engineIdentityUnverified');
+      expect(
+        row('operationId', 'pending-create')['status'],
+        'submissionUnverified',
+      );
+      expect(row('id', runId)['status'], 'present');
+      expect(kube.startupReads, [
+        '/api/v1/namespaces/work',
+        '/apis/batch/v1/namespaces/work/jobs/${run.jobName}',
+      ]);
+      expect(row('imageId', oldImage)['result'], 'deleted');
+      expect(row('imageId', pendingImage)['result'], 'pending');
+      expect(row('imageId', legacyImage)['result'], 'pending');
+      expect(row('imageId', legacyImage)['reason'], 'engineIdentityUnverified');
+      expect(row('imageId', foreignImage)['result'], 'pending');
+      expect(row('imageId', foreignImage)['reason'], 'engineChanged');
+      expect(row('imageId', unreadableImage)['reason'], 'readbackUnavailable');
+      expect(
+        (await registry.retainedCleanupRecords(currentPath))
+            .singleWhere((record) => record.id == containerId)
+            .outcome
+            .status,
+        RetainedCleanupStatus.alreadyAbsent,
+      );
+      expect(
+        (await registry.readIntent('pending-create'))!.phase,
+        CreationPhase.prepared,
+      );
+      expect((bridge as _DockerIdentityBridge).deleteCalls, 0);
+      expect(bridge.deletedImages, isEmpty);
+      final engineCalls = List.of(bridge.calls);
+      expect(identical(projects.startInventory(), start), isTrue);
+      final repeated = await call(194, 'gcm_call', {
+        ...arguments,
+        'arguments': {'limit': 1},
+      });
+      expect(repeated['structuredContent'], containsPair('returned', 1));
+      expect(bridge.calls, engineCalls);
+
+      bridge.statusResult = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: '{}',
+        stderr: '',
+      );
+      final restarted = ProjectService(
+        cli: BridgeProjectCli(bridge),
+        containerService: containers,
+        imageService: ImageService(bridge: bridge, deletionAudit: audit),
+        resourceDirectory: '${workspace.path}/resources',
+        directoryRegistry: DirectoryRegistry(registry.storage),
+      );
+      await restarted.startInventory();
+      final outcomes = restarted.startupInventory.records;
+      expect(
+        outcomes.singleWhere((row) => row['id'] == foreignContainer)['reason'],
+        'engineIdentityUnverified',
+      );
+      expect(
+        outcomes.singleWhere((row) => row['imageId'] == pendingImage)['reason'],
+        'engineIdentityUnverified',
+      );
+      expect(await registry.retainedContainers(currentPath), hasLength(2));
+    },
+  );
 
   test(
     'managed Compose up reports missing takeover evidence over HTTP',
@@ -341,6 +571,22 @@ void main() {
       if (scenario == 'disabled') {
         await projects.setImageHistoryGlobalEnabled(false);
       }
+      await projects.startInventory();
+      expect(
+        projects.startupInventory.records,
+        contains(
+          allOf(
+            containsPair('id', oldResource),
+            containsPair(
+              'reason',
+              scenario == 'disabled'
+                  ? 'imageHistoryDisabled'
+                  : 'replacementUnverified',
+            ),
+          ),
+        ),
+      );
+      expect(runtime.deletedImages, isEmpty);
       Map<String, Object?> container(
         String service,
         String id,
@@ -2414,6 +2660,8 @@ void main() {
 }
 
 class _KubernetesImageFixture implements KubernetesReadSession {
+  KubernetesTestRun? startupJob;
+  final startupReads = <String>[];
   final oldId = 'sha256:${'a' * 64}';
   final newId = 'sha256:${'b' * 64}';
   final oldManifest = 'docker.io/library/fixture@sha256:${'c' * 64}';
@@ -2435,6 +2683,19 @@ class _KubernetesImageFixture implements KubernetesReadSession {
   Future<Map<String, dynamic>> get(String path) async {
     final uri = Uri.parse(path);
     final api = uri.path;
+    if (startupJob case final run?) {
+      startupReads.add(api);
+      if (api == '/apis/batch/v1/namespaces/work/jobs/${run.jobName}') {
+        return {
+          'metadata': {
+            'namespace': 'work',
+            'name': run.jobName,
+            'uid': 'fixture-job',
+            'labels': {KubernetesTestRun.label: run.id},
+          },
+        };
+      }
+    }
     if (uri.queryParameters['continue'] == 'next') {
       throw const GcmException(
         GcmErrorCode.runtimeUnavailable,
@@ -2443,6 +2704,7 @@ class _KubernetesImageFixture implements KubernetesReadSession {
     }
     Map<String, dynamic> namespace(String name, String uid) => {
       'metadata': {'name': name, 'uid': uid},
+      'status': {'phase': 'Active'},
     };
     Map<String, dynamic> pods(String image, {bool never = false}) => {
       'containers': [

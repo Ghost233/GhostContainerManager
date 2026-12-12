@@ -290,6 +290,27 @@ void registerProjectTools(
   );
   registerCatalogTool(
     service,
+    'project_startup_inventory',
+    callback: (args, extra) => guardToolCall(() async {
+      final (:status, :records) = projectService.startupInventory;
+      final (:limit, :offset) = listPageArguments(args);
+      final page = listPageSlice(records, limit: limit, offset: offset);
+      return (
+        data: {
+          'status': status,
+          'records': page,
+          ...listPageEnvelope(
+            total: records.length,
+            returned: page.length,
+            offset: offset,
+          ),
+        },
+        summary: '启动盘点 $status，${page.length}/${records.length} 项',
+      );
+    }),
+  );
+  registerCatalogTool(
+    service,
     'project_cleanup_records',
     callback: (args, extra) => guardToolCall(() async {
       final records = await projectService.retainedCleanupRecords(

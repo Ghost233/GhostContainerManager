@@ -414,6 +414,7 @@ void main() {
         'project_cleanup_history_batch_plan',
         'project_cleanup_history_batch_execute',
         'project_cleanup_records',
+        'project_startup_inventory',
         'project_cleanup_recheck',
         'project_resource_release_keep',
         'project_publish',

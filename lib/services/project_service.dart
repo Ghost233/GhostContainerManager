@@ -17,6 +17,7 @@ import '../bridge/container_bridge.dart';
 import '../bridge/docker_container_bridge.dart';
 import 'app_constants.dart';
 import 'container_models.dart';
+import 'container_runtime_identity.dart';
 import 'container_service.dart';
 import 'directory_registry.dart';
 import 'errors.dart';
@@ -28,6 +29,7 @@ import 'project_build_log_store.dart';
 import 'project_cleanup.dart';
 
 part 'project_service_image_history.dart';
+part 'project_startup_inventory.dart';
 
 const projectLabel = 'com.ghost233.project';
 const projectTestRoleLabel = 'com.ghost233.role';
@@ -839,6 +841,18 @@ class ProjectService {
 
   Future<List<String>> registeredCleanupDirectories() =>
       directoryRegistry.registeredDirectories();
+
+  Future<void>? _startupInventoryRun;
+  ProjectStartupInventory _startupInventory = (
+    status: 'notStarted',
+    records: const [],
+  );
+
+  ProjectStartupInventory get startupInventory => _startupInventory;
+  Future<void>? get startupInventoryCompletion => _startupInventoryRun;
+
+  Future<void> startInventory({KubernetesService? kubernetes}) =>
+      _startupInventoryRun ??= _runStartupInventory(kubernetes);
 
   /// Only visits explicitly selected directories. Aliases share one plan.
   Future<List<Map<String, Object?>>> planCleanupHistoryBatch(

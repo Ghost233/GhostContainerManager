@@ -30,6 +30,54 @@ typedef ReadImageHistoryReplacement = Future<List<String>?> Function(
 );
 
 extension ProjectImageHistory on ProjectCleanup {
+  Future<List<Map<String, Object?>>> startupImageHistory(
+    DirectoryRegistry registry,
+  ) async {
+    final resources = await _serial(_all);
+    final byId = {for (final row in resources) row.id: row};
+    final policies = <String, DirectoryCleanupPolicy?>{};
+    final reported = <String>{};
+    final rows = <Map<String, Object?>>[];
+    for (final successor in resources) {
+      final previous = byId[successor.data['buildPredecessor']];
+      final path = successor.data['buildPath'];
+      if (previous == null ||
+          path is! String ||
+          previous.data['buildPath'] != path ||
+          !reported.add(previous.id)) {
+        continue;
+      }
+      if (!policies.containsKey(path)) {
+        try {
+          policies[path] = await registry.cleanupPolicy(path);
+        } on Object {
+          policies[path] = null;
+        }
+      }
+      final policy = policies[path];
+      rows.add({
+        'kind': 'imageHistory',
+        'path': path,
+        'id': previous.id,
+        'identity': previous.identity,
+        'reference': previous.reference,
+        'status': 'retained',
+        'reason': switch (policy) {
+          null => 'directoryOwnershipUnverified',
+          _
+              when policy.directoryIdentity !=
+                      previous.data['buildDirectoryIdentity'] ||
+                  policy.directoryIdentity !=
+                      successor.data['buildDirectoryIdentity'] =>
+            'directoryOwnershipUnverified',
+          _ when !policy.imageHistoryEnabled => 'imageHistoryDisabled',
+          _ => 'replacementUnverified',
+        },
+      });
+    }
+    return rows;
+  }
+
   Future<Map<String, Object?>> reclaimImageHistory(
     DirectoryRegistry registry,
     DirectoryCleanupPolicy policy,
