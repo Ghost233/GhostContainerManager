@@ -7,6 +7,7 @@ import '../../services/kubernetes_service.dart';
 import '../../services/project_cleanup.dart';
 import '../../services/project_service.dart';
 import '../../ui/text.dart';
+import 'directory_cleanup_policy_dialog.dart';
 
 class DirectoryCleanupPreviewDialog extends StatefulWidget {
   const DirectoryCleanupPreviewDialog({
@@ -176,6 +177,18 @@ class _DirectoryCleanupPreviewDialogState
             if (path != null) ...[
               const SizedBox(height: 8),
               SelectableText(path, style: monoTextStyle(context)),
+              OutlinedButton(
+                onPressed: _busy
+                    ? null
+                    : () => showDialog<void>(
+                        context: context,
+                        builder: (context) => DirectoryCleanupPolicyDialog(
+                          path: path,
+                          service: widget.service,
+                        ),
+                      ),
+                child: const Text('目录策略…'),
+              ),
             ],
             if (directoryStatus != null) ...[
               const SizedBox(height: 8),

@@ -127,6 +127,14 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 
 用 `project_cleanup_plan` 的 `path` 预览该目录下的留存容器。将计划的 `planId`、同一 `path` 和明确批准的候选 ID 列表 `approved` 传给 `project_cleanup_execute`。执行前重查目录归属、退出状态、产物确认和引用，再按完整 ID 删除满足条件的容器。
 
+### 目录清理策略
+
+先用 `gcm_help` 发现 `project_cleanup_policy`，再用 `gcm_call` 传入现存管理目录的绝对 `path`。返回规范路径、`workspaceReleasePreauthorized`（当前 B 级预授权）、`longTermRetention` 和 `treePreauthorization`。有显式覆盖时返回 `workspacePreauthorization`，登记时取得的树授权仍有效时返回 `inheritedFrom`。查询不登记目录、不执行回收。能力缺失、连接失败或身份无法核实时报告未检查。
+
+长期保留时跳过释放提醒，用户仍可主动暂停。释放须先解除长期保留。B 级预授权仍需要复核本次目录的独占、可重建和使用结束证据。历史回收、单项 `keep` 和持久数据授权各自适用原有规则。
+
+`project_cleanup_policy_tighten` 接受同一 `path` 和 `action`。对有当前登记的目录，`disableWorkspacePreauthorization` 仅关闭本目录 B 级预授权，`enableLongTermRetention` 仅开启长期保留。桌面设置可授予 B 级预授权、管理树策略及解除长期保留。树授权只作用于启用后首次登记的规范子目录，撤销后重新启用只适用于随后登记的新目录。
+
 镜像 `keep` 按运行时镜像 ID 生效，覆盖该内容的全部标签、摘要引用与 ID。显式 `project` 可登记没有目录配置的项目，省略 `keep` 沿用原值。用 `project_resource_release_keep` 按记录 ID 解除保留。具体删除入口及返回字段见 [项目工作流](project-workflow.md#镜像保留)。
 
 依赖镜像与缓存按输入复用，SDK 提前准备，最终组装和启动时不安装 SDK；临时测试数据留在容器内，先取回结果再清理。

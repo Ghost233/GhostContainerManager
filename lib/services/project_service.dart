@@ -827,6 +827,42 @@ class ProjectService {
   Future<List<String>> registeredCleanupDirectories() =>
       directoryRegistry.registeredDirectories();
 
+  Future<DirectoryCleanupPolicy> readDirectoryCleanupPolicy(
+    String path,
+  ) async => directoryRegistry.cleanupPolicy(await _cleanupDirectory(path));
+
+  Future<DirectoryCleanupPolicy> tightenDirectoryCleanupPolicy(
+    String path,
+    DirectoryPolicyRestriction restriction,
+  ) async => directoryRegistry.tightenCleanupPolicy(
+    await _cleanupDirectory(path),
+    restriction,
+  );
+
+  /// Desktop settings use the verified directory selected for this edit.
+  Future<DirectoryCleanupPolicy> saveDirectoryCleanupPolicy(
+    DirectoryCleanupPolicy selection, {
+    required bool? workspacePreauthorization,
+    required bool treePreauthorization,
+    required bool longTermRetention,
+  }) => directoryRegistry.setCleanupPolicy(
+    selection.path,
+    expectedIdentity: selection.directoryIdentity,
+    workspacePreauthorization:
+        workspacePreauthorization != selection.workspacePreauthorization
+        ? workspacePreauthorization
+        : null,
+    clearWorkspaceOverride:
+        workspacePreauthorization == null &&
+        selection.workspacePreauthorization != null,
+    treePreauthorization: treePreauthorization != selection.treePreauthorization
+        ? treePreauthorization
+        : null,
+    longTermRetention: longTermRetention != selection.longTermRetention
+        ? longTermRetention
+        : null,
+  );
+
   /// Observes the directory without registering resources or issuing approval.
   Future<Map<String, Object?>> previewDirectoryCleanup({
     required String path,

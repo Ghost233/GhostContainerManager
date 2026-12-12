@@ -13,12 +13,31 @@ library;
 
 import 'package:mcp_dart/mcp_dart.dart';
 
+import '../services/directory_registry.dart';
 import '../services/project_cleanup.dart';
 
 import 'tool_registrar.dart';
 
 const String _prefixPattern = r'^[a-z0-9][a-z0-9.-]{0,126}$';
 const int containerLogsDefaultTail = 100;
+
+const _directoryPolicyOutput = JsonObject(
+  properties: {
+    'path': JsonString(),
+    'workspaceReleasePreauthorized': JsonBoolean(),
+    'workspacePreauthorization': JsonBoolean(),
+    'treePreauthorization': JsonBoolean(),
+    'longTermRetention': JsonBoolean(),
+    'inheritedFrom': JsonString(),
+  },
+  required: [
+    'path',
+    'workspaceReleasePreauthorized',
+    'treePreauthorization',
+    'longTermRetention',
+  ],
+  additionalProperties: false,
+);
 
 /// Shared Compose project options for effective configuration and runtime tools.
 const composeProjectInputProperties = <String, JsonSchema>{
@@ -1729,6 +1748,56 @@ final List<ToolCatalogEntry> kToolCatalog = [
     ),
     outputSchema: const JsonObject(),
     annotations: _annotations('Record Project Resource', idempotent: true),
+  ),
+  ToolCatalogEntry(
+    name: 'project_cleanup_policy',
+    domain: 'project',
+    title: 'Read Directory Cleanup Policy',
+    description:
+        '读取指定管理目录当前的工作区收尾预授权与长期保留状态。'
+        '长期保留时跳过释放提醒，仍可主动暂停。预授权仍须逐目录复核独占、使用结束及安全条件。'
+        '历史回收和持久数据删除分别适用各自授权。',
+    inputSchema: const JsonObject(
+      properties: {
+        'path': JsonString(pattern: r'^/', description: '存在的绝对管理目录'),
+      },
+      required: ['path'],
+      additionalProperties: false,
+    ),
+    outputSchema: _directoryPolicyOutput,
+    annotations: _annotations(
+      'Read Directory Cleanup Policy',
+      readOnly: true,
+      idempotent: true,
+    ),
+  ),
+  ToolCatalogEntry(
+    name: 'project_cleanup_policy_tighten',
+    domain: 'project',
+    title: 'Restrict Directory Cleanup Policy',
+    description:
+        '对已登记的当前目录关闭 B 级预授权，或开启长期保留。每次只更新所选项。'
+        '授予预授权、修改树策略或解除长期保留须在桌面完成。',
+    inputSchema: JsonObject(
+      properties: {
+        'path': const JsonString(
+          pattern: r'^/',
+          description: '已登记且能核实身份的绝对管理目录',
+        ),
+        'action': JsonString(
+          enumValues: DirectoryPolicyRestriction.values
+              .map((action) => action.name)
+              .toList(),
+        ),
+      },
+      required: const ['path', 'action'],
+      additionalProperties: false,
+    ),
+    outputSchema: _directoryPolicyOutput,
+    annotations: _annotations(
+      'Restrict Directory Cleanup Policy',
+      idempotent: true,
+    ),
   ),
   ToolCatalogEntry(
     name: 'project_cleanup_plan',

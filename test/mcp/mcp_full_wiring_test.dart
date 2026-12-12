@@ -405,6 +405,8 @@ void main() {
         'project_test',
         'project_reclaim',
         'project_resource_record',
+        'project_cleanup_policy',
+        'project_cleanup_policy_tighten',
         'project_cleanup_plan',
         'project_cleanup_execute',
         'project_resource_release_keep',

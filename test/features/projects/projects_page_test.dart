@@ -8,6 +8,7 @@ import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/features/projects/projects_page.dart';
 import 'package:ghost_container_manager/features/system/readiness_controller.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
+import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/image_footprint_service.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
@@ -796,10 +797,56 @@ void main() {
     expect(find.text('选择已登记目录'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('目录设置可开启长期保留并确认有效结果', (tester) async {
+    final service = _CleanupPreviewProjectService();
+    await _pumpPage(
+      tester,
+      projectService: service,
+      selectCleanupDirectory: () async => '/workspace-alias',
+    );
+    await tester.tap(find.text('目录清理预览…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('选择目录…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('目录策略…'));
+    await tester.pumpAndSettle();
+    expect(find.text('允许按 B 级预授权检查释放'), findsOneWidget);
+    await tester.tap(find.widgetWithText(SwitchListTile, '长期保留'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存策略'));
+    await tester.pumpAndSettle();
+    expect(find.text('已长期保留。可以主动暂停，释放前须先解除长期保留。'), findsOneWidget);
+    expect(service.retained, isTrue);
+  });
 }
 
 class _CleanupPreviewProjectService implements ProjectService {
   final calls = <({String path, CleanupPreviewMode mode})>[];
+  bool retained = false;
+
+  @override
+  Future<DirectoryCleanupPolicy> readDirectoryCleanupPolicy(
+    String path,
+  ) async => DirectoryCleanupPolicy(
+    path: '/workspace',
+    directoryIdentity: 'fixture',
+    workspacePreauthorization: null,
+    treePreauthorization: false,
+    longTermRetention: retained,
+    inheritedFrom: '/tree',
+  );
+
+  @override
+  Future<DirectoryCleanupPolicy> saveDirectoryCleanupPolicy(
+    DirectoryCleanupPolicy selection, {
+    required bool? workspacePreauthorization,
+    required bool treePreauthorization,
+    required bool longTermRetention,
+  }) async {
+    retained = longTermRetention;
+    return readDirectoryCleanupPolicy(selection.path);
+  }
 
   @override
   Future<List<ProjectSummary>> listProjects() async => [];

@@ -17,7 +17,11 @@ Object? exampleForSchema(JsonSchema schema) {
     final JsonString s =>
       s.enumValues?.first ??
           s.defaultValue?.toString() ??
-          (s.pattern == r'^[a-f0-9]{64}$' ? '0' * 64 : 'example'),
+          (switch (s.pattern) {
+            r'^[a-f0-9]{64}$' => '0' * 64,
+            r'^/' => '/path/to/workspace',
+            _ => 'example',
+          }),
     final JsonInteger i => i.defaultValue ?? i.minimum ?? 1,
     final JsonNumber n => n.defaultValue ?? n.minimum ?? 1,
     final JsonBoolean b => b.defaultValue ?? true,

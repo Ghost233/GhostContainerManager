@@ -426,6 +426,24 @@ void main() {
 
 class _FakeProjectService implements ProjectService {
   @override
+  Future<DirectoryCleanupPolicy> readDirectoryCleanupPolicy(String path) =>
+      throw UnsupportedError('Not used');
+
+  @override
+  Future<DirectoryCleanupPolicy> saveDirectoryCleanupPolicy(
+    DirectoryCleanupPolicy selection, {
+    required bool? workspacePreauthorization,
+    required bool treePreauthorization,
+    required bool longTermRetention,
+  }) => throw UnsupportedError('Not used');
+
+  @override
+  Future<DirectoryCleanupPolicy> tightenDirectoryCleanupPolicy(
+    String path,
+    DirectoryPolicyRestriction restriction,
+  ) => throw UnsupportedError('Not used');
+
+  @override
   Future<List<String>> registeredCleanupDirectories() =>
       throw UnsupportedError('Not used');
 

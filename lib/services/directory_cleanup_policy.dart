@@ -1,0 +1,259 @@
+part of 'directory_registry.dart';
+
+/// Effective policy for one verified canonical management directory.
+class DirectoryCleanupPolicy {
+  const DirectoryCleanupPolicy({
+    required this.path,
+    required this.directoryIdentity,
+    required this.workspacePreauthorization,
+    required this.treePreauthorization,
+    required this.longTermRetention,
+    required this.inheritedFrom,
+  });
+
+  final String path;
+  final String directoryIdentity;
+  final bool? workspacePreauthorization;
+  final bool treePreauthorization;
+  final bool longTermRetention;
+  final String? inheritedFrom;
+
+  bool get workspaceReleasePreauthorized =>
+      !longTermRetention &&
+      (workspacePreauthorization ?? (inheritedFrom != null));
+
+  Map<String, Object?> toJson() => {
+    'path': path,
+    'workspaceReleasePreauthorized': workspaceReleasePreauthorized,
+    'workspacePreauthorization': ?workspacePreauthorization,
+    'treePreauthorization': treePreauthorization,
+    'longTermRetention': longTermRetention,
+    'inheritedFrom': ?inheritedFrom,
+  };
+}
+
+class _StoredCleanupPolicy {
+  _StoredCleanupPolicy(this.identity);
+
+  final String identity;
+  bool? workspacePreauthorization;
+  bool longTermRetention = false;
+  String? treeGrant;
+  String? inheritedFrom;
+  String? inheritedGrant;
+
+  Map<String, Object?> toJson() => {
+    'identity': identity,
+    'workspacePreauthorization': ?workspacePreauthorization,
+    'longTermRetention': longTermRetention,
+    'treeGrant': ?treeGrant,
+    'inheritedFrom': ?inheritedFrom,
+    'inheritedGrant': ?inheritedGrant,
+  };
+
+  static _StoredCleanupPolicy fromJson(String path, Object? raw) {
+    if (!path.startsWith('/') ||
+        raw is! Map<String, dynamic> ||
+        raw.keys.any(
+          (key) => !const {
+            'identity',
+            'workspacePreauthorization',
+            'longTermRetention',
+            'treeGrant',
+            'inheritedFrom',
+            'inheritedGrant',
+          }.contains(key),
+        ) ||
+        raw['identity'] is! String ||
+        !DirectoryRegistry._identityPattern.hasMatch(
+          raw['identity'] as String,
+        ) ||
+        raw['longTermRetention'] is! bool ||
+        (raw.containsKey('workspacePreauthorization') &&
+            raw['workspacePreauthorization'] is! bool) ||
+        (raw.containsKey('treeGrant') && raw['treeGrant'] is! String) ||
+        (raw.containsKey('inheritedGrant') &&
+            raw['inheritedGrant'] is! String) ||
+        (raw.containsKey('inheritedFrom') &&
+            (raw['inheritedFrom'] is! String ||
+                !_descendantOf(path, raw['inheritedFrom'] as String))) ||
+        raw.containsKey('inheritedFrom') != raw.containsKey('inheritedGrant')) {
+      throw const FormatException('Invalid directory cleanup policy');
+    }
+    return _StoredCleanupPolicy(raw['identity'] as String)
+      ..workspacePreauthorization = raw['workspacePreauthorization'] as bool?
+      ..longTermRetention = raw['longTermRetention'] as bool
+      ..treeGrant = raw['treeGrant'] as String?
+      ..inheritedFrom = raw['inheritedFrom'] as String?
+      ..inheritedGrant = raw['inheritedGrant'] as String?;
+  }
+}
+
+bool _descendantOf(String path, String parent) =>
+    parent.startsWith('/') &&
+    path != parent &&
+    path.startsWith(parent == '/' ? parent : '$parent/');
+
+extension DirectoryCleanupPolicies on DirectoryRegistry {
+  Future<DirectoryCleanupPolicy> cleanupPolicy(String path) async {
+    final canonical = await canonicalPath(path);
+    final data = await _read();
+    final identity = await _requireIdentity(canonical);
+    return _effectivePolicy(data, canonical, identity);
+  }
+
+  /// Used by the local desktop, which can grant as well as revoke policy.
+  Future<DirectoryCleanupPolicy> setCleanupPolicy(
+    String path, {
+    bool? workspacePreauthorization,
+    bool? treePreauthorization,
+    bool? longTermRetention,
+    bool clearWorkspaceOverride = false,
+    String? expectedIdentity,
+  }) => _setCleanupPolicy(
+    path,
+    workspacePreauthorization: workspacePreauthorization,
+    treePreauthorization: treePreauthorization,
+    longTermRetention: longTermRetention,
+    clearWorkspaceOverride: clearWorkspaceOverride,
+    expectedIdentity: expectedIdentity,
+  );
+
+  Future<DirectoryCleanupPolicy> tightenCleanupPolicy(
+    String path,
+    DirectoryPolicyRestriction restriction,
+  ) => _setCleanupPolicy(
+    path,
+    workspacePreauthorization:
+        restriction ==
+            DirectoryPolicyRestriction.disableWorkspacePreauthorization
+        ? false
+        : null,
+    longTermRetention:
+        restriction == DirectoryPolicyRestriction.enableLongTermRetention
+        ? true
+        : null,
+    requireRegistered: true,
+  );
+
+  Future<DirectoryCleanupPolicy> _setCleanupPolicy(
+    String path, {
+    bool? workspacePreauthorization,
+    bool? treePreauthorization,
+    bool? longTermRetention,
+    bool clearWorkspaceOverride = false,
+    String? expectedIdentity,
+    bool requireRegistered = false,
+  }) async {
+    final canonical = await canonicalPath(path);
+    final selection = await _requireIdentity(canonical, expectedIdentity);
+    return _locked('.lock', () async {
+      final data = await _read();
+      final current = await _requireIdentity(canonical, selection);
+      final prior = data.cleanupPolicies[canonical];
+      if (requireRegistered &&
+          !DirectoryRegistry._directoryRegistrationKeys(data, canonical).any(
+            (key) => DirectoryRegistry._matchesIdentity(data, key, current),
+          )) {
+        throw const GcmException(GcmErrorCode.conflict, '目录没有可核实的当前登记。');
+      }
+      final policy = prior?.identity == current
+          ? prior!
+          : _StoredCleanupPolicy(current);
+      final before = (
+        policy.workspacePreauthorization,
+        policy.treeGrant,
+        policy.longTermRetention,
+      );
+      if (clearWorkspaceOverride || workspacePreauthorization != null) {
+        policy.workspacePreauthorization = workspacePreauthorization;
+      }
+      if (treePreauthorization != null) {
+        policy.treeGrant = treePreauthorization
+            ? policy.treeGrant ?? _newTreeGrant()
+            : null;
+      }
+      if (longTermRetention != null) {
+        policy.longTermRetention = longTermRetention;
+      }
+      if (before !=
+          (
+            policy.workspacePreauthorization,
+            policy.treeGrant,
+            policy.longTermRetention,
+          )) {
+        data.cleanupPolicies[canonical] = policy;
+        await _write(data);
+      }
+      return _effectivePolicy(data, canonical, current);
+    });
+  }
+
+  Future<DirectoryCleanupPolicy> _effectivePolicy(
+    _RegistryData data,
+    String path,
+    String identity,
+  ) async {
+    final stored = data.cleanupPolicies[path];
+    final policy = stored?.identity == identity ? stored : null;
+    final source = policy?.inheritedFrom;
+    final parent = data.cleanupPolicies[source];
+    final inherited =
+        source != null &&
+        parent?.treeGrant != null &&
+        parent!.treeGrant == policy!.inheritedGrant &&
+        parent.identity == await directoryIdentity(source);
+    return DirectoryCleanupPolicy(
+      path: path,
+      directoryIdentity: identity,
+      workspacePreauthorization: policy?.workspacePreauthorization,
+      treePreauthorization: policy?.treeGrant != null,
+      longTermRetention: policy?.longTermRetention ?? false,
+      inheritedFrom: inherited ? source : null,
+    );
+  }
+
+  Future<void> _recordCleanupRegistration(
+    _RegistryData data,
+    String path,
+    String identity,
+  ) async {
+    final previous = data.cleanupPolicies[path];
+    if (previous != null && previous.identity != identity) return;
+    final ancestors =
+        data.cleanupPolicies.entries
+            .where(
+              (entry) =>
+                  entry.value.treeGrant != null &&
+                  _descendantOf(path, entry.key),
+            )
+            .toList()
+          ..sort((a, b) => b.key.length.compareTo(a.key.length));
+    if (ancestors.isEmpty ||
+        DirectoryRegistry._registeredPaths(data).contains(path)) {
+      return;
+    }
+    for (final ancestor in ancestors) {
+      final parent = ancestor.value;
+      if (parent.identity != await directoryIdentity(ancestor.key)) continue;
+      final policy = previous ?? _StoredCleanupPolicy(identity);
+      policy.inheritedFrom = ancestor.key;
+      policy.inheritedGrant = parent.treeGrant;
+      data.cleanupPolicies[path] = policy;
+      return;
+    }
+  }
+}
+
+enum DirectoryPolicyRestriction {
+  disableWorkspacePreauthorization,
+  enableLongTermRetention,
+}
+
+String _newTreeGrant() {
+  final random = Random.secure();
+  return List.generate(
+    16,
+    (_) => random.nextInt(256),
+  ).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+}

@@ -26,6 +26,7 @@ void main() {
   late GcmMcpServer server;
   late Directory workspace;
   late ContainerService containers;
+  late ProjectService projects;
   late _KubernetesImageFixture kube;
   final http = HttpClient();
 
@@ -36,6 +37,13 @@ void main() {
     bridge = _DockerIdentityBridge();
     containers = ContainerService(bridge: bridge);
     kube = _KubernetesImageFixture();
+    projects = ProjectService(
+      cli: BridgeProjectCli(bridge),
+      containerService: containers,
+      imageService: ImageService(bridge: bridge),
+      resourceDirectory: '${workspace.path}/resources',
+      directoryRegistry: DirectoryRegistry(File('${workspace.path}/registry')),
+    );
     server = GcmMcpServer(
       systemService: SystemService(bridge: bridge),
       containerService: containers,
@@ -50,15 +58,7 @@ void main() {
           return kube;
         },
       ),
-      projectService: ProjectService(
-        cli: BridgeProjectCli(bridge),
-        containerService: containers,
-        imageService: ImageService(bridge: bridge),
-        resourceDirectory: '${workspace.path}/resources',
-        directoryRegistry: DirectoryRegistry(
-          File('${workspace.path}/registry'),
-        ),
-      ),
+      projectService: projects,
       port: 0,
       enableJsonResponse: true,
     );
@@ -150,6 +150,128 @@ void main() {
     final names = tools.map((t) => (t as Map)['name']).toSet();
     expect(names, containsAll(['gcm_help', 'gcm_call']));
   });
+
+  test(
+    'directory policy is discoverable, readable and cannot be self-granted',
+    () async {
+      final path = await workspace.resolveSymbolicLinks();
+      final child = await Directory('$path/child').create();
+      final registry = DirectoryRegistry(File('$path/registry'));
+      await registry.setCleanupPolicy(path, treePreauthorization: true);
+      await registry.register(child.path, 'fixture');
+      final (session, version) = await initialize();
+      var id = 10;
+      Future<Map> call(String name, Map<String, Object?> arguments) async {
+        final (status, body, _) = await rpc(
+          {
+            'jsonrpc': '2.0',
+            'id': id++,
+            'method': 'tools/call',
+            'params': {'name': name, 'arguments': arguments},
+          },
+          sessionId: session,
+          protocolVersion: version,
+        );
+        expect(status, 200);
+        return body!['result'] as Map;
+      }
+
+      const name = 'project_cleanup_policy';
+      final help = await call('gcm_help', {'tool': name});
+      expect(help['isError'], isNot(true));
+      final definition = (help['structuredContent'] as Map)['tool'] as Map;
+      expect(definition['annotations'], containsPair('readOnlyHint', true));
+      final schema = catalogEntryByName(name)!.outputSchema;
+      expect(definition['outputSchema'], schema.toJson());
+
+      Future<Map> query(Map<String, Object?> arguments) =>
+          call('gcm_call', {'tool': name, 'arguments': arguments});
+      final inherited = await query({'path': child.path});
+      final active = inherited['structuredContent'] as Map<String, dynamic>;
+      schema.validate(active);
+      expect(active, containsPair('path', child.path));
+      expect(active, containsPair('workspaceReleasePreauthorized', true));
+      expect(active, containsPair('inheritedFrom', path));
+
+      await registry.setCleanupPolicy(child.path, longTermRetention: true);
+      final denied = await query({
+        'path': child.path,
+        'longTermRetention': false,
+      });
+      expect(denied['isError'], true);
+      final kept = await query({'path': child.path});
+      expect(
+        kept['structuredContent'],
+        containsPair('longTermRetention', true),
+      );
+      expect(
+        kept['structuredContent'],
+        containsPair('workspaceReleasePreauthorized', false),
+      );
+      final missing = await query({'path': '$path/missing'});
+      expect(missing['isError'], true);
+
+      const tighten = 'project_cleanup_policy_tighten';
+      final tightenHelp = await call('gcm_help', {'tool': tighten});
+      expect(tightenHelp['isError'], isNot(true));
+      final unregistered = await Directory('$path/unregistered').create();
+      Future<Map> change(String path, String action, {bool? approved}) => call(
+        'gcm_call',
+        {
+          'tool': tighten,
+          'arguments': {'path': path, 'action': action, 'approved': ?approved},
+        },
+      );
+      final allowed = await change(
+        child.path,
+        'disableWorkspacePreauthorization',
+      );
+      expect(allowed['isError'], isNot(true));
+      final reread = (await query({'path': child.path}))['structuredContent'];
+      expect(reread, containsPair('workspacePreauthorization', false));
+      expect(reread, containsPair('longTermRetention', true));
+      final unknown = await change(
+        unregistered.path,
+        'enableLongTermRetention',
+      );
+      expect(unknown['isError'], true);
+      expect(await registry.registeredDirectories(), [child.path]);
+      final fresh = await Directory('$path/fresh').create();
+      await registry.register(fresh.path, 'fixture');
+      await registry.setCleanupPolicy(
+        fresh.path,
+        workspacePreauthorization: true,
+      );
+      final desktopSelection = await projects.readDirectoryCleanupPolicy(
+        fresh.path,
+      );
+      final protected = await change(fresh.path, 'enableLongTermRetention');
+      expect(
+        protected['structuredContent'],
+        containsPair('longTermRetention', true),
+      );
+      await change(fresh.path, 'disableWorkspacePreauthorization');
+      final desktopSaved = await projects.saveDirectoryCleanupPolicy(
+        desktopSelection,
+        workspacePreauthorization: desktopSelection.workspacePreauthorization,
+        treePreauthorization: true,
+        longTermRetention: desktopSelection.longTermRetention,
+      );
+      expect(desktopSaved.workspacePreauthorization, isFalse);
+      expect(desktopSaved.longTermRetention, isTrue);
+      expect(desktopSaved.treePreauthorization, isTrue);
+      final attemptedGrant = await change(
+        fresh.path,
+        'enableWorkspacePreauthorization',
+        approved: true,
+      );
+      expect(attemptedGrant['isError'], true);
+      expect(
+        (await query({'path': fresh.path}))['structuredContent'],
+        containsPair('workspaceReleasePreauthorized', false),
+      );
+    },
+  );
 
   test(
     'cleanup preview discovers modes, reads results and cannot execute',

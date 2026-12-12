@@ -13,6 +13,7 @@ import 'package:mcp_dart/mcp_dart.dart';
 import '../tool_catalog.dart';
 import '../tool_registrar.dart';
 
+import '../../services/directory_registry.dart';
 import '../../services/errors.dart';
 import '../../services/kubernetes_service.dart';
 import '../../services/project_cleanup.dart';
@@ -207,6 +208,31 @@ void registerProjectTools(
         summary:
             '待 agent 确认清理计划 ${result['planId']}：${(result['candidates'] as List).length} 个候选，尚未删除',
       );
+    }),
+  );
+  registerCatalogTool(
+    service,
+    'project_cleanup_policy',
+    callback: (args, extra) => guardToolCall(() async {
+      final policy = await projectService.readDirectoryCleanupPolicy(
+        args['path'] as String,
+      );
+      return (
+        data: policy.toJson(),
+        summary:
+            '${policy.path} · ${policy.longTermRetention ? '长期保留' : '目录清理策略'}',
+      );
+    }),
+  );
+  registerCatalogTool(
+    service,
+    'project_cleanup_policy_tighten',
+    callback: (args, extra) => guardToolCall(() async {
+      final policy = await projectService.tightenDirectoryCleanupPolicy(
+        args['path'] as String,
+        DirectoryPolicyRestriction.values.byName(args['action'] as String),
+      );
+      return (data: policy.toJson(), summary: '已限制 ${policy.path} 的工作区收尾策略');
     }),
   );
   registerCatalogTool(
