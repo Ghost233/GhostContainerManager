@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
@@ -68,6 +69,11 @@ Map<String, Object?> imagePayload(String reference) => <String, Object?>{
   'createdAt': '2026-10-20T08:00:00Z',
 };
 
+Future<void> _expandStopped(WidgetTester tester) async {
+  await tester.tap(find.text('已停止容器'));
+  await tester.pumpAndSettle();
+}
+
 Future<void> _selectLocalImage(WidgetTester tester, String reference) async {
   await tester.tap(find.byKey(const Key('create-image-field')));
   await tester.pumpAndSettle();
@@ -129,15 +135,210 @@ class _StreamingLogsBridge extends FakeContainerBridge {
   Stream<BridgeLogEvent> containerLogs(String id) => logsController.stream;
 }
 
+Map<String, Object?> _dockerSnapshot(
+  String name,
+  String id, {
+  String status = 'running',
+  int exitCode = 0,
+  Map<String, String> labels = const {},
+}) {
+  final row = snapshotPayload(id: name, status: status, labels: labels);
+  (row['configuration']! as Map<String, Object?>)['docker'] = {
+    'Id': id,
+    'State': {
+      'Status': status == 'stopped' ? 'exited' : status,
+      'ExitCode': exitCode,
+    },
+  };
+  return row;
+}
+
 void main() {
+  testWidgets('确认后尚未刷新时删除仍提交旧原生 ID', (tester) async {
+    final fake = FakeContainerBridge()
+      ..containers = [
+        _dockerSnapshot('same-name', 'old-native', status: 'stopped'),
+      ];
+    final (_, service) = await _pumpPage(tester, fake);
+    await _expandStopped(tester);
+    await tester.tap(find.byKey(const Key('container-actions-old-native')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    fake.containers = [
+      _dockerSnapshot('same-name', 'new-native', status: 'stopped'),
+    ];
+    await tester.tap(find.widgetWithText(FilledButton, '删除'));
+    await tester.pumpAndSettle();
+    expect(fake.calls.where((call) => call.startsWith('containerDelete:')), [
+      'containerDelete:old-native force=false',
+    ]);
+    await service.refresh();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('container-row-new-native')), findsOneWidget);
+  });
+
+  testWidgets('同名替换清除旧选择，刷新保留待确认弹窗且删除不会作用到替代对象', (tester) async {
+    final fake = FakeContainerBridge()
+      ..containers = [
+        _dockerSnapshot('same-name', 'old-native', status: 'stopped'),
+      ];
+    final (_, service) = await _pumpPage(tester, fake);
+    await tester.tap(find.byTooltip('搜索容器'));
+    await tester.pumpAndSettle();
+    final search = find.byType(TextField);
+    await tester.enterText(search, 'same-name');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('container-row-old-native')));
+    await tester.pumpAndSettle();
+    expect(find.text('old-native'), findsOneWidget);
+    await tester.enterText(search, 'does not match');
+    await tester.pumpAndSettle();
+    expect(find.byType(ContainerDetailView), findsNothing);
+    await tester.enterText(search, 'same-name');
+    await tester.pumpAndSettle();
+    expect(find.byType(ContainerDetailView), findsNothing);
+    await tester.tap(find.byKey(const Key('container-row-old-native')));
+    await tester.pumpAndSettle();
+    Future<void> openDelete() async {
+      await tester.tap(find.byKey(const Key('container-actions-old-native')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+    }
+
+    await openDelete();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(fake.deleteCalls, 0);
+    await openDelete();
+    fake.containers = [
+      _dockerSnapshot('same-name', 'new-native', status: 'stopped'),
+    ];
+    await service.refresh();
+    await tester.pumpAndSettle();
+    expect(find.text('删除容器'), findsOneWidget);
+    expect(find.byType(ContainerDetailView), findsNothing);
+    await tester.tap(find.widgetWithText(FilledButton, '删除'));
+    await tester.pumpAndSettle();
+    expect(fake.deleteCalls, 0);
+    expect(find.byKey(const Key('container-row-new-native')), findsOneWidget);
+    expect(find.text('容器已变化，请重新选择'), findsOneWidget);
+  });
+
+  testWidgets('行尾启动把原生身份交给现有服务', (tester) async {
+    final fake = FakeContainerBridge()
+      ..containers = [
+        _dockerSnapshot('cache', 'native-cache', status: 'stopped'),
+      ];
+    await _pumpPage(tester, fake);
+    await _expandStopped(tester);
+    await tester.tap(find.byTooltip('启动 cache'));
+    await tester.pumpAndSettle();
+    expect(fake.calls, contains('containerStart:native-cache'));
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(
+      find.byKey(const Key('container-status-native-cache')),
+      findsOneWidget,
+    );
+    expect(find.text('运行中'), findsOneWidget);
+  });
+
+  testWidgets('停止分区保留异常，Kubernetes 分组可键盘展开和查看原始容器', (tester) async {
+    final failed = _dockerSnapshot(
+      'pod-worker',
+      'native-pod',
+      status: 'stopped',
+      exitCode: 2,
+      labels: {
+        'io.kubernetes.pod.uid': 'pod-uid',
+        'io.kubernetes.pod.namespace': 'workspace',
+      },
+    );
+    final fake = FakeContainerBridge()
+      ..containers = [
+        failed,
+        failed,
+        _dockerSnapshot('quiet-cache', 'normal', status: 'stopped'),
+      ];
+    await _pumpPage(tester, fake);
+    expect(find.text('quiet-cache'), findsNothing);
+    expect(find.byKey(const Key('container-row-native-pod')), findsOneWidget);
+    expect(find.textContaining('异常退出'), findsOneWidget);
+    Focus.of(tester.element(find.text('Kubernetes'))).requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('container-row-native-pod')), findsNothing);
+    expect(find.text('1 异常或未知'), findsNWidgets(2));
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('pod-worker'));
+    await tester.pumpAndSettle();
+    expect(find.text('保护依据'), findsOneWidget);
+    expect(find.text('pod-uid'), findsOneWidget);
+    expect(find.text('终端'), findsNothing);
+    Focus.of(tester.element(find.text('日志'))).requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(fake.calls, contains('containerLogs:native-pod'));
+    await tester.tap(find.byTooltip('容器视图'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('原始容器'));
+    await tester.pumpAndSettle();
+    expect(find.text('Kubernetes'), findsNothing);
+    expect(find.byKey(const Key('container-row-native-pod')), findsOneWidget);
+    expect(find.text('quiet-cache'), findsOneWidget);
+  });
+
+  testWidgets('列表连接错误与空态可区分，恢复后仍继续轮询', (tester) async {
+    final fake = FakeContainerBridge()..containerListThrows = true;
+    await _pumpPage(tester, fake);
+    expect(find.text('容器列表加载失败'), findsOneWidget);
+    expect(find.text('暂无容器'), findsNothing);
+    fake.containerListThrows = false;
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(find.text('暂无容器'), findsOneWidget);
+    fake.containerListThrows = true;
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(find.text('容器列表加载失败'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('停止区初始收起，键盘搜索呈现命中的 Compose 父级', (tester) async {
+    final fake = _twoContainers();
+    fake.containers[1] = snapshotPayload(
+      id: 'cache',
+      image: 'redis:7',
+      status: 'stopped',
+      labels: const {'com.docker.compose.project': 'demo-stack'},
+    );
+    await _pumpPage(tester, fake);
+    expect(find.text('cache'), findsNothing);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
+    expect(tester.testTextInput.isVisible, isTrue);
+    tester.testTextInput.enterText('redis');
+    await tester.pumpAndSettle();
+    expect(find.text('demo-stack'), findsOneWidget);
+    expect(find.text('cache'), findsOneWidget);
+  });
+
   testWidgets('列表：名称/镜像/状态/端口齐全，com.ghost233.* 带「本应用创建」标记', (tester) async {
     await _pumpPage(tester, _twoContainers());
 
+    await _expandStopped(tester);
     expect(find.text('web-frontend'), findsOneWidget);
     expect(find.text('cache'), findsOneWidget);
-    const runningSecondary = 'docker.io/library/nginx:latest · 端口 8080→80';
+    const runningSecondary = 'nginx:latest · 8080→80';
     expect(find.text(runningSecondary), findsOneWidget);
-    expect(find.text('docker.io/library/redis:7 · 端口 8080→80'), findsOneWidget);
+    expect(find.text('redis:7 · 8080→80'), findsOneWidget);
     expect(find.byType(StateDot), findsNWidgets(2));
     expect(find.text('本应用创建'), findsOneWidget); // 仅 web-frontend
     expect(find.text('1 运行中 / 共 2'), findsOneWidget);
@@ -167,6 +368,8 @@ void main() {
   testWidgets('搜索过滤列表', (tester) async {
     await _pumpPage(tester, _twoContainers());
 
+    await tester.tap(find.byTooltip('搜索容器'));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'redis');
     await tester.pumpAndSettle();
 
@@ -174,13 +377,13 @@ void main() {
     expect(find.text('web-frontend'), findsNothing);
   });
 
-  testWidgets('点选容器 → 检查器概览：配置键值 + stats 字段可见', (tester) async {
+  testWidgets('点选容器 → 概览显示配置，统计分段显示指标', (tester) async {
     await _pumpPage(tester, _twoContainers());
 
     await tester.tap(find.text('web-frontend'));
     await tester.pumpAndSettle();
 
-    expect(find.text('返回容器列表'), findsOneWidget);
+    expect(find.byTooltip('返回容器列表'), findsOneWidget);
     // 标签页 + 概览卡片标题（卡片化后「概览」同时是 Tab 与 SectionCard 标题）。
     expect(find.text('概览'), findsNWidgets(2));
     expect(find.text('日志'), findsOneWidget);
@@ -189,14 +392,18 @@ void main() {
       of: find.byType(ContainerDetailView),
       matching: find.byType(ListView),
     );
-    await tester.drag(detailList, const Offset(0, -2000));
-    await tester.pumpAndSettle();
-    // inspect 配置（网络卡 + 进程卡）
+    await tester.scrollUntilVisible(
+      find.text('default'),
+      100,
+      scrollable: find
+          .descendant(of: detailList, matching: find.byType(Scrollable))
+          .first,
+    );
+    expect(find.text('192.168.64.1'), findsOneWidget);
     expect(find.text('default'), findsOneWidget);
-    expect(find.text('192.168.64.3（网关 192.168.64.1）'), findsOneWidget);
+    expect(find.text('192.168.64.3'), findsOneWidget);
     expect(find.textContaining('/sbin/init --serve'), findsOneWidget);
-    // 滚回顶部让 stats 图表卡进入视口。
-    await tester.drag(detailList, const Offset(0, 2000));
+    await tester.tap(find.text('统计'));
     await tester.pumpAndSettle();
     // stats 字段始终可见；实时采样到达后由空态切换为图表。
     expect(find.text('资源占用'), findsOneWidget);
@@ -219,7 +426,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(ContainerDetailView), findsOneWidget);
-    expect(find.text('cache'), findsOneWidget);
+    expect(find.text('已停止容器'), findsOneWidget);
     expect(find.text('选择一个容器查看详情'), findsNothing);
     expect(tester.getSize(find.byKey(listPaneKey)).width, 340);
 
@@ -231,11 +438,14 @@ void main() {
     expect(find.text('web-frontend'), findsOneWidget);
   });
 
-  testWidgets('已停止容器概览：stats 图表空态提示', (tester) async {
+  testWidgets('已停止容器统计：stats 图表空态提示', (tester) async {
     final (fake, _) = await _pumpPage(tester, _twoContainers());
     fake.statsFailures['cache'] = 'container "cache" not running';
 
+    await _expandStopped(tester);
     await tester.tap(find.text('cache'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('统计'));
     await tester.pumpAndSettle();
 
     // 无 stats 历史 → 图表空态（停止容器无采样）。
@@ -245,6 +455,8 @@ void main() {
   testWidgets('stats 图表固定完整时间窗并显示 X 轴刻度', (tester) async {
     final (_, service) = await _pumpPage(tester, _twoContainers());
     await tester.tap(find.text('web-frontend'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('统计'));
     await tester.pumpAndSettle();
     for (
       var attempt = 0;
@@ -369,7 +581,7 @@ void main() {
 
     await tester.tap(find.text('web-frontend'));
     await tester.pumpAndSettle();
-    expect(find.text('返回容器列表'), findsOneWidget);
+    expect(find.byTooltip('返回容器列表'), findsOneWidget);
 
     // 模拟外部删除 + 一次轮询刷新（快照流更新驱动 UI）
     fake.containers = [
@@ -383,9 +595,9 @@ void main() {
     await service.refresh();
     await tester.pumpAndSettle();
 
-    expect(find.text('返回容器列表'), findsNothing);
+    expect(find.byTooltip('返回容器列表'), findsNothing);
     expect(find.text('web-frontend'), findsNothing);
-    expect(find.text('cache'), findsOneWidget);
+    expect(find.text('已停止容器'), findsOneWidget);
   });
 
   testWidgets('空态主操作打开创建表单并创建容器', (tester) async {
@@ -514,6 +726,7 @@ void main() {
   testWidgets('启动和重启均有确认弹窗并经过 Service', (tester) async {
     final (fake, _) = await _pumpPage(tester, _twoContainers());
 
+    await _expandStopped(tester);
     await tester.tap(find.byKey(const Key('container-actions-cache')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('启动'));
@@ -580,7 +793,7 @@ void main() {
     fake.stopGate!.complete();
     await tester.pumpAndSettle();
     expect(find.text('停止中'), findsNothing);
-    expect(find.text('已停止'), findsWidgets);
+    expect(find.text('已停止容器'), findsOneWidget);
   });
 
   testWidgets('详情停止操作显示 spinner 并禁止重复操作', (tester) async {
@@ -594,7 +807,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
 
-    final button = tester.widget<FilledButton>(
+    final button = tester.widget<IconButton>(
       find.byKey(const Key('container-detail-toggle')),
     );
     expect(button.onPressed, isNull);
@@ -631,7 +844,7 @@ void main() {
     fake.stopGate!.complete();
     await tester.pumpAndSettle();
     expect(find.text('停止中'), findsNothing);
-    expect(find.text('已停止'), findsWidgets);
+    expect(find.text('已停止容器'), findsOneWidget);
   });
 
   testWidgets('删除运行中容器：force 默认不勾，勾选确认后才执行', (tester) async {

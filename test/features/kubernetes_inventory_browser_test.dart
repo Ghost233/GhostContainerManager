@@ -234,7 +234,7 @@ void main() {
       ('pod-uid', 'Pod · Running · 就绪', GcmColors.stateRunning),
       ('worker-uid', 'Pod · Failed · 未就绪 · 历史 Pod · 待识别', scheme.error),
       ('terminating-uid', 'Pod · Running · 正在终止', GcmColors.stateTransition),
-      ('unknown-uid', 'Pod · 状态未知', scheme.outline),
+      ('unknown-uid', 'Pod · 状态未知', scheme.onSurfaceVariant),
     ]) {
       final tile = find.byKey(ValueKey('resource-$uid'));
       expect(

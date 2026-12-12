@@ -125,7 +125,7 @@ class ComposeService {
 
   static const String projectLabel = 'com.docker.compose.project';
   static const String serviceLabel = 'com.docker.compose.service';
-  static const String _workingDirectoryLabel =
+  static const String workingDirectoryLabel =
       'com.docker.compose.project.working_dir';
 
   static const String installHint =
@@ -957,7 +957,7 @@ class ComposeService {
     ContainerSnapshotInfo container,
     String workingDirectory,
   ) async {
-    final label = container.labels[_workingDirectoryLabel];
+    final label = container.labels[workingDirectoryLabel];
     if (label == null) return false;
     try {
       return await _registry.canonicalPath(label) == workingDirectory;

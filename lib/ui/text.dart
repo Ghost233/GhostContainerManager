@@ -8,7 +8,7 @@ import 'package:flutter/material.dart';
 TextStyle? monoTextStyle(BuildContext context) {
   return Theme.of(context).textTheme.bodySmall?.copyWith(
     fontFamily: 'Menlo',
-    fontFamilyFallback: const ['SF Mono', 'monospace'],
+    fontFamilyFallback: const ['SF Mono', 'PingFang SC', 'monospace'],
   );
 }
 

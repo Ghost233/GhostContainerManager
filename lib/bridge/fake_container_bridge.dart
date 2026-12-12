@@ -162,17 +162,9 @@ class FakeContainerBridge implements ContainerBridge {
     calls.add('containerInspect:$id');
     final failure = inspectFailures[id];
     if (failure != null) throw BridgeCallException(failure);
-    Map<String, Object?>? match;
-    for (final snapshot in containers) {
-      if (_snapshotId(snapshot) == id) {
-        match = snapshot;
-        break;
-      }
-    }
-    if (match == null) {
-      throw BridgeCallException('container "$id" not found');
-    }
-    return match;
+    final index = _indexOf(id);
+    if (index < 0) throw BridgeCallException('container "$id" not found');
+    return containers[index];
   }
 
   @override
@@ -363,7 +355,12 @@ class FakeContainerBridge implements ContainerBridge {
   }
 
   int _indexOf(String id) {
-    return containers.indexWhere((snapshot) => _snapshotId(snapshot) == id);
+    return containers.indexWhere((snapshot) {
+      if (_snapshotId(snapshot) == id) return true;
+      final configuration = snapshot['configuration'];
+      final docker = configuration is Map ? configuration['docker'] : null;
+      return docker is Map && docker['Id'] == id;
+    });
   }
 
   void _setContainerState(String id, String state) {

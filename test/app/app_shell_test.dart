@@ -182,6 +182,126 @@ Future<void> _pumpApp(
 }
 
 void main() {
+  testWidgets('栏宽和停止区在切页与重开后恢复，可重置默认布局', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 760);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    const channel = MethodChannel('gcm/desktop_layout');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var saved = <String, Object?>{};
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'load':
+          return {'preferences': saved, 'accent': 0xFFFF2D55};
+        case 'save':
+          saved = Map<String, Object?>.from(call.arguments as Map);
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final fake = FakeContainerBridge()
+      ..containers = [
+        {
+          'status': 'stopped',
+          'configuration': {'id': 'stopped-fixture'},
+        },
+      ];
+    await _pumpApp(tester, fake);
+    final navigation = find.byKey(const Key('navigation-pane'));
+    final list = find.byKey(const Key('containers-list-pane'));
+    final primary = Theme.of(tester.element(list)).colorScheme.primary;
+    await tester.drag(
+      find.byKey(const Key('navigation-divider')),
+      const Offset(64, 0),
+    );
+    await tester.drag(
+      find.byKey(const Key('containers-divider')),
+      const Offset(100, 0),
+    );
+    await tester.pumpAndSettle();
+    final savedNavigationWidth = tester.getSize(navigation).width;
+    final savedListWidth = tester.getSize(list).width;
+    expect(savedNavigationWidth, greaterThan(192));
+    expect(savedListWidth, greaterThan(340));
+    await tester.tap(find.text('已停止容器'));
+    await tester.pumpAndSettle();
+    expect(find.text('stopped-fixture'), findsOneWidget);
+    await tester.tap(find.text('镜像'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ListTile, '容器'));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(list).width, savedListWidth);
+    expect(find.text('stopped-fixture'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+    await _pumpApp(tester, fake);
+    expect(tester.getSize(navigation).width, savedNavigationWidth);
+    expect(tester.getSize(list).width, savedListWidth);
+    expect(find.text('stopped-fixture'), findsOneWidget);
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+    await tester.pumpAndSettle();
+    expect(Theme.of(tester.element(list)).brightness, Brightness.dark);
+    expect(Theme.of(tester.element(list)).colorScheme.primary, isNot(primary));
+    await messenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(
+        const MethodCall('accentChanged', 0xFF34C759),
+      ),
+      (_) {},
+    );
+    final darkPrimary = Theme.of(tester.element(list)).colorScheme.primary;
+    await tester.pumpAndSettle();
+    expect(
+      Theme.of(tester.element(list)).colorScheme.primary,
+      isNot(darkPrimary),
+    );
+    await tester.tap(find.byTooltip('窗口布局'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('恢复默认布局'));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(navigation).width, 192);
+    expect(tester.getSize(list).width, 340);
+    expect(find.text('stopped-fixture'), findsNothing);
+  });
+
+  testWidgets('640 pt 双倍文字下逐级进入详情并返回键盘搜索', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(640, 680);
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    const label = '工作区超长名称用于核对可访问性和窗口缩放';
+    final fake = FakeContainerBridge()
+      ..containers = [
+        {
+          'status': 'running',
+          'configuration': {
+            'id': label,
+            'image': {'reference': 'test:latest'},
+          },
+        },
+      ];
+    await _pumpApp(tester, fake);
+    expect(tester.getSize(find.byKey(const Key('navigation-pane'))).width, 56);
+    expect(find.byKey(const Key('containers-detail-pane')), findsNothing);
+    await tester.tap(find.text(label));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('containers-list-pane')), findsNothing);
+    await tester.tap(find.byTooltip('返回容器列表'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('containers-list-pane')), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Kubernetes toolbar icon actions have accessible names', (
     tester,
   ) async {
@@ -594,7 +714,16 @@ void main() {
     await _pumpApp(tester, FakeContainerBridge());
 
     for (final item in kSidebarItems) {
-      expect(find.text(item), findsOneWidget, reason: '侧栏缺 $item');
+      final label = switch (item) {
+        '项目' => '管理目录',
+        '挂载' => '数据卷与挂载',
+        _ => item,
+      };
+      expect(
+        find.widgetWithText(ListTile, label),
+        findsOneWidget,
+        reason: '侧栏缺 $label',
+      );
     }
     expect(find.text('Kubernetes'), findsOneWidget);
     expect(kSidebarItems.length, 10);
@@ -707,12 +836,12 @@ void main() {
     expect(find.byType(ImagesPage), findsOneWidget);
   });
 
-  testWidgets('侧栏分组（工作/资源/系统）+ 容器运行中数徽章', (tester) async {
+  testWidgets('侧栏按四组保留原有入口', (tester) async {
     await _pumpApp(tester, FakeContainerBridge());
 
-    // 分组标题（P0 信息架构）。
-    expect(find.text('工作'), findsOneWidget);
-    expect(find.text('资源'), findsOneWidget);
+    expect(find.text('工作区'), findsOneWidget);
+    expect(find.text('Docker'), findsOneWidget);
+    expect(find.text('Kubernetes 工作区'), findsOneWidget);
     expect(find.text('系统'), findsOneWidget);
   });
 }

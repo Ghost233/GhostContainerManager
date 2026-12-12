@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 
+import '../../services/compose_service.dart';
 import '../../services/container_logs_parser.dart';
 import '../../services/container_models.dart';
 import '../../services/container_service.dart';
@@ -23,19 +24,34 @@ class ContainerDetailView extends StatefulWidget {
     required this.service,
     required this.containerId,
     required this.onBack,
+    this.dockerId,
+    this.snapshot,
+    this.initialTab = 0,
+    this.registeredDirectory,
+    this.ownershipUnknown = false,
+    this.onOpenKubernetes,
+    this.onOpenProtection,
   });
 
   final ContainerService service;
   final String containerId;
   final VoidCallback onBack;
+  final String? dockerId;
+  final ContainerSnapshotInfo? snapshot;
+  final int initialTab;
+  final String? registeredDirectory;
+  final bool ownershipUnknown;
+  final VoidCallback? onOpenKubernetes;
+  final ValueChanged<String>? onOpenProtection;
 
   @override
   State<ContainerDetailView> createState() => _ContainerDetailViewState();
 }
 
 class _ContainerDetailViewState extends State<ContainerDetailView> {
+  String get _reference => widget.dockerId ?? widget.containerId;
   late final Future<ContainerSnapshotInfo> _detail = widget.service.inspect(
-    widget.containerId,
+    _reference,
   );
   late final StreamSubscription<Map<String, ContainerActivity>>
   _activitySubscription;
@@ -51,7 +67,7 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
       setState(() => _activity = next);
     });
     // 进入详情即把该容器设为前台 stats 采样目标（task-40 接缝）。
-    widget.service.setStatsTarget(widget.containerId);
+    widget.service.setStatsTarget(_reference);
   }
 
   @override
@@ -64,12 +80,21 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
   Future<void> _toggle(ContainerSnapshotInfo info) async {
     try {
       if (info.state == ContainerState.running) {
-        await widget.service.stop(widget.containerId);
+        await widget.service.stop(
+          widget.containerId,
+          dockerId: widget.dockerId,
+        );
       } else {
-        await widget.service.start(widget.containerId);
+        await widget.service.start(
+          widget.containerId,
+          dockerId: widget.dockerId,
+        );
       }
-    } catch (_) {
-      // 错误由列表/活动流呈现；详情操作失败不阻断。
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('$error')));
+      }
     }
   }
 
@@ -79,84 +104,122 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
     return FutureBuilder<ContainerSnapshotInfo>(
       future: _detail,
       builder: (context, snapshot) {
-        final info = snapshot.data;
+        final info = widget.snapshot ?? snapshot.data;
         final running = info?.state == ContainerState.running;
         final activity = _activity;
         final busy = activity != null || info?.state == ContainerState.stopping;
+        final managed = info?.kubernetesManaged ?? false;
+        final tabHeight = MediaQuery.textScalerOf(context).scale(13) + 15;
+        final tabs = [
+          for (final title in ['概览', '统计', '日志', if (!managed) '终端'])
+            Tab(text: title, height: tabHeight),
+        ];
         return DefaultTabController(
-          length: 3,
+          length: tabs.length,
+          initialIndex: widget.initialTab.clamp(0, tabs.length - 1),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 24, 0),
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
                 child: Row(
                   children: [
-                    TextButton.icon(
+                    IconButton(
                       onPressed: widget.onBack,
-                      icon: const Icon(Icons.chevron_left, size: 18),
-                      label: const Text('返回容器列表'),
+                      tooltip: '返回容器列表',
+                      icon: const Icon(Icons.chevron_left, size: 20),
                     ),
-                    const SizedBox(width: 8),
                     if (info != null) ...[
                       ContainerStateDot(state: info.state),
                       const SizedBox(width: 8),
                     ],
-                    Flexible(
-                      child: Text(
-                        widget.containerId,
-                        style: theme.textTheme.titleMedium,
-                        overflow: TextOverflow.ellipsis,
+                    Expanded(
+                      child: Tooltip(
+                        message: widget.containerId,
+                        child: Text(
+                          widget.containerId,
+                          style: theme.textTheme.titleMedium,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                     ),
-                    if (info != null) ...[
-                      const SizedBox(width: 12),
-                      // 主操作语义色：Stop=警示橙，Start=运行绿。
-                      FilledButton.icon(
+                    if (info != null && !managed) ...[
+                      const SizedBox(width: 8),
+                      IconButton.filledTonal(
                         key: const Key('container-detail-toggle'),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: running
-                              ? GcmColors.stateTransition
-                              : GcmColors.stateRunning,
-                          foregroundColor: Colors.white,
-                          minimumSize: const Size(88, 32),
-                        ),
+                        tooltip: activity?.label ?? (running ? '停止容器' : '启动容器'),
                         onPressed: busy ? null : () => _toggle(info),
                         icon: busy
                             ? const GcmInlineSpinner()
                             : Icon(
-                                running ? Icons.stop : Icons.play_arrow,
-                                size: 16,
+                                running
+                                    ? Icons.stop_outlined
+                                    : Icons.play_arrow_outlined,
+                                size: 18,
                               ),
-                        label: Text(activity?.label ?? info.state.label),
                       ),
                     ],
                   ],
                 ),
               ),
-              const TabBar(
-                tabs: [
-                  Tab(text: '概览'),
-                  Tab(text: '日志'),
-                  Tab(text: '终端'),
-                ],
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 300),
+                    child: Material(
+                      color: theme.colorScheme.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(8),
+                      child: TabBar(
+                        isScrollable: true,
+                        tabAlignment: TabAlignment.center,
+                        labelPadding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                        ),
+                        dividerHeight: 0,
+                        padding: const EdgeInsets.all(2),
+                        indicatorSize: TabBarIndicatorSize.tab,
+                        indicator: BoxDecoration(
+                          color: theme.colorScheme.primary,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        labelStyle: theme.textTheme.bodyMedium,
+                        labelColor: theme.colorScheme.onPrimary,
+                        tabs: tabs,
+                      ),
+                    ),
+                  ),
+                ),
               ),
               Expanded(
                 child: TabBarView(
+                  physics: const NeverScrollableScrollPhysics(),
                   children: [
                     _OverviewTab(
-                      service: widget.service,
-                      containerId: widget.containerId,
                       detail: _detail,
+                      registeredDirectory: widget.registeredDirectory,
+                      ownershipUnknown: widget.ownershipUnknown,
+                      onOpenKubernetes: widget.onOpenKubernetes,
+                      onOpenProtection: widget.onOpenProtection,
+                    ),
+                    ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        _StatsChartsCard(
+                          service: widget.service,
+                          containerId: _reference,
+                        ),
+                      ],
                     ),
                     ContainerLogTab(
                       service: widget.service,
-                      containerId: widget.containerId,
+                      containerId: _reference,
                     ),
-                    _ContainerTerminalTab(
-                      service: widget.service,
-                      containerId: widget.containerId,
-                    ),
+                    if (!managed)
+                      _ContainerTerminalTab(
+                        service: widget.service,
+                        containerId: _reference,
+                      ),
                   ],
                 ),
               ),
@@ -168,27 +231,26 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
   }
 }
 
-/// 概览：配置卡片组 + stats 实时图表。
-class _OverviewTab extends StatefulWidget {
+/// 概览：配置、归属和保护依据。
+class _OverviewTab extends StatelessWidget {
   const _OverviewTab({
-    required this.service,
-    required this.containerId,
     required this.detail,
+    required this.registeredDirectory,
+    required this.ownershipUnknown,
+    required this.onOpenKubernetes,
+    required this.onOpenProtection,
   });
 
-  final ContainerService service;
-  final String containerId;
   final Future<ContainerSnapshotInfo> detail;
+  final String? registeredDirectory;
+  final bool ownershipUnknown;
+  final VoidCallback? onOpenKubernetes;
+  final ValueChanged<String>? onOpenProtection;
 
-  @override
-  State<_OverviewTab> createState() => _OverviewTabState();
-}
-
-class _OverviewTabState extends State<_OverviewTab> {
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<ContainerSnapshotInfo>(
-      future: widget.detail,
+      future: detail,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           return Center(
@@ -203,27 +265,90 @@ class _OverviewTabState extends State<_OverviewTab> {
           return const Center(child: CircularProgressIndicator());
         }
         return ListView(
-          padding: const EdgeInsets.all(24),
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
           children: [
-            _StatsChartsCard(
-              service: widget.service,
-              containerId: widget.containerId,
+            _OverviewCard(
+              info: info,
+              registeredDirectory: registeredDirectory,
+              ownershipUnknown: ownershipUnknown,
             ),
-            const SizedBox(height: 24),
-            _OverviewCard(info: info),
-            const SizedBox(height: 24),
+            if (info.kubernetesManaged ||
+                (registeredDirectory != null && onOpenProtection != null)) ...[
+              _DetailSection(
+                title: '保护依据',
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (info.kubernetesManaged)
+                      const Text('Kubernetes 管理的容器须通过 Kubernetes 资源入口操作。'),
+                    for (final label in [
+                      'io.kubernetes.pod.namespace',
+                      'io.kubernetes.pod.name',
+                      'io.kubernetes.pod.uid',
+                    ])
+                      if (info.labels[label] case final String value)
+                        _KvRow(label.split('.').last, value, mono: true),
+                    if (info.kubernetesManaged && onOpenKubernetes != null)
+                      TextButton(
+                        onPressed: onOpenKubernetes,
+                        child: const Text('打开 Kubernetes 管理'),
+                      ),
+                    if (registeredDirectory case final String directory
+                        when onOpenProtection != null)
+                      TextButton(
+                        onPressed: () => onOpenProtection!(directory),
+                        child: const Text('查看目录回收预览'),
+                      ),
+                  ],
+                ),
+              ),
+            ],
             _ImageCard(info: info),
-            const SizedBox(height: 24),
             _ProcessCard(info: info),
-            const SizedBox(height: 24),
             _NetworkCard(info: info),
-            const SizedBox(height: 24),
             _LabelsCard(info: info),
-            const SizedBox(height: 24),
             _EnvironmentCard(info: info),
           ],
         );
       },
+    );
+  }
+}
+
+class _DetailSection extends StatelessWidget {
+  const _DetailSection({
+    required this.title,
+    required this.child,
+    this.actions,
+  });
+
+  final String title;
+  final Widget child;
+  final List<Widget>? actions;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ),
+              ...?actions,
+            ],
+          ),
+        ),
+        child,
+        const SizedBox(height: 6),
+        const Divider(height: 1),
+      ],
     );
   }
 }
@@ -246,14 +371,18 @@ class _KvRow extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
-            width: 110,
-            child: Text(
-              label,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: GcmColors.textSecondary(context),
+            width: 118,
+            child: Tooltip(
+              message: label,
+              child: Text(
+                label,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: GcmColors.textSecondary(context),
+                ),
               ),
             ),
           ),
+          const SizedBox(width: 12),
           Expanded(
             child:
                 valueWidget ??
@@ -272,28 +401,51 @@ class _KvRow extends StatelessWidget {
 
 /// Overview 卡：名称/ID + 状态 + 创建/启动时间。
 class _OverviewCard extends StatelessWidget {
-  const _OverviewCard({required this.info});
+  const _OverviewCard({
+    required this.info,
+    required this.registeredDirectory,
+    required this.ownershipUnknown,
+  });
 
   final ContainerSnapshotInfo info;
+  final String? registeredDirectory;
+  final bool ownershipUnknown;
 
   @override
   Widget build(BuildContext context) {
-    return SectionCard(
+    return _DetailSection(
       title: '概览',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _KvRow('名称 / ID', info.id, valueWidget: CopyValue(value: info.id)),
+          _KvRow('名称', info.id, valueWidget: CopyValue(value: info.id)),
+          if (info.dockerId case final String id)
+            _KvRow('原生 ID', id, valueWidget: CopyValue(value: id)),
+          _KvRow(
+            '管理目录',
+            registeredDirectory ?? (ownershipUnknown ? '登记暂无法核实' : '未登记'),
+            valueWidget: registeredDirectory == null
+                ? null
+                : CopyValue(value: registeredDirectory!),
+          ),
+          if (info.labels[ComposeService.workingDirectoryLabel]
+              case final String workdir)
+            _KvRow(
+              'Compose 工作目录',
+              workdir,
+              valueWidget: CopyValue(value: workdir),
+            ),
+          if (info.failure case final String failure) _KvRow('异常', failure),
           _KvRow(
             '状态',
-            info.state.wireName,
+            info.state.label,
             valueWidget: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 ContainerStateDot(state: info.state),
                 const SizedBox(width: 6),
                 Text(
-                  info.state.wireName,
+                  info.state.label,
                   style: Theme.of(context).textTheme.bodyMedium,
                 ),
               ],
@@ -321,7 +473,7 @@ class _ImageCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SectionCard(
+    return _DetailSection(
       title: '镜像',
       child: _KvRow(
         '引用',
@@ -344,7 +496,7 @@ class _ProcessCard extends StatelessWidget {
       info.initCommand,
       ...info.initArguments,
     ].where((s) => s.isNotEmpty).join(' ');
-    return SectionCard(
+    return _DetailSection(
       title: '进程',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -365,7 +517,7 @@ class _NetworkCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SectionCard(
+    return _DetailSection(
       title: '网络',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -373,13 +525,11 @@ class _NetworkCard extends StatelessWidget {
           if (info.networks.isEmpty)
             _KvRow('网络', '—')
           else
-            for (final network in info.networks)
-              _KvRow(
-                network.network,
-                '${network.address.isEmpty ? '—' : network.address}'
-                '（网关 ${network.gateway.isEmpty ? '—' : network.gateway}）',
-                mono: true,
-              ),
+            for (final network in info.networks) ...[
+              _KvRow(network.network, network.address, mono: true),
+              if (network.gateway.isNotEmpty)
+                _KvRow('网关', network.gateway, mono: true),
+            ],
           _KvRow(
             '端口映射',
             info.publishedPorts.isEmpty
@@ -407,7 +557,7 @@ class _LabelsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SectionCard(
+    return _DetailSection(
       title: '标签',
       child: info.labels.isEmpty
           ? Text(
@@ -438,7 +588,7 @@ class _EnvironmentCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SectionCard(
+    return _DetailSection(
       title: '环境变量',
       child: info.environment.isEmpty
           ? Text(
@@ -516,7 +666,7 @@ class _StatsChartsCardState extends State<_StatsChartsCard> {
     final visible = statsSamplesInWindow(_history, now: now, window: _window);
     final latest = visible.isEmpty ? null : visible.last;
 
-    return SectionCard(
+    return _DetailSection(
       title: '资源占用',
       actions: [_WindowToggle(window: _window, onChanged: _setWindow)],
       child: visible.isEmpty
@@ -954,7 +1104,7 @@ class _TerminalOutput extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return SectionCard(
+    return _DetailSection(
       title: label,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,

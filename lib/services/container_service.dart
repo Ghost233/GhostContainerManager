@@ -160,7 +160,10 @@ class ContainerService {
   /// Starts adaptive polling; [foreground] selects the cadence. Calling
   /// again re-schedules — use it on app lifecycle transitions. A foreground
   /// transition clears stats history and suspends sampling while backgrounded.
-  void startPolling({required bool foreground}) {
+  void startPolling({
+    required bool foreground,
+    void Function(Object)? onError,
+  }) {
     if (_foreground != foreground) {
       _foreground = foreground;
       _clearStatsHistory();
@@ -169,6 +172,7 @@ class ContainerService {
     _schedule(
       foreground ? foregroundInterval : backgroundInterval,
       foreground: foreground,
+      onError: onError,
     );
   }
 
@@ -177,18 +181,27 @@ class ContainerService {
     _pollTimer = null;
   }
 
-  void _schedule(Duration interval, {required bool foreground}) {
+  void _schedule(
+    Duration interval, {
+    required bool foreground,
+    void Function(Object)? onError,
+  }) {
     late final Timer timer;
     timer = Timer(interval, () async {
       if (!identical(_pollTimer, timer)) return;
-      await refresh();
+      try {
+        await refresh();
+      } catch (error) {
+        if (!identical(_pollTimer, timer)) return;
+        onError?.call(error);
+      }
       if (!identical(_pollTimer, timer)) return;
       final targetId = _statsTargetId;
       if (foreground && targetId != null) {
         await _sampleStats(targetId);
       }
       if (identical(_pollTimer, timer)) {
-        _schedule(interval, foreground: foreground);
+        _schedule(interval, foreground: foreground, onError: onError);
       }
     });
     _pollTimer = timer;
@@ -607,33 +620,40 @@ class ContainerService {
     );
   }
 
-  Future<void> start(String id) {
+  Future<void> start(String id, {String? dockerId}) {
     final containerId = _validReference(id);
+    final reference = dockerId == null
+        ? containerId
+        : _validReference(dockerId);
     return _enqueue<void>(
       id: containerId,
       kind: _ContainerWriteKind.start,
       activity: ContainerActivity.starting,
+      parameters: dockerId,
       action: () async {
-        await _bridge.containerStart(containerId);
-        _upsertContainer(containerId, ContainerState.running);
+        await _bridge.containerStart(reference);
+        _updateActionState(containerId, dockerId, ContainerState.running);
       },
     );
   }
 
-  Future<bool> stop(String id, {int timeoutSeconds = 5}) {
+  Future<bool> stop(String id, {int timeoutSeconds = 5, String? dockerId}) {
     final containerId = _validReference(id);
+    final reference = dockerId == null
+        ? containerId
+        : _validReference(dockerId);
     final timeout = _validTimeout(timeoutSeconds);
     return _enqueue<bool>(
       id: containerId,
       kind: _ContainerWriteKind.stop,
       activity: ContainerActivity.stopping,
-      parameters: timeout,
+      parameters: dockerId == null ? timeout : (dockerId, timeout),
       action: () async {
         final stoppedGracefully = await _bridge.containerStop(
-          containerId,
+          reference,
           timeoutSeconds: timeout,
         );
-        _upsertContainer(containerId, ContainerState.stopped);
+        _updateActionState(containerId, dockerId, ContainerState.stopped);
         return stoppedGracefully;
       },
     );
@@ -641,38 +661,48 @@ class ContainerService {
 
   /// Composite stop (five-second grace, then native SIGKILL) followed by
   /// start. It is intentionally not atomic and runs under one resource lock.
-  Future<void> restart(String id, {int timeoutSeconds = 5}) {
+  Future<void> restart(String id, {int timeoutSeconds = 5, String? dockerId}) {
     final containerId = _validReference(id);
+    final reference = dockerId == null
+        ? containerId
+        : _validReference(dockerId);
     final timeout = _validTimeout(timeoutSeconds);
     return _enqueue<void>(
       id: containerId,
       kind: _ContainerWriteKind.restart,
       activity: ContainerActivity.restarting,
-      parameters: timeout,
+      parameters: dockerId == null ? timeout : (dockerId, timeout),
       action: () async {
-        await _bridge.containerStop(containerId, timeoutSeconds: timeout);
-        _upsertContainer(containerId, ContainerState.stopped);
-        await _bridge.containerStart(containerId);
-        _upsertContainer(containerId, ContainerState.running);
+        await _bridge.containerStop(reference, timeoutSeconds: timeout);
+        _updateActionState(containerId, dockerId, ContainerState.stopped);
+        await _bridge.containerStart(reference);
+        _updateActionState(containerId, dockerId, ContainerState.running);
       },
     );
   }
 
-  Future<void> delete(String id, {bool force = false}) {
+  Future<void> delete(String id, {bool force = false, String? dockerId}) {
     final containerId = _validReference(id);
+    final reference = dockerId == null
+        ? containerId
+        : _validReference(dockerId);
     return _enqueue<void>(
       id: containerId,
       kind: _ContainerWriteKind.delete,
       activity: ContainerActivity.deleting,
-      parameters: force,
+      parameters: dockerId == null ? force : (dockerId, force),
       action: () async {
         ContainerSnapshotInfo? current = _containerOrNull(containerId);
-        if (current == null) {
+        if (current == null ||
+            (dockerId != null && current.dockerId != dockerId)) {
           try {
-            current = await inspect(containerId);
+            current = await inspect(reference);
           } on GcmException catch (error) {
             if (error.code == GcmErrorCode.notFound) {
-              _removeContainer(containerId);
+              if (dockerId == null ||
+                  _containerOrNull(containerId)?.dockerId == dockerId) {
+                _removeContainer(containerId);
+              }
               return;
             }
             rethrow;
@@ -689,7 +719,7 @@ class ContainerService {
           );
         }
         try {
-          await _bridge.containerDelete(containerId, force: force);
+          await _bridge.containerDelete(reference, force: force);
         } on BridgeCallException catch (error) {
           final mapped = mapContainerFailure(
             error,
@@ -698,9 +728,18 @@ class ContainerService {
           );
           if (mapped.code != GcmErrorCode.notFound) throw mapped;
         }
-        _removeContainer(containerId);
+        if (dockerId == null ||
+            _containerOrNull(containerId)?.dockerId == dockerId) {
+          _removeContainer(containerId);
+        }
       },
     );
+  }
+
+  void _updateActionState(String id, String? dockerId, ContainerState state) {
+    if (dockerId == null || _containerOrNull(id)?.dockerId == dockerId) {
+      _upsertContainer(id, state);
+    }
   }
 
   /// Removes the exact Docker identity without force or volume removal.

@@ -95,6 +95,7 @@ class _DeleteContainerDialogState extends State<_DeleteContainerDialog> {
     final running = widget.container.state == ContainerState.running;
     return AlertDialog(
       title: const Text('删除容器'),
+      scrollable: true,
       content: SizedBox(
         width: 480,
         child: Column(
@@ -119,6 +120,7 @@ class _DeleteContainerDialogState extends State<_DeleteContainerDialog> {
       ),
       actions: [
         TextButton(
+          autofocus: true,
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),

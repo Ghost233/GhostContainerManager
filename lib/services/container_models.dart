@@ -132,10 +132,36 @@ class ContainerSnapshotInfo {
     return id is String && id.isNotEmpty ? id : null;
   }
 
-  String? get dockerHealth {
+  Map<Object?, Object?>? get dockerState {
     final docker = rawConfiguration['docker'];
     final state = docker is Map ? docker['State'] : null;
-    final health = state is Map ? state['Health'] : null;
+    return state is Map ? state : null;
+  }
+
+  bool get kubernetesManaged =>
+      labels['io.kubernetes.pod.uid']?.isNotEmpty == true ||
+      labels['io.kubernetes.pod.namespace']?.isNotEmpty == true ||
+      labels['io.kubernetes.docker.type']?.isNotEmpty == true;
+
+  String? get failure {
+    final details = dockerState;
+    if (dockerHealth == 'unhealthy' && state == ContainerState.running) {
+      return '健康检查失败';
+    }
+    if (details == null || state != ContainerState.stopped) return null;
+    final error = details['Error'];
+    if (error is String && error.isNotEmpty) return '启动失败：$error';
+    if (details['OOMKilled'] == true) return '内存不足退出';
+    if (details['Status'] == 'dead') return '异常退出';
+    final exitCode = details['ExitCode'];
+    if (details['Status'] == 'exited' && exitCode is num && exitCode != 0) {
+      return '异常退出（$exitCode）';
+    }
+    return null;
+  }
+
+  String? get dockerHealth {
+    final health = dockerState?['Health'];
     final status = health is Map ? health['Status'] : null;
     return status is String && status.isNotEmpty ? status : null;
   }

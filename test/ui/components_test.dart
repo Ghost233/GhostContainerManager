@@ -17,11 +17,57 @@ Widget _wrap(Widget child) {
 }
 
 void main() {
+  testWidgets('明暗选中行的名称、副行和状态达到正文对比度', (tester) async {
+    double contrast(Color a, Color b) {
+      final l1 = a.computeLuminance();
+      final l2 = b.computeLuminance();
+      return l1 >= l2 ? (l1 + 0.05) / (l2 + 0.05) : (l2 + 0.05) / (l1 + 0.05);
+    }
+
+    for (final brightness in Brightness.values) {
+      for (final accent in [const Color(0xFF007AFF), const Color(0xFFFF2D55)]) {
+        final theme = GcmColors.desktopTheme(brightness, accent);
+        await tester.pumpWidget(
+          MaterialApp(
+            key: ValueKey((brightness, accent)),
+            theme: theme,
+            home: const Text('fixture'),
+          ),
+        );
+        final context = tester.element(find.text('fixture'));
+        final scheme = Theme.of(context).colorScheme;
+        final surface = GcmColors.selectedRowSurface(context);
+        for (final (name, color) in [
+          ('名称', scheme.onSurface),
+          ('镜像', GcmColors.textSecondary(context)),
+          for (final state in [
+            'running',
+            'stopped',
+            'starting',
+            'failed',
+            'unknown',
+          ])
+            (state, GcmColors.stateColorOf(context, state)),
+        ]) {
+          expect(
+            contrast(color, surface),
+            greaterThanOrEqualTo(4.5),
+            reason: '$brightness $accent $name',
+          );
+        }
+        expect(
+          contrast(scheme.onPrimary, scheme.primary),
+          greaterThanOrEqualTo(4.5),
+        );
+      }
+    }
+  });
+
   group('GcmColors', () {
     test('状态色语义映射运行/停止/合成/失败/未知', () {
-      expect(GcmColors.stateRunning, const Color(0xFF1D7A34));
-      expect(GcmColors.stateTransition, const Color(0xFF8A6D00));
-      // stopped/unknown 走 outline 语义，由 context 解析；此处验证映射函数存在。
+      expect(GcmColors.stateRunning, const Color(0xFF196E2E));
+      expect(GcmColors.stateTransition, const Color(0xFF7A5F00));
+      // stopped/unknown 走次级文本语义，由 context 解析；此处验证映射函数存在。
       expect(GcmColors.stateColor('running'), GcmColors.stateRunning);
       expect(GcmColors.stateColor('stopping'), GcmColors.stateTransition);
       expect(GcmColors.stateColor('failed'), isNot(GcmColors.stateRunning));

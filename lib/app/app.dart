@@ -29,6 +29,8 @@ import '../services/network_service.dart';
 import '../services/project_service.dart';
 import '../services/registry_service.dart';
 import '../services/system_service.dart';
+import '../ui/colors.dart';
+import '../ui/desktop_layout.dart';
 import 'app_shell.dart';
 import 'menu_bar_controller.dart';
 
@@ -62,6 +64,7 @@ class GhostContainerManagerApp extends StatefulWidget {
 
 class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
   late final SystemService _systemService;
+  late final DesktopLayout _layout;
   late final ContainerService _containerService;
   late final ImageService _imageService;
   AppLifecycleListener? _auditLifecycle;
@@ -83,6 +86,8 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
   @override
   void initState() {
     super.initState();
+    _layout = DesktopLayout();
+    unawaited(_layout.restore());
     final bridge = widget.bridge ?? DockerContainerBridge();
     _systemService = SystemService(bridge: bridge);
     _containerService = ContainerService(bridge: bridge);
@@ -176,6 +181,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
     _auditLifecycle?.dispose();
     _imageService.deletionAudit?.stopMaintenance();
     _menuBar.dispose();
+    _layout.dispose();
     // 先断开 MacLauncher（取消在飞日志、关闭 SDK），再停容器服务。
     unawaited(_launcher?.dispose());
     unawaited(_containerService.dispose());
@@ -185,10 +191,16 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Ghost Container Manager',
-      theme: ThemeData(colorSchemeSeed: Colors.blue, useMaterial3: true),
-      home: ListenableBuilder(
+    return ValueListenableBuilder<Color?>(
+      valueListenable: _layout.accent,
+      builder: (context, accent, home) => MaterialApp(
+        title: 'Ghost Container Manager',
+        theme: GcmColors.desktopTheme(Brightness.light, accent),
+        darkTheme: GcmColors.desktopTheme(Brightness.dark, accent),
+        debugShowCheckedModeBanner: false,
+        home: home,
+      ),
+      child: ListenableBuilder(
         listenable: _readiness,
         builder: (context, _) {
           final readiness = _readiness.readiness;
@@ -231,6 +243,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
                 compose: _composeService,
                 projects: _projectService,
                 kubernetes: _kubernetesService,
+                layout: _layout,
                 initialIndex: kSidebarItems.indexOf(startPage),
               );
             },

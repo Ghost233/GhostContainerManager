@@ -10,22 +10,24 @@ import '../features/images/images_page.dart';
 import '../features/kubernetes/kubernetes_page.dart';
 import '../features/mounts/mounts_page.dart';
 import '../features/networks/networks_page.dart';
+import '../features/projects/directory_cleanup_preview_dialog.dart';
 import '../features/projects/projects_page.dart';
 import '../features/settings/mcp_settings_controller.dart';
 import '../features/settings/settings_page.dart';
 import '../features/system/readiness_controller.dart';
 import '../features/system/runtime_page.dart';
-import '../../services/compose_service.dart';
-import '../../services/container_models.dart';
-import '../../services/container_service.dart';
-import '../../services/image_service.dart';
+import '../services/compose_service.dart';
+import '../services/container_models.dart';
+import '../services/container_service.dart';
+import '../services/image_service.dart';
 import '../services/kubernetes_service.dart';
-import '../../services/mount_service.dart';
-import '../../services/network_service.dart';
-import '../../services/project_service.dart';
-import '../../services/system_service.dart';
+import '../services/mount_service.dart';
+import '../services/network_service.dart';
+import '../services/project_service.dart';
+import '../services/system_service.dart';
 import '../ui/colors.dart';
 import '../ui/components.dart';
+import '../ui/desktop_layout.dart';
 import '../ui/motion.dart';
 import 'menu_bar_controller.dart';
 import 'placeholders.dart';
@@ -58,6 +60,7 @@ class AppShell extends StatefulWidget {
     required this.projects,
     required this.kubernetes,
     this.initialIndex = 0,
+    this.layout,
   });
 
   final ReadinessController readiness;
@@ -83,6 +86,7 @@ class AppShell extends StatefulWidget {
 
   /// 初始选中项（跳过引导进入设置时使用 kSidebarItems.indexOf('设置')）。
   final int initialIndex;
+  final DesktopLayout? layout;
 
   @override
   State<AppShell> createState() => _AppShellState();
@@ -90,6 +94,7 @@ class AppShell extends StatefulWidget {
 
 class _AppShellState extends State<AppShell> {
   late int _selected = widget.initialIndex;
+  late final DesktopLayout _layout = widget.layout ?? DesktopLayout();
   late final StreamSubscription<String> _navigationSubscription;
 
   @override
@@ -106,96 +111,213 @@ class _AppShellState extends State<AppShell> {
     }
   }
 
-  /// 侧栏项（带可选计数徽章）。
-  Widget _sidebarItem(int index, {int? badge}) {
-    return ListTile(
-      title: Text(kSidebarItems[index]),
-      dense: true,
-      selected: index == _selected,
-      trailing: badge == null ? null : CountBadge(count: badge),
-      onTap: () => setState(() => _selected = index),
+  static const _groups = {
+    '工作区': [1],
+    'Docker': [0, 2, 3, 4, 5],
+    'Kubernetes 工作区': [9],
+    '系统': [6, 8, 7],
+  };
+  static const _icons = [
+    Icons.inventory_2_outlined,
+    Icons.folder_outlined,
+    Icons.widgets_outlined,
+    Icons.layers_outlined,
+    Icons.storage_outlined,
+    Icons.hub_outlined,
+    Icons.memory_outlined,
+    Icons.settings_outlined,
+    Icons.cable_outlined,
+    Icons.account_tree_outlined,
+  ];
+
+  Widget _sidebarItem(
+    BuildContext context,
+    int index,
+    bool compact,
+    int running,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    final selected = index == _selected;
+    final page = kSidebarItems[index];
+    final label = switch (page) {
+      '项目' => '管理目录',
+      '挂载' => '数据卷与挂载',
+      _ => page,
+    };
+    final iconColor = switch (index) {
+      1 || 2 || 9 => scheme.tertiary,
+      6 || 7 || 8 => scheme.onSurfaceVariant,
+      _ => scheme.primary,
+    };
+    final icon = Icon(
+      _icons[index],
+      size: 16,
+      color: selected ? scheme.onPrimary : iconColor,
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      child: Material(
+        color: selected ? scheme.primary : Colors.transparent,
+        borderRadius: BorderRadius.circular(7),
+        child: Semantics(
+          selected: selected,
+          child: compact
+              ? IconButton(
+                  tooltip: label,
+                  onPressed: () => _handleNavigation(page),
+                  icon: icon,
+                )
+              : ListTile(
+                  dense: true,
+                  selected: selected,
+                  selectedColor: scheme.onPrimary,
+                  minTileHeight: 32,
+                  minVerticalPadding: 4,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                  visualDensity: VisualDensity.compact,
+                  horizontalTitleGap: 8,
+                  leading: icon,
+                  title: Tooltip(
+                    message: label,
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  trailing: index == 0 && running > 0
+                      ? CountBadge(count: running)
+                      : null,
+                  onTap: () => _handleNavigation(page),
+                ),
+        ),
+      ),
     );
   }
 
-  @override
-  void dispose() {
-    unawaited(_navigationSubscription.cancel());
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: Row(
+  Widget _sidebar(BuildContext context, bool compact, bool forcedCompact) {
+    return Material(
+      color: GcmColors.surfaceSidebar(context),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SizedBox(
-            width: 224,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                border: Border(
-                  right: BorderSide(color: Theme.of(context).dividerColor),
+          Align(
+            alignment: compact ? Alignment.center : Alignment.centerRight,
+            child: PopupMenuButton<String>(
+              tooltip: '窗口布局',
+              icon: const Icon(Icons.view_sidebar_outlined, size: 18),
+              onSelected: (action) {
+                if (action == 'reset') {
+                  _layout.reset();
+                } else {
+                  _layout.setSidebarCollapsed(!compact);
+                }
+              },
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  enabled: !forcedCompact,
+                  value: 'sidebar',
+                  child: Text(compact ? '展开侧栏' : '折叠侧栏'),
                 ),
-              ),
-              child: Material(
-                color: GcmColors.surfaceSidebar(context),
-                child: StreamBuilder<List<ContainerSnapshotInfo>>(
-                  stream: widget.containers.snapshots,
-                  builder: (context, snapshot) {
-                    final runningCount = (snapshot.data ?? const [])
-                        .where((c) => c.state == ContainerState.running)
-                        .length;
-                    return ListView(
-                      children: [
-                        const SidebarSection(title: '工作'),
-                        _sidebarItem(0, badge: runningCount),
-                        _sidebarItem(1),
-                        _sidebarItem(2),
-                        _sidebarItem(9),
-                        const SidebarSection(title: '资源'),
-                        _sidebarItem(3),
-                        _sidebarItem(4),
-                        _sidebarItem(5),
-                        const SidebarSection(title: '系统'),
-                        _sidebarItem(6),
-                        _sidebarItem(7),
-                        _sidebarItem(8),
-                      ],
-                    );
-                  },
-                ),
-              ),
+                const PopupMenuItem(value: 'reset', child: Text('恢复默认布局')),
+              ],
             ),
           ),
           Expanded(
-            child: ListenableBuilder(
-              listenable: widget.readiness,
-              builder: (context, _) {
-                return Column(
+            child: StreamBuilder<List<ContainerSnapshotInfo>>(
+              stream: widget.containers.snapshots,
+              initialData: widget.containers.currentContainers,
+              builder: (context, snapshot) {
+                final running = (snapshot.data ?? const [])
+                    .where((c) => c.state == ContainerState.running)
+                    .length;
+                return ListView(
                   children: [
-                    if (_showDegradedBanner)
-                      _DegradedBanner(
-                        controller: widget.readiness,
-                        onOpenRuntime: () => setState(
-                          () => _selected = kSidebarItems.indexOf('运行时'),
-                        ),
-                      ),
-                    Expanded(
-                      child: AnimatedSwitcher(
-                        duration: GcmMotion.pageSwitchDuration,
-                        switchInCurve: GcmMotion.pageSwitchCurve,
-                        switchOutCurve: GcmMotion.pageSwitchCurve,
-                        child: KeyedSubtree(
-                          key: ValueKey(kSidebarItems[_selected]),
-                          child: _page(context),
-                        ),
-                      ),
-                    ),
+                    for (final group in _groups.entries) ...[
+                      if (compact)
+                        const Divider(indent: 10, endIndent: 10)
+                      else
+                        SidebarSection(title: group.key),
+                      for (final index in group.value)
+                        _sidebarItem(context, index, compact, running),
+                    ],
                   ],
                 );
               },
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    unawaited(_navigationSubscription.cancel());
+    if (widget.layout == null) _layout.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: ListenableBuilder(
+        listenable: _layout,
+        builder: (context, _) => LayoutBuilder(
+          builder: (context, constraints) {
+            final narrow = constraints.maxWidth < 720;
+            final compact = narrow || _layout.sidebarCollapsed;
+            return Row(
+              children: [
+                SizedBox(
+                  key: const Key('navigation-pane'),
+                  width: compact ? 56 : _layout.sidebarWidth,
+                  child: _sidebar(context, compact, narrow),
+                ),
+                if (compact)
+                  const VerticalDivider(width: 1)
+                else
+                  PaneDivider(
+                    key: const Key('navigation-divider'),
+                    label: '调整侧栏宽度',
+                    onResize: (delta) =>
+                        _layout.setSidebarWidth(_layout.sidebarWidth + delta),
+                  ),
+                Expanded(
+                  child: ListenableBuilder(
+                    listenable: widget.readiness,
+                    builder: (context, _) {
+                      return Column(
+                        children: [
+                          if (_showDegradedBanner)
+                            _DegradedBanner(
+                              controller: widget.readiness,
+                              onOpenRuntime: () => setState(
+                                () => _selected = kSidebarItems.indexOf('运行时'),
+                              ),
+                            ),
+                          Expanded(
+                            child: AnimatedSwitcher(
+                              duration: MediaQuery.disableAnimationsOf(context)
+                                  ? Duration.zero
+                                  : GcmMotion.pageSwitchDuration,
+                              switchInCurve: GcmMotion.pageSwitchCurve,
+                              switchOutCurve: GcmMotion.pageSwitchCurve,
+                              child: KeyedSubtree(
+                                key: ValueKey(kSidebarItems[_selected]),
+                                child: _page(context),
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -212,6 +334,22 @@ class _AppShellState extends State<AppShell> {
       case '容器':
         return ContainersPage(
           service: widget.containers,
+          layout: _layout,
+          directoryRegistry: widget.projects.directoryRegistry,
+          onOpenKubernetes: () => _handleNavigation('Kubernetes'),
+          onOpenCompose: () => _handleNavigation('Compose 项目'),
+          onOpenProtection: (directory) {
+            unawaited(
+              showDialog<void>(
+                context: context,
+                builder: (_) => DirectoryCleanupPreviewDialog(
+                  service: widget.projects,
+                  kubernetes: widget.kubernetes,
+                  initialDirectory: directory,
+                ),
+              ),
+            );
+          },
           controller: widget.readiness,
           onOpenRuntime: () =>
               setState(() => _selected = kSidebarItems.indexOf('运行时')),

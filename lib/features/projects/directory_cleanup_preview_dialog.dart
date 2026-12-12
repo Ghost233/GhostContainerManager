@@ -14,11 +14,13 @@ class DirectoryCleanupPreviewDialog extends StatefulWidget {
     required this.service,
     this.kubernetes,
     this.selectDirectory,
+    this.initialDirectory,
   });
 
   final ProjectService service;
   final KubernetesService? kubernetes;
   final Future<String?> Function()? selectDirectory;
+  final String? initialDirectory;
 
   @override
   State<DirectoryCleanupPreviewDialog> createState() =>
@@ -47,6 +49,7 @@ class _DirectoryCleanupPreviewDialogState
   @override
   void initState() {
     super.initState();
+    _path = widget.initialDirectory;
     unawaited(_loadRegisteredDirectories());
   }
 

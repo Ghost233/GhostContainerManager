@@ -1,6 +1,6 @@
 # Ghost Container Manager 设计基线
 
-版本：2026-10-24（P0–P3 与走查修复，issue #26）。适用范围：全部 9 页与 `lib/ui/` 共享组件。
+版本：2026-12-12（容器浏览与桌面布局，issue #117）。适用范围：全应用导航、容器页与 `lib/ui/` 共享组件。
 本文是本项目的**单一设计事实来源**：语义色、间距、字体、组件与页面模板在此定义，
 页面实现引用而非各自重定义。通用 macOS 原则见
 `~/.agents/skills/macos-ui-standards/references/standard.md`；本文只记录**项目自定度量**
@@ -25,14 +25,14 @@ Apple 原则要求「成功/警示/错误/未知分别呈现」「颜色配文�
 
 | token | 用途 | 浅色（项目值） | 深色（项目值） | 映射的 Apple 语义 |
 | --- | --- | --- | --- | --- |
-| `stateRunning` | 容器/运行时运行中 | `#1D7A34` | `#30D158` | 成功（systemGreen 系） |
-| `stateStopped` | 已停止/已退出 | 次级文本灰（`outline`） | 同左 | secondary label |
-| `stateTransition` | starting/stopping/deleting 等合成态 | `#8A6D00` | `#FFD60A` | 警示（systemYellow 系） |
+| `stateRunning` | 容器/运行时运行中 | `#196E2E` | `#30D158` | 成功（systemGreen 系） |
+| `stateStopped` | 已停止/已退出 | 次级文本灰（`onSurfaceVariant`） | 同左 | secondary label |
+| `stateTransition` | starting/stopping/deleting 等合成态 | `#7A5F00` | `#FFD60A` | 警示（systemYellow 系） |
 | `stateFailed` | 失败/错误 | `colorScheme.error` | 同左 | 错误（systemRed 系） |
-| `stateUnknown` | 未知/未上报 | `outline` | 同左 | secondary label |
+| `stateUnknown` | 未知/未上报 | `onSurfaceVariant` | 同左 | secondary label |
 | `destructive` | 删除/回收等破坏性操作按钮 | `colorScheme.error` | 同左 | 错误色 |
-| `success` | 构建成功、操作完成 | `#1D7A34` | `#30D158` | 成功 |
-| `textSecondary` | 辅助信息、label、时间 | `colorScheme.outline` | 同左 | secondary label |
+| `success` | 构建成功、操作完成 | `#196E2E` | `#30D158` | 成功 |
+| `textSecondary` | 辅助信息、label、时间 | `onSurfaceVariant` | 同左 | secondary label |
 | `surfaceCard` | 卡片/详情面板背景 | `surfaceContainerLowest` | 同左 | 内容层材质 |
 | `surfaceSidebar` | 侧栏背景 | `surfaceContainerLow` | 同左 | 导航层材质 |
 
@@ -58,7 +58,7 @@ Apple 原则要求「成功/警示/错误/未知分别呈现」「颜色配文�
 | `headerHeight` | 32 | 表头 |
 | `rowHeightSingle` | ≥40 | 单行数据行 |
 | `rowHeightDouble` | ≥56 | 双行数据行 |
-| `sidebarWidth` | 224 | 侧栏宽（可调 200–280） |
+| `sidebarWidth` | 192 | 展开宽度可调 160–280，图标模式宽 56 |
 | `dialogWidth` | 480 | 对话框 |
 
 留白按 4 的倍数组织；区域间距 > 行内间距；同级内容对齐。
@@ -123,24 +123,30 @@ P0 交付的共享组件，API 小而稳（P1 详情页重做复用）：
   通用卡内再分外观/行为，MCP 卡内放开关、端口与运行端点。运行端点使用
   `CopyValue`，最近调用简表使用 32 高行，工具名用等宽字体，耗时用
   `textSecondary`，成败色分别取 `success`/`stateFailed`。
-- 容器列表使用双行（`rowHeightDouble` ≥56，实现默认 64）：主行为名称与可选
-  「本应用创建」标记，次行为「镜像 · 端口」；次行用等宽字体、`bodySmall` 与
+- 容器列表使用双行（`rowHeightDouble` ≥56，实现默认 56）：主行为名称与可选
+  「本应用创建」标记，次行为「镜像名称 · 对外端口」；次行用等宽字体、`bodySmall` 与
   `textSecondary`，省略时 tooltip 保留全文。
 - 状态列使用共享 `StateDot` 与文字标签；原生/合成状态分别映射到同一
-  `stateColorOf`，不得用主色代替运行/过渡状态。选中背景取
-  `colorScheme.secondaryContainer`（透明叠加），同时保留 hover/pressed 的语义反馈。
+  `stateColorOf`，不得用主色代替运行/过渡状态。选中行使用不透明语义背景和强调色边标，同时保留 hover/pressed 的语义反馈。
 
 ### 容器三栏与统计时间轴（走查修复）
 
-- 容器页保持「侧栏｜340 宽列表｜详情」三栏，选中容器只替换右侧详情，不替换整页；
-  未选中显示详情空态，再点同一行取消选择。列表紧凑工具栏保留搜索、新建、刷新与计数，
-  窄列隐藏运行时长和表头操作文字，但保留行操作菜单。
+- 容器列表默认宽 340 pt。拖动分隔线调宽度，也可聚焦分隔线用左右方向键调整。
+  布局偏好由 macOS 本应用记忆，容器列表的宽度单独保存。侧栏菜单可收起侧栏或恢复默认布局。
+- 窗口宽度低于 720 pt 时使用图标侧栏。内容宽度低于 690 pt 时逐级打开列表和详情。
+  宽窗保持列表和详情同时可见。返回后焦点回到搜索入口或仍打开的搜索框。
+- 搜索按钮或 Command-F 打开搜索。按容器名称、原生 ID、镜像、Compose 项目及目录匹配，
+  展开命中项的上级。按运行环境分组时，运行项优先，停止区默认折叠；异常行仍可见，
+  收起的分组保留异常计数。原始容器视图使用同一批资源及保护约束。
+- 行尾启停针对具体容器，删除沿用显式确认，取消为默认焦点。由 Kubernetes 管理的容器
+  进入 Kubernetes 管理入口。容器详情按概览、统计、日志、终端分段，按能力展示，
+  概览使用轻分隔线区分各区块，Compose 工作目录和已登记的管理目录分别标注。
 - 统计图 x 轴使用样本 Unix 毫秒时间戳，窗口统一为 `[now - window, now]`。5m/15m
   都固定显示完整窗口，不随样本数量缩放；X 轴刻度分别每 2m/5m，格式为 `HH:mm`。
 - 采样空段超过 6 秒（3 × 默认 2 秒）时拆成独立 `LineChartBarData`，不得跨空段连线；
   单点段不伪装成趋势线，所有段不足两点时显示「数据不足」。
 
-### 操作反馈与动效（P3）
+### 操作反馈与动效
 
 - 容器/镜像行与详情操作按钮在异步写操作期间显示 16×16、strokeWidth 2 的
   `GcmInlineSpinner`，同时禁用同一操作入口，防止重复提交；容器状态继续由
@@ -158,14 +164,14 @@ P0 交付的共享组件，API 小而稳（P1 详情页重做复用）：
 
 ## 7. 侧栏信息架构（P0 分组）
 
-224 宽侧栏按职责分三组，计数徽章显示活跃数：
+侧栏按职责分四组。选中项使用从系统强调色生成的语义色，浅色和深色跟随系统。
 
-- **工作**：容器（运行中数徽章）、项目、Compose 项目
-- **资源**：镜像、挂载、网络
-- **系统**：运行时、设置、MCP
+- **工作区**：管理目录
+- **Docker**：容器（运行数徽章）、Compose 项目、镜像、数据卷与挂载、网络
+- **Kubernetes**：现有工作区和原生资源入口
+- **系统**：运行时、MCP、设置
 
-分组标题用 `SidebarSection`，徽章用 `CountBadge`。MCP 当前是设置页内区块，
-侧栏项保留入口（选中即跳设置页）。
+MCP 入口通往现有设置页。资源回收和测试记录的新页面由对应工单接入。
 
 ---
 
@@ -181,7 +187,7 @@ P0 交付的共享组件，API 小而稳（P1 详情页重做复用）：
 | G4 | 侧栏 | 9 项平铺无分组、无计数徽章 | 分组 + 徽章（§7） | P0 |
 | G5 | 容器/项目 | 状态点色值散落各页，无统一 `StateDot` 语义 | 语义色 §2 | P0 |
 | G6 | 镜像/设置 | 破坏性按钮色不统一（`error` vs `errorContainer`） | destructive token | P1 |
-| G7 | 各页 | 辅助信息字号/颜色不统一（`outline` 用对但字号 10/11/12 混用） | 字体角色 §4 | P1 |
+| G7 | 各页 | 辅助信息字号/颜色不统一（`onSurfaceVariant` 用对但字号 10/11/12 混用） | 字体角色 §4 | P1 |
 | G8 | 详情 | 配置/环境变量无明文/打码区分，敏感值裸显 | MaskedValue | P1 |
 | G9 | 日志面板 | 无自动跟随滚动、无状态色标题 | 日志面板模板 | P1 |
 | G10 | 空态 | 部分页空态无直接操作按钮 | 空态给直接操作 | P1 |
