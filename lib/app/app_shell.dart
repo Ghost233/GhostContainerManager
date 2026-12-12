@@ -363,7 +363,11 @@ class _AppShellState extends State<AppShell> {
               setState(() => _selected = kSidebarItems.indexOf('运行时')),
         );
       case 'Kubernetes':
-        return KubernetesPage(service: widget.kubernetes);
+        return KubernetesPage(
+          service: widget.kubernetes,
+          containers: widget.containers,
+          layout: _layout,
+        );
       case 'Compose 项目':
         return ComposePage(
           service: widget.compose,

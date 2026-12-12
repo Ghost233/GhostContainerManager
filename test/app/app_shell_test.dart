@@ -359,13 +359,15 @@ void main() {
     await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
     await tester.tap(find.text('Kubernetes'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('全部资源'));
+    await _openAllKubernetesResources(tester);
     await tester.pumpAndSettle();
 
-    final inventory = find.descendant(
-      of: find.byKey(const ValueKey('kubernetes-inventory-list')),
-      matching: find.byType(Scrollable),
-    );
+    final inventory = find
+        .descendant(
+          of: find.byKey(const ValueKey('kubernetes-inventory-list')),
+          matching: find.byType(Scrollable),
+        )
+        .first;
     for (final (name, status) in [
       ('project-web', '就绪'),
       ('project-worker', '未就绪'),
@@ -436,18 +438,20 @@ void main() {
       expect(dialog, findsNothing);
       expect(service.namespaceReads, 2);
       final row = find.widgetWithText(ListTile, 'workspace-project');
-      final inventory = find.descendant(
-        of: find.byType(ListView),
-        matching: find.byType(Scrollable),
-      );
-      await tester.scrollUntilVisible(row, 150, scrollable: inventory.last);
+      final inventory = find
+          .descendant(
+            of: find.byKey(const Key('kubernetes-inventory-list')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(row, 150, scrollable: inventory);
       expect(tester.widget<ListTile>(row).selected, isTrue);
-      await tester.tap(find.text('全部资源'));
+      await _openAllKubernetesResources(tester);
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
         find.text('project-web'),
         150,
-        scrollable: inventory.last,
+        scrollable: inventory,
       );
       expect(find.text('project-web'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -591,12 +595,14 @@ void main() {
       );
       expect(find.text('公共区'), findsOneWidget);
       expect(find.text('未关联'), findsOneWidget);
-      await tester.tap(find.text('全部资源'));
+      await _openAllKubernetesResources(tester);
       await tester.pumpAndSettle();
-      final scroll = find.descendant(
-        of: find.byKey(const ValueKey('kubernetes-inventory-list')),
-        matching: find.byType(Scrollable),
-      );
+      final scroll = find
+          .descendant(
+            of: find.byKey(const ValueKey('kubernetes-inventory-list')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
       await tester.scrollUntilVisible(
         find.byKey(const ValueKey('resource-web-pod-uid')),
         120,
@@ -608,8 +614,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('ReplicaSet web-rs'), findsOneWidget);
       expect(find.text('web-pod-uid'), findsOneWidget);
-      await tester.tap(find.text('返回资源列表'));
-      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('kubernetes-inventory-list')),
+        findsOneWidget,
+      );
       final beforeRefresh = fixture.closes;
       await tester.tap(find.byTooltip('刷新'));
       await tester.pumpAndSettle();
@@ -635,10 +643,12 @@ void main() {
       await tester.tap(find.text('Kubernetes'));
       await tester.pumpAndSettle();
       expect(find.text('Docker 端点不可达，请检查 context 或引擎状态'), findsNothing);
-      final inventory = find.descendant(
-        of: find.byKey(const ValueKey('kubernetes-inventory-list')),
-        matching: find.byType(Scrollable),
-      );
+      final inventory = find
+          .descendant(
+            of: find.byKey(const ValueKey('kubernetes-inventory-list')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
       await tester.scrollUntilVisible(
         find.byKey(const ValueKey('namespace-workspace-uid')),
         100,
@@ -908,4 +918,22 @@ void main() {
     expect(find.text('Kubernetes 工作区'), findsOneWidget);
     expect(find.text('系统'), findsOneWidget);
   });
+}
+
+Future<void> _openAllKubernetesResources(WidgetTester tester) async {
+  final inventory = find
+      .descendant(
+        of: find.byKey(const Key('kubernetes-inventory-list')),
+        matching: find.byType(Scrollable),
+      )
+      .first;
+  tester.state<ScrollableState>(inventory).position.jumpTo(0);
+  await tester.pumpAndSettle();
+  final views = find.byKey(const Key('kubernetes-view-picker'));
+  if (views.evaluate().isNotEmpty) {
+    await tester.ensureVisible(views);
+    await tester.tap(views);
+    await tester.pumpAndSettle();
+  }
+  await tester.tap(find.text('全部资源').hitTestable());
 }

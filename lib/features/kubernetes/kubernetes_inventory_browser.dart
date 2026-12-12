@@ -1,11 +1,15 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../../services/container_models.dart';
 import '../../services/kubernetes_service.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
+import '../../ui/desktop_layout.dart';
 import '../../ui/text.dart';
+import 'kubernetes_inventory_container.dart';
 
-enum _ResourceView { pods, services, all }
+enum _ResourceView { tree, services, all, containers }
 
 /// Read-only inventory grouped by the verified namespace identity.
 class KubernetesInventoryBrowser extends StatefulWidget {
@@ -17,6 +21,11 @@ class KubernetesInventoryBrowser extends StatefulWidget {
     required this.errors,
     required this.selectedNamespace,
     required this.onSelectNamespace,
+    this.layout,
+    this.targetId,
+    this.runtime = const [],
+    this.runtimeError,
+    this.onOpenTestRecord,
   });
 
   final List<KubernetesNamespace> namespaces;
@@ -24,7 +33,12 @@ class KubernetesInventoryBrowser extends StatefulWidget {
   final Set<String> pending;
   final Map<String, String> errors;
   final KubernetesNamespace? selectedNamespace;
-  final ValueChanged<KubernetesNamespace> onSelectNamespace;
+  final ValueChanged<KubernetesNamespace?> onSelectNamespace;
+  final DesktopLayout? layout;
+  final String? targetId;
+  final List<ContainerSnapshotInfo> runtime;
+  final String? runtimeError;
+  final void Function(String workspace, String runId)? onOpenTestRecord;
 
   @override
   State<KubernetesInventoryBrowser> createState() =>
@@ -32,315 +46,636 @@ class KubernetesInventoryBrowser extends StatefulWidget {
 }
 
 typedef _InventoryRow = ({
-  KubernetesNamespace namespace,
+  KubernetesNamespace? namespace,
   KubernetesResource? resource,
+  KubernetesInventoryContainer? container,
   int depth,
+  bool? expanded,
+  int problems,
 });
+
+Object _identity(_InventoryRow row) =>
+    (row.namespace?.uid, row.resource?.uid, row.container?.key);
+
+class _ResourceBranch {
+  _ResourceBranch(this.resource, this.containers);
+
+  final KubernetesResource resource;
+  final List<KubernetesInventoryContainer> containers;
+  final children = <_ResourceBranch>[];
+
+  late final int problems = _problemCount(
+    children.fold(
+      containers.where((entry) => entry.abnormal && !entry.historical).length,
+      (count, child) => count + child.problems,
+    ),
+    _problem(resource),
+  );
+}
+
+int _problemCount(int descendants, bool own) =>
+    descendants == 0 && own ? 1 : descendants;
+
+bool _problem(KubernetesResource item) =>
+    !item.terminating &&
+    (item.phase == 'Failed' ||
+        item.phase == 'Unknown' ||
+        item.phase == 'Running' && item.ready == false ||
+        item.kind == KubernetesKind.deployment && item.ready == false ||
+        item.phase != 'Succeeded' &&
+            item.reason != null &&
+            item.reason != 'ContainerCreating' &&
+            item.reason != 'PodInitializing');
 
 class _KubernetesInventoryBrowserState
     extends State<KubernetesInventoryBrowser> {
-  _ResourceView _view = _ResourceView.pods;
+  _ResourceView _view = _ResourceView.tree;
   String _query = '';
-  final Set<String> _collapsed = {};
+  final Set<String> _disclosure = {};
   final Set<String> _collapsedSearchResults = {};
-  String? _selectedNamespaceUid;
-  String? _selectedResourceUid;
+  final _searchFocus = FocusNode();
+  Object? _selected;
+  bool _showNamespaceDetails = false;
 
-  Set<String> get _collapsedNamespaces =>
-      _query.isEmpty ? _collapsed : _collapsedSearchResults;
+  @override
+  void dispose() {
+    _searchFocus.dispose();
+    super.dispose();
+  }
+
+  String get _scope => widget.targetId ?? '';
+
+  Set<String> get _savedDisclosure =>
+      widget.layout?.kubernetesDisclosure(_scope) ?? _disclosure;
+
+  bool _expanded(String key, {bool initially = true}) => _query.isEmpty
+      ? initially != _savedDisclosure.contains(key)
+      : !_collapsedSearchResults.contains(key);
+
+  void _toggle(String key) {
+    final states = _query.isEmpty
+        ? {..._savedDisclosure}
+        : _collapsedSearchResults;
+    if (!states.add(key)) states.remove(key);
+    if (_query.isNotEmpty) return;
+    _disclosure
+      ..clear()
+      ..addAll(states);
+    widget.layout?.setKubernetesDisclosure(_scope, states);
+  }
+
+  String _resourceKey(
+    KubernetesNamespace namespace,
+    KubernetesResource resource,
+  ) => 'resource/${namespace.uid}/${resource.uid}';
 
   bool _visible(KubernetesResource resource) => switch (_view) {
-    _ResourceView.pods => resource.kind == KubernetesKind.pod,
+    _ResourceView.tree => resource.kind != KubernetesKind.service,
     _ResourceView.services => resource.kind == KubernetesKind.service,
     _ResourceView.all => true,
+    _ResourceView.containers => resource.kind == KubernetesKind.pod,
   };
 
-  List<(KubernetesResource, int)> _hierarchy(
+  List<_ResourceBranch> _hierarchy(
+    KubernetesNamespace namespace,
     List<KubernetesResource> resources,
+    Map<String, List<ContainerSnapshotInfo>> runtimeByUid,
   ) {
-    if (_view != _ResourceView.all) {
-      return [for (final item in resources.where(_visible)) (item, 0)];
+    final nodes = <String, _ResourceBranch>{};
+    for (final item in resources.where(_visible)) {
+      nodes.putIfAbsent(
+        item.uid,
+        () => _ResourceBranch(
+          item,
+          item.kind != KubernetesKind.pod
+              ? const []
+              : podInventoryContainers(item, [
+                  for (final instance in runtimeByUid[item.uid] ?? const [])
+                    if (matchesKubernetesPod(instance, namespace, item))
+                      instance,
+                ]),
+        ),
+      );
     }
-    final byUid = {for (final item in resources) item.uid: item};
-    final children = <String, List<KubernetesResource>>{};
-    final roots = <KubernetesResource>[];
-    for (final item in resources) {
-      final parent = item.owners.where((owner) {
-        final candidate = byUid[owner.uid];
-        return owner.controller &&
-            candidate != null &&
-            candidate.name == owner.name &&
-            candidate.kind.label == owner.kind;
-      }).firstOrNull;
-      if (parent == null) {
-        roots.add(item);
+    if (_view == _ResourceView.all || _view == _ResourceView.containers) {
+      return nodes.values.toList();
+    }
+    final parents = <String, String>{};
+    final roots = <_ResourceBranch>[];
+    for (final node in nodes.values) {
+      final item = node.resource;
+      final controller = item.owners
+          .where((owner) => owner.controller)
+          .singleOrNull;
+      final candidate = nodes[controller?.uid]?.resource;
+      final owner =
+          controller != null &&
+              candidate != null &&
+              controller.apiVersion ==
+                  candidate.kind.apiPath.split('/').skip(2).join('/') &&
+              controller.name == candidate.name &&
+              controller.kind == candidate.kind.label
+          ? controller
+          : null;
+      var ancestor = owner?.uid;
+      while (ancestor != null && ancestor != item.uid) {
+        ancestor = parents[ancestor];
+      }
+      if (owner == null || ancestor != null) {
+        roots.add(node);
       } else {
-        children.putIfAbsent(parent.uid, () => []).add(item);
+        parents[item.uid] = owner.uid;
+        nodes[owner.uid]!.children.add(node);
       }
     }
-    final ordered = <(KubernetesResource, int)>[];
-    final visited = <String>{};
-    void append(KubernetesResource item, int depth) {
-      if (!visited.add(item.uid)) return;
-      ordered.add((item, depth));
-      for (final child in children[item.uid] ?? const <KubernetesResource>[]) {
-        append(child, depth + 1);
-      }
-    }
-
-    for (final item in [...roots, ...resources]) {
-      append(item, 0);
-    }
-    return ordered;
+    return roots;
   }
 
   List<_InventoryRow> _rows() {
-    final query = _query;
     final rows = <_InventoryRow>[];
+    final runtimeByUid = <String, List<ContainerSnapshotInfo>>{};
+    final unmatched = <String, ContainerSnapshotInfo>{};
+    for (final instance in widget.runtime.where(
+      (item) => item.kubernetesManaged,
+    )) {
+      unmatched[instance.dockerId ?? instance.id] = instance;
+      if (instance.labels['io.kubernetes.pod.uid'] case final uid?) {
+        runtimeByUid.putIfAbsent(uid, () => []).add(instance);
+      }
+    }
+    bool matches(String value) => value.toLowerCase().contains(_query);
+    bool containerMatches(KubernetesInventoryContainer item) =>
+        matches(item.name) ||
+        matches(item.kind) ||
+        matches(item.id ?? '') ||
+        matches(item.status);
+
     for (final namespace in widget.namespaces) {
-      final matchesNamespace = namespace.name.toLowerCase().contains(query);
-      final matches = _hierarchy(widget.resources[namespace.uid] ?? const [])
-          .where(
-            (row) =>
-                matchesNamespace ||
-                row.$1.name.toLowerCase().contains(query) ||
-                row.$1.kind.label.toLowerCase().contains(query),
-          )
-          .toList();
-      if (query.isNotEmpty &&
-          !matchesNamespace &&
-          matches.isEmpty &&
+      final roots = _hierarchy(
+        namespace,
+        widget.resources[namespace.uid] ?? const [],
+        runtimeByUid,
+      );
+      List<_InventoryRow> collect(
+        _ResourceBranch node,
+        int depth,
+        bool inherited,
+      ) {
+        final item = node.resource;
+        final own =
+            inherited ||
+            matches(item.name) ||
+            matches(item.kind.label) ||
+            matches(item.uid);
+        final containers = <_InventoryRow>[];
+        for (final entry in node.containers) {
+          if (entry.runtime case final runtime?) {
+            unmatched.remove(runtime.dockerId ?? runtime.id);
+          }
+          if (!own && !containerMatches(entry)) continue;
+          containers.add((
+            namespace: namespace,
+            resource: item,
+            container: entry,
+            depth: _view == _ResourceView.containers ? 0 : depth + 1,
+            expanded: null,
+            problems: 0,
+          ));
+        }
+        if (_view == _ResourceView.containers) return containers;
+        final children = [
+          for (final child in node.children) ...collect(child, depth + 1, own),
+          ...containers,
+        ];
+        if (!own && children.isEmpty) return const [];
+        final expanded = node.children.isEmpty && node.containers.isEmpty
+            ? null
+            : _expanded(
+                _resourceKey(namespace, item),
+                initially: item.kind != KubernetesKind.pod,
+              );
+        return [
+          (
+            namespace: namespace,
+            resource: item,
+            container: null,
+            depth: depth,
+            expanded: expanded,
+            problems: node.problems,
+          ),
+          if (expanded != false) ...children,
+        ];
+      }
+
+      final own = matches(namespace.name);
+      final children = [for (final node in roots) ...collect(node, 0, own)];
+      if (_view == _ResourceView.containers) {
+        rows.addAll(children);
+        continue;
+      }
+      final error = widget.errors.containsKey(namespace.uid);
+      if (!own &&
+          children.isEmpty &&
+          !error &&
           !widget.pending.contains(namespace.uid)) {
         continue;
       }
-      rows.add((namespace: namespace, resource: null, depth: 0));
-      if (!_collapsedNamespaces.contains(namespace.uid)) {
-        for (final (resource, depth) in matches) {
-          rows.add((namespace: namespace, resource: resource, depth: depth));
+      final expanded = _expanded(namespace.uid);
+      rows.add((
+        namespace: namespace,
+        resource: null,
+        container: null,
+        depth: 0,
+        expanded: expanded,
+        problems: roots.fold(
+          error ? 1 : 0,
+          (count, node) => count + node.problems,
+        ),
+      ));
+      if (expanded) rows.addAll(children);
+    }
+
+    if (_view == _ResourceView.containers) {
+      for (final instance in unmatched.values) {
+        final KubernetesInventoryContainer entry = (
+          native: null,
+          runtime: instance,
+          historical: false,
+        );
+        if (containerMatches(entry) ||
+            matches(instance.labels['io.kubernetes.pod.namespace'] ?? '') ||
+            matches(instance.labels['io.kubernetes.pod.name'] ?? '')) {
+          rows.add((
+            namespace: null,
+            resource: null,
+            container: entry,
+            depth: 0,
+            expanded: null,
+            problems: 0,
+          ));
         }
       }
     }
     return rows;
   }
 
+  void _select(_InventoryRow row) {
+    widget.onSelectNamespace(row.namespace);
+    setState(() {
+      _selected = _identity(row);
+      _showNamespaceDetails = false;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    final layout = widget.layout;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
+            _searchFocus.requestFocus,
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true):
+            _searchFocus.requestFocus,
+      },
+      child: Focus(
+        autofocus: true,
+        child: FocusTraversalGroup(
+          child: layout == null
+              ? _buildBrowser(context)
+              : ListenableBuilder(
+                  listenable: layout,
+                  builder: (context, _) => _buildBrowser(context),
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBrowser(BuildContext context) {
     final theme = Theme.of(context);
+    final rows = _rows();
+    final selected = rows
+        .where((row) => _identity(row) == _selected)
+        .firstOrNull;
     final all = widget.resources.values
         .expand((items) => items)
-        .where(_visible)
-        .toList();
-    final running = all
+        .where(_visible);
+    final pods = all.where((item) => item.kind == KubernetesKind.pod);
+    final running = pods
         .where((item) => item.phase == 'Running' && !item.terminating)
         .length;
     final summary = switch (_view) {
-      _ResourceView.pods => '$running 个运行中 · ${all.length} 个 Pod',
+      _ResourceView.tree => '$running 个运行中 · ${pods.length} 个 Pod',
       _ResourceView.services => '${all.length} 个 Service',
-      _ResourceView.all => '${all.length} 个资源',
+      _ResourceView.all => '${all.length} 个 Kubernetes 资源',
+      _ResourceView.containers => '${rows.length} 个容器实例',
     };
-    final rows = _rows();
-    final selectedNamespace = widget.namespaces
-        .where((item) => item.uid == _selectedNamespaceUid)
-        .firstOrNull;
-    final selected =
-        (widget.resources[_selectedNamespaceUid] ??
-                const <KubernetesResource>[])
-            .where((item) => item.uid == _selectedResourceUid)
-            .firstOrNull;
-    final wide =
-        MediaQuery.sizeOf(context).width >= 1100 &&
-        MediaQuery.textScalerOf(context).scale(1) < 1.5;
-    Widget details({required bool inline}) => _ResourceDetails(
-      namespace: selectedNamespace,
-      resource: selected,
-      onBack: inline
-          ? null
-          : () => setState(() {
-              _selectedNamespaceUid = null;
-              _selectedResourceUid = null;
-            }),
-    );
-    final browser = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const SizedBox(height: 16),
-        Wrap(
-          spacing: 8,
-          runSpacing: 4,
-          children: [
-            for (final (view, label) in [
-              (_ResourceView.pods, 'Pods'),
-              (_ResourceView.services, 'Services'),
-              (_ResourceView.all, '全部资源'),
-            ])
-              ChoiceChip(
-                label: Text(label),
-                selected: _view == view,
-                onSelected: (_) => setState(() {
-                  _view = view;
-                  _selectedResourceUid = null;
-                  _selectedNamespaceUid = null;
-                }),
-              ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Text(
-          widget.pending.isEmpty ? summary : '$summary · 正在读取…',
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: GcmColors.textSecondary(context),
-          ),
-        ),
-        const SizedBox(height: 8),
-        TextField(
-          onChanged: (value) {
-            final query = value.trim().toLowerCase();
-            if (query == _query) return;
-            setState(() {
-              _query = query;
-              _collapsedSearchResults.clear();
-            });
-          },
-          decoration: const InputDecoration(
-            labelText: '搜索名称或命名空间',
-            prefixIcon: Icon(Icons.search),
-            isDense: true,
-            border: OutlineInputBorder(),
-          ),
-        ),
-        const SizedBox(height: 8),
-        Expanded(
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final showDetails = wide && constraints.maxWidth >= 700;
-              if (!showDetails && selected != null) {
-                return details(inline: false);
-              }
-              final list = rows.isEmpty
-                  ? const Center(child: Text('没有匹配的资源'))
-                  : ListView.builder(
-                      key: const ValueKey('kubernetes-inventory-list'),
-                      itemCount: rows.length,
-                      itemBuilder: (context, index) {
-                        final row = rows[index];
-                        final namespace = row.namespace;
-                        final item = row.resource;
-                        if (item == null) {
-                          final collapsed = _collapsedNamespaces.contains(
-                            namespace.uid,
-                          );
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              MergeSemantics(
-                                child: Semantics(
-                                  expanded: !collapsed,
-                                  child: ListTile(
-                                    key: ValueKey("namespace-${namespace.uid}"),
-                                    dense: true,
-                                    selected:
-                                        widget.selectedNamespace?.uid ==
-                                            namespace.uid &&
-                                        _selectedResourceUid == null,
-                                    selectedTileColor:
-                                        theme.colorScheme.secondaryContainer,
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                    ),
-                                    leading: Icon(
-                                      collapsed
-                                          ? Icons.chevron_right
-                                          : Icons.expand_more,
-                                      semanticLabel: collapsed ? '已收起' : '已展开',
-                                    ),
-                                    title: Tooltip(
-                                      message: namespace.name,
-                                      child: Text(
-                                        namespace.name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: theme.textTheme.titleSmall,
-                                      ),
-                                    ),
-                                    subtitle: Tooltip(
-                                      message: _ownership(namespace.ownership),
-                                      child: Text(
-                                        _ownership(namespace.ownership),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    onTap: () {
-                                      widget.onSelectNamespace(namespace);
-                                      setState(() {
-                                        _selectedNamespaceUid = null;
-                                        _selectedResourceUid = null;
-                                        if (!_collapsedNamespaces.add(
-                                          namespace.uid,
-                                        )) {
-                                          _collapsedNamespaces.remove(
-                                            namespace.uid,
-                                          );
-                                        }
-                                      });
-                                    },
-                                  ),
-                                ),
-                              ),
-                              if (!collapsed &&
-                                  widget.pending.contains(namespace.uid))
-                                const Padding(
-                                  padding: EdgeInsets.only(left: 56, bottom: 8),
-                                  child: Text('正在读取…'),
-                                )
-                              else if (!collapsed &&
-                                  widget.errors[namespace.uid] != null)
-                                Padding(
-                                  padding: const EdgeInsets.only(
-                                    left: 56,
-                                    bottom: 8,
-                                  ),
-                                  child: Text(
-                                    widget.errors[namespace.uid]!,
-                                    style: TextStyle(
-                                      color: theme.colorScheme.error,
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          );
-                        }
-                        return _ResourceTile(
-                          resource: item,
-                          depth: row.depth,
-                          selected:
-                              _selectedNamespaceUid == namespace.uid &&
-                              _selectedResourceUid == item.uid,
-                          onTap: () {
-                            widget.onSelectNamespace(namespace);
-                            setState(() {
-                              _selectedNamespaceUid = namespace.uid;
-                              _selectedResourceUid = item.uid;
-                            });
-                          },
-                        );
+    Widget list({required bool narrow}) => CustomScrollView(
+      key: const ValueKey('kubernetes-inventory-list'),
+      slivers: [
+        SliverToBoxAdapter(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(height: 12),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  const views = {
+                    _ResourceView.tree: '分层浏览',
+                    _ResourceView.services: 'Services',
+                    _ResourceView.all: '全部资源',
+                    _ResourceView.containers: '原始容器',
+                  };
+                  void select(_ResourceView view) => setState(() {
+                    _view = view;
+                    _selected = null;
+                    _showNamespaceDetails = false;
+                  });
+                  if (MediaQuery.textScalerOf(context).scale(1) >= 1.5 ||
+                      constraints.maxWidth < 320) {
+                    return DropdownButton<_ResourceView>(
+                      key: const Key('kubernetes-view-picker'),
+                      value: _view,
+                      onChanged: (view) {
+                        if (view != null) select(view);
                       },
+                      items: [
+                        for (final entry in views.entries)
+                          DropdownMenuItem(
+                            value: entry.key,
+                            child: Text(entry.value),
+                          ),
+                      ],
                     );
-              if (!showDetails) return list;
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(flex: 6, child: list),
-                  const VerticalDivider(width: 1),
-                  Expanded(flex: 5, child: details(inline: true)),
-                ],
-              );
-            },
+                  }
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      for (final entry in views.entries)
+                        ChoiceChip(
+                          label: Text(entry.value),
+                          selected: _view == entry.key,
+                          onSelected: (_) => select(entry.key),
+                        ),
+                    ],
+                  );
+                },
+              ),
+              const SizedBox(height: 8),
+              Text(
+                widget.pending.isEmpty ? summary : '$summary · 正在读取…',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: GcmColors.textSecondary(context),
+                ),
+              ),
+              if (_view == _ResourceView.containers) ...[
+                if (widget.runtimeError case final error?)
+                  Text(error, style: TextStyle(color: theme.colorScheme.error)),
+                for (final namespace in widget.namespaces)
+                  if (widget.errors[namespace.uid] case final error?)
+                    Text(
+                      '${namespace.name} · $error',
+                      style: TextStyle(color: theme.colorScheme.error),
+                    ),
+              ],
+              const SizedBox(height: 8),
+              TextField(
+                focusNode: _searchFocus,
+                onChanged: (value) {
+                  final query = value.trim().toLowerCase();
+                  if (query == _query) return;
+                  setState(() {
+                    _query = query;
+                    _collapsedSearchResults.clear();
+                  });
+                },
+                decoration: const InputDecoration(
+                  labelText: '搜索名称或命名空间',
+                  prefixIcon: Icon(Icons.search),
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
           ),
         ),
+        if (rows.isEmpty)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(
+              child: Text(
+                widget.pending.isNotEmpty
+                    ? '正在读取…'
+                    : widget.errors.isNotEmpty || widget.runtimeError != null
+                    ? '资源读取不完整'
+                    : _query.isNotEmpty
+                    ? '没有匹配的资源'
+                    : '暂无资源',
+              ),
+            ),
+          )
+        else
+          SliverList.builder(
+            itemCount: rows.length,
+            itemBuilder: (context, index) =>
+                _buildRow(context, rows[index], narrow: narrow),
+          ),
       ],
     );
-    return FocusTraversalGroup(child: browser);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide =
+            constraints.maxWidth >= 700 &&
+            MediaQuery.textScalerOf(context).scale(1) < 1.5;
+        final detail = _ResourceDetails(
+          row: selected,
+          runtimeError: widget.runtimeError,
+          hasSandbox:
+              selected?.namespace != null &&
+              selected?.resource != null &&
+              widget.runtime.any(
+                (instance) =>
+                    isKubernetesSandbox(instance) &&
+                    matchesKubernetesPod(
+                      instance,
+                      selected!.namespace!,
+                      selected.resource!,
+                    ),
+              ),
+          onOpenTestRecord: widget.onOpenTestRecord,
+          onBack: wide
+              ? null
+              : () {
+                  setState(() {
+                    _selected = null;
+                    _showNamespaceDetails = false;
+                  });
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted) _searchFocus.requestFocus();
+                  });
+                },
+        );
+        if (!wide) {
+          return selected != null &&
+                  (selected.resource != null ||
+                      selected.container != null ||
+                      _showNamespaceDetails)
+              ? detail
+              : list(narrow: true);
+        }
+        final width = (widget.layout?.listWidth('kubernetes') ?? 380).clamp(
+          280.0,
+          constraints.maxWidth - 340,
+        );
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SizedBox(width: width, child: list(narrow: false)),
+            if (widget.layout case final layout?)
+              PaneDivider(
+                label: '调整 Kubernetes 列表宽度',
+                onResize: (delta) =>
+                    layout.setListWidth('kubernetes', width + delta),
+              )
+            else
+              const VerticalDivider(width: 1),
+            Expanded(child: detail),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildRow(
+    BuildContext context,
+    _InventoryRow row, {
+    required bool narrow,
+  }) {
+    final theme = Theme.of(context);
+    final namespace = row.namespace;
+    if (row.container case final container?) {
+      return ListTile(
+        key: ValueKey(('container', _identity(row))),
+        contentPadding: EdgeInsetsDirectional.only(
+          start: 16 + row.depth.clamp(0, 4) * 12.0,
+          end: 8,
+        ),
+        selected: _identity(row) == _selected,
+        selectedTileColor: theme.colorScheme.secondaryContainer,
+        leading: Icon(
+          container.sandbox
+              ? Icons.shield_outlined
+              : Icons.inventory_2_outlined,
+        ),
+        title: Tooltip(
+          message: container.name,
+          child: Text(
+            container.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: monoTextStyle(context),
+          ),
+        ),
+        subtitle: Text(
+          [
+            container.kind,
+            container.status,
+            if (_view == _ResourceView.containers)
+              namespace == null
+                  ? '归属未核实'
+                  : '${namespace.name} / ${row.resource?.name}',
+          ].join(' · '),
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: container.abnormal
+                ? theme.colorScheme.error
+                : theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        onTap: () => _select(row),
+      );
+    }
+    if (row.resource case final item?) {
+      return _ResourceTile(
+        resource: item,
+        depth: row.depth,
+        expanded: row.expanded,
+        problems: row.problems,
+        selected: _identity(row) == _selected,
+        onToggle: () => setState(() => _toggle(_resourceKey(namespace!, item))),
+        onTap: () => _select(row),
+      );
+    }
+    final ns = namespace!;
+    final expanded = row.expanded!;
+    final error = widget.errors[ns.uid];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        MergeSemantics(
+          child: Semantics(
+            expanded: expanded,
+            child: ListTile(
+              key: ValueKey('namespace-${ns.uid}'),
+              dense: true,
+              selected:
+                  widget.selectedNamespace?.uid == ns.uid &&
+                  (_selected == null || _selected == _identity(row)),
+              selectedTileColor: theme.colorScheme.secondaryContainer,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+              leading: Icon(
+                expanded ? Icons.expand_more : Icons.chevron_right,
+                semanticLabel: expanded ? '已展开' : '已收起',
+              ),
+              title: Tooltip(
+                message: ns.name,
+                child: Text(
+                  ns.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleSmall,
+                ),
+              ),
+              subtitle: Tooltip(
+                message: _ownership(ns.ownership),
+                child: Text(
+                  _ownership(ns.ownership),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              trailing: _ProblemBadge(count: row.problems),
+              onTap: () {
+                _select(row);
+                setState(() => _toggle(ns.uid));
+              },
+            ),
+          ),
+        ),
+        if (narrow && _selected == _identity(row))
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton(
+              onPressed: () => setState(() => _showNamespaceDetails = true),
+              child: const Text('命名空间详情'),
+            ),
+          ),
+        if (expanded && error != null)
+          Padding(
+            padding: const EdgeInsets.only(left: 40, bottom: 8),
+            child: Text(
+              error,
+              style: TextStyle(color: theme.colorScheme.error),
+            ),
+          ),
+        if (expanded && widget.pending.contains(ns.uid))
+          const Padding(
+            padding: EdgeInsets.only(left: 40, bottom: 8),
+            child: Text('正在读取…'),
+          ),
+      ],
+    );
   }
 }
 
@@ -386,11 +721,17 @@ class _ResourceTile extends StatelessWidget {
   const _ResourceTile({
     required this.resource,
     required this.depth,
+    required this.expanded,
+    required this.problems,
+    required this.onToggle,
     required this.selected,
     required this.onTap,
   });
   final KubernetesResource resource;
   final int depth;
+  final bool? expanded;
+  final int problems;
+  final VoidCallback onToggle;
   final bool selected;
   final VoidCallback onTap;
 
@@ -402,76 +743,120 @@ class _ResourceTile extends StatelessWidget {
     final subtitle = status.isEmpty
         ? resource.kind.label
         : '${resource.kind.label} · $status';
-    return ListTile(
-      key: ValueKey("resource-${resource.uid}"),
-      contentPadding: EdgeInsetsDirectional.only(
-        start: 16 + depth.clamp(0, 3) * 16.0,
-        end: 8,
-      ),
-      selected: selected,
-      selectedTileColor: theme.colorScheme.secondaryContainer,
-      leading: CircleAvatar(
-        radius: 18,
-        backgroundColor: color.withValues(alpha: 0.12),
-        child: Icon(
-          resource.kind == KubernetesKind.service
-              ? Icons.language
-              : Icons.hub_outlined,
-          size: 19,
-          color: color,
+    return Semantics(
+      expanded: expanded,
+      child: ListTile(
+        key: ValueKey("resource-${resource.uid}"),
+        contentPadding: EdgeInsetsDirectional.only(
+          start: 16 + depth.clamp(0, 3) * 16.0,
+          end: 8,
         ),
-      ),
-      title: Tooltip(
-        message: resource.name,
-        child: Text(
-          resource.name,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: monoTextStyle(context),
+        selected: selected,
+        selectedTileColor: theme.colorScheme.secondaryContainer,
+        leading: CircleAvatar(
+          radius: 18,
+          backgroundColor: color.withValues(alpha: 0.12),
+          child: Icon(
+            resource.kind == KubernetesKind.service
+                ? Icons.language
+                : Icons.hub_outlined,
+            size: 19,
+            color: color,
+          ),
         ),
-      ),
-      subtitle: Row(
-        children: [
-          if (status.isNotEmpty) ...[
-            StateDot(state: _statusTone(resource), size: 8),
-            const SizedBox(width: 8),
-          ],
-          Expanded(
-            child: Text(
-              subtitle,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
+        title: Tooltip(
+          message: resource.name,
+          child: Text(
+            resource.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: monoTextStyle(context),
+          ),
+        ),
+        subtitle: Row(
+          children: [
+            if (status.isNotEmpty) ...[
+              StateDot(state: _statusTone(resource), size: 8),
+              const SizedBox(width: 8),
+            ],
+            Expanded(
+              child: Text(
+                subtitle,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
+        trailing: expanded == null
+            ? null
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _ProblemBadge(count: problems),
+                  IconButton(
+                    tooltip: '${expanded! ? '收起' : '展开'} ${resource.name}',
+                    onPressed: onToggle,
+                    icon: Icon(
+                      expanded! ? Icons.expand_more : Icons.chevron_right,
+                    ),
+                  ),
+                ],
+              ),
+        onTap: onTap,
       ),
-      onTap: onTap,
+    );
+  }
+}
+
+class _ProblemBadge extends StatelessWidget {
+  const _ProblemBadge({required this.count});
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    if (count == 0) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    return Text(
+      '$count 个异常',
+      style: theme.textTheme.bodySmall?.copyWith(
+        color: theme.colorScheme.error,
+      ),
     );
   }
 }
 
 class _ResourceDetails extends StatelessWidget {
   const _ResourceDetails({
-    required this.namespace,
-    required this.resource,
+    required this.row,
+    required this.runtimeError,
+    required this.hasSandbox,
+    required this.onOpenTestRecord,
     required this.onBack,
   });
-  final KubernetesNamespace? namespace;
-  final KubernetesResource? resource;
+  final _InventoryRow? row;
+  final String? runtimeError;
+  final bool hasSandbox;
+  final void Function(String workspace, String runId)? onOpenTestRecord;
   final VoidCallback? onBack;
 
   @override
   Widget build(BuildContext context) {
-    final item = resource;
-    final ns = namespace;
-    if (item == null || ns == null) {
+    final selection = row;
+    if (selection == null) {
       return const Center(child: Text('选择一个资源查看详情'));
     }
+    final item = selection.resource;
+    final ns = selection.namespace;
+    final instance = selection.container;
+    final workspace = ns?.ownership.workspacePath;
+    final runId = item?.testRunId;
+    final runtimeLabels = instance?.runtime?.labels;
+    final title = instance?.kind ?? item?.kind.label ?? '命名空间';
     final theme = Theme.of(context);
-    final status = _status(item);
     return SingleChildScrollView(
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -483,24 +868,78 @@ class _ResourceDetails extends StatelessWidget {
               icon: const Icon(Icons.arrow_back),
               label: const Text('返回资源列表'),
             ),
-          Text(item.kind.label, style: theme.textTheme.titleSmall),
+          Text(title, style: theme.textTheme.titleSmall),
           const SizedBox(height: 8),
-          SelectableText(item.name, style: theme.textTheme.titleMedium),
+          SelectableText(
+            instance?.name ?? item?.name ?? ns!.name,
+            style: theme.textTheme.titleMedium,
+          ),
           const SizedBox(height: 16),
-          _DetailField(label: '命名空间', value: ns.name),
-          _DetailField(label: '归属', value: _ownership(ns.ownership)),
-          _DetailField(label: '状态', value: status.isEmpty ? '未报告' : status),
-          _DetailField(label: 'UID', value: item.uid),
-          for (final owner in item.owners)
+          if (ns != null) ...[
+            if (item != null) _DetailField(label: '命名空间', value: ns.name),
+            _DetailField(label: '归属', value: _ownership(ns.ownership)),
+            _DetailField(label: '保护依据', value: _protection(ns.ownership)),
+          ] else ...[
+            const _DetailField(label: '归属', value: '原生 Pod UID 未核实'),
+            if (runtimeLabels?['io.kubernetes.pod.namespace'] case final label?)
+              _DetailField(label: '运行时命名空间标签', value: label),
+            if (runtimeLabels?['io.kubernetes.pod.uid'] case final uid?)
+              _DetailField(label: '运行时 Pod UID 标签', value: uid),
+          ],
+          if (instance != null) ...[
+            _DetailField(label: '状态', value: instance.status),
+            if (instance.id case final id?)
+              _DetailField(label: '容器 ID', value: id),
+            if ((instance.native?.image ?? instance.runtime?.image)
+                case final image?)
+              _DetailField(label: '镜像', value: image),
+            if (item != null) _DetailField(label: 'Pod UID', value: item.uid),
+            if (instance.sandbox)
+              const _DetailField(
+                label: '类型依据',
+                value: 'Docker 的 Kubernetes 沙箱标签',
+              ),
+          ] else if (item != null) ...[
             _DetailField(
-              label: owner.controller ? '控制器' : '所有者',
-              value: '${owner.kind} ${owner.name}',
+              label: '状态',
+              value: _status(item).isEmpty ? '未报告' : _status(item),
+            ),
+            _DetailField(label: 'UID', value: item.uid),
+            for (final owner in item.owners)
+              _DetailField(
+                label: owner.controller ? '控制器' : '所有者',
+                value: '${owner.kind} ${owner.name}',
+              ),
+            for (final owner in item.owners)
+              _DetailField(label: '${owner.kind} UID', value: owner.uid),
+            if (item.kind == KubernetesKind.pod)
+              _DetailField(
+                label: '沙箱',
+                value: hasSandbox
+                    ? '已核实，可展开 Pod 查看。'
+                    : runtimeError ?? '不可用 · 运行时未报告有原生归属证据的沙箱。',
+              ),
+          ] else if (ns != null) ...[
+            _DetailField(label: '状态', value: ns.phase ?? '未报告'),
+            _DetailField(label: 'UID', value: ns.uid),
+          ],
+          if (workspace != null && runId != null && onOpenTestRecord != null)
+            OutlinedButton(
+              onPressed: () => onOpenTestRecord!(workspace, runId),
+              child: const Text('查看关联测试记录'),
             ),
         ],
       ),
     );
   }
 }
+
+String _protection(KubernetesOwnership ownership) => switch (ownership.kind) {
+  KubernetesOwnershipKind.system => '系统命名空间，受系统保护。',
+  KubernetesOwnershipKind.public => '已登记为公共区，受工作区写入及回收保护。',
+  KubernetesOwnershipKind.workspace => '按原生命名空间 UID 关联工作区，工作区操作仍需通过现有审批。',
+  KubernetesOwnershipKind.unassociated => '没有已核实的工作区登记，不能作为工作区资源回收。',
+};
 
 class _DetailField extends StatelessWidget {
   const _DetailField({required this.label, required this.value});

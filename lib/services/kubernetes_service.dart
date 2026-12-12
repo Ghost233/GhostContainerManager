@@ -182,6 +182,30 @@ class KubernetesOwnerReference {
 
 enum KubernetesTestRecordState { identified, pendingIdentification }
 
+class KubernetesContainer {
+  const KubernetesContainer({
+    required this.name,
+    required this.state,
+    this.id,
+    this.image,
+    this.reason,
+    this.exitCode,
+    this.initializing = false,
+    this.historical = false,
+    this.abnormal = false,
+  });
+
+  final String name;
+  final String state;
+  final String? id;
+  final String? image;
+  final String? reason;
+  final int? exitCode;
+  final bool initializing;
+  final bool historical;
+  final bool abnormal;
+}
+
 class KubernetesResource {
   const KubernetesResource({
     required this.kind,
@@ -193,6 +217,8 @@ class KubernetesResource {
     this.reason,
     this.terminating = false,
     this.testRecordState,
+    this.testRunId,
+    this.containers = const [],
   });
 
   final KubernetesKind kind;
@@ -204,6 +230,8 @@ class KubernetesResource {
   final String? reason;
   final bool terminating;
   final KubernetesTestRecordState? testRecordState;
+  final String? testRunId;
+  final List<KubernetesContainer> containers;
 
   Map<String, Object?> toWire() => {
     'kind': kind.label,
@@ -876,7 +904,100 @@ class KubernetesService {
       reason: isPod ? _podReason(status) : null,
       terminating: isPod && metadata['deletionTimestamp'] != null,
       testRecordState: testRecordState,
+      testRunId: testRecordState == KubernetesTestRecordState.identified
+          ? (inventoryRuns?[uid]?.id)
+          : null,
+      containers: isPod && inventoryRuns != null
+          ? _podContainers(item, status)
+          : const [],
     );
+  }
+
+  static List<KubernetesContainer> _podContainers(
+    Map<String, dynamic> pod,
+    Map<String, dynamic> status,
+  ) {
+    final spec = _object(pod['spec'] ?? const <String, dynamic>{});
+    final result = <KubernetesContainer>[];
+    final seenIds = <String>{};
+    for (final (definitionsKey, statusesKey) in const [
+      ('initContainers', 'initContainerStatuses'),
+      ('containers', 'containerStatuses'),
+      ('ephemeralContainers', 'ephemeralContainerStatuses'),
+    ]) {
+      final definitions = {
+        for (final entry in _array(
+          spec[definitionsKey] ?? const [],
+        ).map(_object))
+          _text(entry['name']): _optionalText(entry['image']),
+      };
+      final statuses = {
+        for (final entry in _array(
+          status[statusesKey] ?? const [],
+        ).map(_object))
+          _text(entry['name']): entry,
+      };
+      for (final name in {...definitions.keys, ...statuses.keys}) {
+        final entry = statuses[name];
+        final state = _object(entry?['state'] ?? const <String, dynamic>{});
+        final last = _object(entry?['lastState'] ?? const <String, dynamic>{});
+        final previous = last['terminated'];
+        final previousId = previous == null
+            ? null
+            : _optionalText(_object(previous)['containerID']);
+        final image = _optionalText(entry?['image']) ?? definitions[name];
+        final current = _optionalText(entry?['containerID']);
+        final terminated = state['terminated'];
+        final waiting = state['waiting'];
+        void append(String phase, Object? raw, {bool historical = false}) {
+          final info = _object(raw ?? const <String, dynamic>{});
+          final id = switch (phase) {
+            'Terminated' =>
+              _optionalText(info['containerID']) ??
+                  (historical ? null : current),
+            'Waiting' when current == previousId => null,
+            _ => current,
+          };
+          if (id != null && !seenIds.add(id)) return;
+          final reason = _optionalText(info['reason']);
+          final exitCode = info['exitCode'];
+          result.add(
+            KubernetesContainer(
+              name: name,
+              state: phase,
+              id: id,
+              image: image,
+              reason: reason,
+              exitCode: exitCode is int ? exitCode : null,
+              initializing: definitionsKey == 'initContainers',
+              historical: historical,
+              abnormal: switch (phase) {
+                'Terminated' => exitCode is int && exitCode != 0,
+                'Running' =>
+                  entry?['ready'] == false && definitionsKey == 'containers',
+                'Waiting' =>
+                  reason != null &&
+                      reason != 'ContainerCreating' &&
+                      reason != 'PodInitializing',
+                _ => false,
+              },
+            ),
+          );
+        }
+
+        if (terminated != null) {
+          append('Terminated', terminated);
+        } else if (waiting != null) {
+          append('Waiting', waiting);
+        } else {
+          append(state['running'] != null ? 'Running' : 'Unknown', null);
+        }
+        if (previous != null) {
+          append('Terminated', previous, historical: true);
+        }
+      }
+    }
+    return result;
   }
 
   static bool? _condition(Map<String, dynamic> status, String type) {

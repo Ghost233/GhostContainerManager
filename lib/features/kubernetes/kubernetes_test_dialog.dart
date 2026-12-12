@@ -11,12 +11,16 @@ class KubernetesTestDialog extends StatefulWidget {
     required this.target,
     required this.observedNamespaceUids,
     this.workspace,
+    this.initialRunId,
+    this.recordsOnly = false,
   });
 
   final KubernetesService service;
   final KubernetesTarget target;
   final Map<String, String> observedNamespaceUids;
   final String? workspace;
+  final String? initialRunId;
+  final bool recordsOnly;
 
   @override
   State<KubernetesTestDialog> createState() => _KubernetesTestDialogState();
@@ -25,7 +29,7 @@ class KubernetesTestDialog extends StatefulWidget {
 class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
   late final _directory = TextEditingController(text: widget.workspace);
   final _file = TextEditingController();
-  final _runId = TextEditingController();
+  late final _runId = TextEditingController(text: widget.initialRunId);
   final _container = TextEditingController();
   KubernetesTestStatus? _status;
   String? _error;
@@ -33,6 +37,16 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
   bool _busy = false;
   bool _keep = false;
   String? _statusDirectory;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialRunId != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _query();
+      });
+    }
+  }
 
   @override
   void dispose() {
@@ -125,6 +139,7 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
   Widget build(BuildContext context) {
     final status = _status;
     final canCancel =
+        !widget.recordsOnly &&
         status != null &&
         !status.run.finished &&
         !status.run.rejected &&
@@ -139,23 +154,25 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
         constraints: const BoxConstraints(maxWidth: 480),
         insetPadding: const EdgeInsets.all(24),
         scrollable: true,
-        title: const Text('工作区测试'),
+        title: Text(widget.recordsOnly ? '测试记录' : '工作区测试'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _field(_directory, '管理目录', autofocus: true, updateActions: true),
             const SizedBox(height: 12),
-            _field(_file, 'Job 配置文件'),
-            CheckboxListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('保留本轮测试结果'),
-              value: _keep,
-              onChanged: _busy
-                  ? null
-                  : (value) => setState(() => _keep = value!),
-            ),
-            const SizedBox(height: 12),
+            if (!widget.recordsOnly) ...[
+              _field(_file, 'Job 配置文件'),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('保留本轮测试结果'),
+                value: _keep,
+                onChanged: _busy
+                    ? null
+                    : (value) => setState(() => _keep = value!),
+              ),
+              const SizedBox(height: 12),
+            ],
             _field(_runId, '轮次 ID', hint: '留空查看最近一轮', updateActions: true),
             if (_busy) ...[
               const SizedBox(height: 12),
@@ -253,10 +270,11 @@ class _KubernetesTestDialogState extends State<KubernetesTestDialog> {
             onPressed: _busy ? null : () => _query(),
             child: const Text('查看状态'),
           ),
-          FilledButton(
-            onPressed: _busy ? null : () => _query(start: true),
-            child: const Text('运行'),
-          ),
+          if (!widget.recordsOnly)
+            FilledButton(
+              onPressed: _busy ? null : () => _query(start: true),
+              child: const Text('运行'),
+            ),
         ],
       ),
     );

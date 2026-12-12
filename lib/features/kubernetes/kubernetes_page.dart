@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 
+import '../../services/container_models.dart';
+import '../../services/container_service.dart';
 import '../../services/errors.dart';
 import '../../services/kubernetes_service.dart';
 import '../../ui/colors.dart';
+import '../../ui/desktop_layout.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart';
 import 'kubernetes_inventory_browser.dart';
@@ -10,8 +13,15 @@ import 'kubernetes_joint_test_dialog.dart';
 import 'kubernetes_test_dialog.dart';
 
 class KubernetesPage extends StatefulWidget {
-  const KubernetesPage({super.key, required this.service});
+  const KubernetesPage({
+    super.key,
+    required this.service,
+    this.containers,
+    this.layout,
+  });
   final KubernetesService service;
+  final ContainerService? containers;
+  final DesktopLayout? layout;
 
   @override
   State<KubernetesPage> createState() => _KubernetesPageState();
@@ -24,6 +34,8 @@ class _KubernetesPageState extends State<KubernetesPage> {
   final Map<String, List<KubernetesResource>> _resources = {};
   final Map<String, String> _namespaceErrors = {};
   final Set<String> _pendingNamespaces = {};
+  List<ContainerSnapshotInfo> _runtime = const [];
+  String? _runtimeError;
   var _revision = 0;
   var _loading = true;
   var _updatingPublic = false;
@@ -54,6 +66,8 @@ class _KubernetesPageState extends State<KubernetesPage> {
         _selected = null;
         _resources.clear();
         _namespaceErrors.clear();
+        _runtime = const [];
+        _runtimeError = null;
         _pendingNamespaces.clear();
         _pendingNamespaces.addAll(snapshot.namespaces.map((item) => item.uid));
         if (snapshot.target.id == targetId) {
@@ -63,16 +77,10 @@ class _KubernetesPageState extends State<KubernetesPage> {
         }
         _loading = false;
       });
-      // Keep requests bounded while loading each namespace independently.
-      for (var start = 0; start < snapshot.namespaces.length; start += 4) {
-        if (!mounted || revision != _revision) return;
-        final batch = snapshot.namespaces.skip(start).take(4);
-        await Future.wait(
-          batch.map(
-            (namespace) => _loadNamespace(snapshot.target, namespace, revision),
-          ),
-        );
-      }
+      await Future.wait([
+        _loadResources(snapshot.target, snapshot.namespaces, revision),
+        _loadRuntime(revision),
+      ]);
     } catch (error) {
       _showError(revision, error);
     }
@@ -204,6 +212,38 @@ class _KubernetesPageState extends State<KubernetesPage> {
     }
   }
 
+  Future<void> _loadResources(
+    KubernetesTarget target,
+    List<KubernetesNamespace> namespaces,
+    int revision,
+  ) async {
+    for (var start = 0; start < namespaces.length; start += 4) {
+      if (!mounted || revision != _revision) return;
+      await Future.wait(
+        namespaces
+            .skip(start)
+            .take(4)
+            .map((namespace) => _loadNamespace(target, namespace, revision)),
+      );
+    }
+  }
+
+  Future<void> _loadRuntime(int revision) async {
+    final service = widget.containers;
+    if (service == null) return;
+    try {
+      final runtime = await service.readRuntimeContainers();
+      if (!mounted || revision != _revision) return;
+      setState(
+        () =>
+            _runtime = runtime.where((item) => item.kubernetesManaged).toList(),
+      );
+    } catch (_) {
+      if (!mounted || revision != _revision) return;
+      setState(() => _runtimeError = '读取运行时容器失败，原生 Kubernetes 清单仍可用。');
+    }
+  }
+
   Future<void> _loadNamespace(
     KubernetesTarget target,
     KubernetesNamespace namespace,
@@ -255,12 +295,18 @@ class _KubernetesPageState extends State<KubernetesPage> {
     final canWrite = target != null && widget.service.canStartWorkspaceServices;
     final busy = _loading || _updatingPublic;
     final isPublic = selected?.ownership.kind == KubernetesOwnershipKind.public;
-    void openTests() => showDialog<void>(
+    void openTests({
+      String? workspace,
+      String? runId,
+      bool recordsOnly = false,
+    }) => showDialog<void>(
       context: context,
       builder: (_) => KubernetesTestDialog(
         service: widget.service,
         target: target!,
-        workspace: selected?.ownership.workspacePath,
+        workspace: workspace ?? selected?.ownership.workspacePath,
+        initialRunId: runId,
+        recordsOnly: recordsOnly,
         observedNamespaceUids: {
           for (final namespace in _namespaces) namespace.name: namespace.uid,
         },
@@ -294,6 +340,12 @@ class _KubernetesPageState extends State<KubernetesPage> {
                   semanticLabel: '联测组',
                 ),
               ),
+              if (canWrite)
+                IconButton(
+                  tooltip: '测试记录',
+                  onPressed: busy ? null : () => openTests(recordsOnly: true),
+                  icon: const Icon(Icons.history),
+                ),
               IconButton(
                 tooltip: '刷新',
                 onPressed: busy ? null : _refresh,
@@ -353,11 +405,23 @@ class _KubernetesPageState extends State<KubernetesPage> {
               padding: EdgeInsets.symmetric(vertical: 12),
               child: Text('暂无命名空间'),
             ),
-          if (target != null && _namespaces.isNotEmpty)
+          if (target != null &&
+              (_namespaces.isNotEmpty ||
+                  _runtime.isNotEmpty ||
+                  _runtimeError != null))
             Expanded(
               child: KubernetesInventoryBrowser(
                 key: ValueKey(target.id),
                 namespaces: _namespaces,
+                layout: widget.layout,
+                targetId: target.id,
+                runtime: _runtime,
+                runtimeError: _runtimeError,
+                onOpenTestRecord: (workspace, runId) => openTests(
+                  workspace: workspace,
+                  runId: runId,
+                  recordsOnly: true,
+                ),
                 resources: _resources,
                 pending: _pendingNamespaces,
                 errors: _namespaceErrors,

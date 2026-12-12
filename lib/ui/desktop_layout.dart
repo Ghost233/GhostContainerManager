@@ -24,6 +24,14 @@ class DesktopLayout extends ChangeNotifier {
   double get sidebarWidth => _width('sidebarWidth', 192, 160, 280);
   double listWidth(String page) => _width('list.$page', 340, 280, 680);
 
+  Set<String> kubernetesDisclosure(String targetId) {
+    final value = _values['kubernetesDisclosure.$targetId'];
+    return value is List ? value.whereType<String>().toSet() : {};
+  }
+
+  void setKubernetesDisclosure(String targetId, Set<String> keys) =>
+      _set('kubernetesDisclosure.$targetId', keys.toList());
+
   double _width(String key, double fallback, double min, double max) {
     final value = _values[key];
     return value is num && value.isFinite
