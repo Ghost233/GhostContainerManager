@@ -844,12 +844,7 @@ class ProjectService {
     String path, {
     String? planId,
   }) async {
-    if (!path.startsWith('/') || path.contains('\x00')) {
-      _invalid('请指定绝对管理目录。');
-    }
-    final canonical = await Directory(path).exists()
-        ? await _cleanupDirectory(path)
-        : Uri.file(path).normalizePath().toFilePath();
+    final canonical = await _cleanupHistoryPath(path);
     final records = await directoryRegistry.retainedCleanupRecords(canonical);
     return records
         .where((record) => planId == null || record.planId == planId)
@@ -864,6 +859,31 @@ class ProjectService {
   Future<Map<String, Object?>> observeRetainedCleanupRecord(
     RetainedCleanupRecord record,
   ) => _cleanup.observeRetainedCleanupRecord(record);
+
+  Future<String> _cleanupHistoryPath(String path) async {
+    if (!path.startsWith('/') || path.contains('\x00')) {
+      _invalid('请指定绝对管理目录。');
+    }
+    return await Directory(path).exists()
+        ? _cleanupDirectory(path)
+        : Uri.file(path).normalizePath().toFilePath();
+  }
+
+  Future<Map<String, Object?>> recheckRetainedCleanup({
+    required String path,
+    required String planId,
+  }) async {
+    final canonical = await _cleanupHistoryPath(path);
+    final config = File(_join(canonical, 'ghostcontainer.toml'));
+    final project = await config.exists() ? await _readPrefix(canonical) : null;
+    Future<Map<String, Object?>> recheck() => _cleanup.recheckRetainedCleanup(
+      registry: directoryRegistry,
+      path: canonical,
+      project: project,
+      originalPlanId: planId,
+    );
+    return project == null ? recheck() : _withProjectLock(project, recheck);
+  }
 
   Future<DirectoryCleanupPolicy> readDirectoryCleanupPolicy(
     String path,

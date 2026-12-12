@@ -10,7 +10,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | mount | `mount_list`, `mount_inspect` |
 | network | `network_list`, `network_get` |
 | compose | `compose_list`, `compose_events`, `compose_config`, `compose_up`, `compose_run`, `compose_task_status`, `compose_task_wait`, `compose_task_cancel`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
-| project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute`, `project_cleanup_records` |
+| project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute`, `project_cleanup_records`, `project_cleanup_recheck` |
 | registry | `registry_status`, `registry_start`, `registry_stop` |
 | kubernetes | `kubernetes_namespace_list`, `kubernetes_namespace_register_public`, `kubernetes_namespace_unregister_public`, `kubernetes_resource_list`, `kubernetes_workspace_services_start`, `kubernetes_workspace_test_start`, `kubernetes_workspace_test_status`, `kubernetes_workspace_test_cancel`, `kubernetes_workspace_test_logs`, `kubernetes_joint_test_bind`, `kubernetes_joint_test_list`, `kubernetes_joint_test_status` |
 
@@ -130,6 +130,10 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 留存容器提交前保存回执。`deleted` 表示提交后已核实完整 ID 消失，`alreadyAbsent` 表示已确认原对象不存在，`pending` 表示仍在或无法核实。后两项仅在有对应结果时返回。卷、宿主挂载数据和未批准对象继续保留。
 
 用 `project_cleanup_records` 传绝对 `path` 和可选 `planId` 查询回执，支持 `limit` / `offset`。记录包含时间、计划 ID、路径、资源名称与完整 ID、来源、状态和原因。`submitted` 和 `pending` 可附加当前观察 `present`、`absent` 或 `unavailable`。查询可在服务重启后使用，读取本身不会改变回执或重放删除。
+
+用 `project_cleanup_recheck` 传绝对 `path` 和原 `planId`，可在重启后重新核对原失败和在途项。命中当前归属、身份与保护条件的原失败项进入 `candidates`。只有存在候选时才会返回新的 `planId` 和过期时间，需要通过 `project_cleanup_execute` 逐项重新批准。成功项、未批准项和新对象不会加入重查。
+
+`records` 返回在途情况和无法继续的原失败项。`progress` 区分 `accepted`（已受理）、`deleting`（仍在删除）、`submissionUnverified`（提交未确认）、`alreadyAbsent`（原生 ID 已消失）、`drifted`（保护条件或身份变化）和 `unavailable`（无法读回）。在途项确认消失且登记身份仍匹配时，显式重查更新本地登记和回执，返回 `reconciliation: "settled"`。当前观察为消失、原登记无法核实时返回 `reconciliation: "deferred"`，保留原回执。该工具只查询引擎，适用的登记更新由 GCM 在本机完成。
 
 ### 目录清理策略
 

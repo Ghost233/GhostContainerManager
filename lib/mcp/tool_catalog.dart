@@ -1986,6 +1986,40 @@ final List<ToolCatalogEntry> kToolCatalog = [
     ),
     annotations: _readOnly('Read Retained Container Cleanup Records'),
   ),
+  ToolCatalogEntry(
+    name: 'project_cleanup_recheck',
+    domain: 'project',
+    title: 'Recheck Retained Container Cleanup',
+    description:
+        '按管理目录和原 planId 查询原留存容器状态，不向引擎提交删除。'
+        '确认在途原生 ID 消失且登记身份匹配时结算本地登记与回执。reconciliation 为 settled 或 deferred。'
+        '只有仍安全的原失败项会获得新的 planId，须用 project_cleanup_execute 重新批准。',
+    inputSchema: const JsonObject(
+      properties: {'path': JsonString(), 'planId': JsonString(minLength: 1)},
+      required: ['path', 'planId'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {
+        'path': JsonString(),
+        'originalPlanId': JsonString(),
+        'planId': JsonString(),
+        'expiresAt': JsonString(),
+        'requiresApproval': JsonBoolean(),
+        'candidates': JsonArray(items: JsonObject()),
+        'records': JsonArray(items: JsonObject()),
+      },
+      required: [
+        'path',
+        'originalPlanId',
+        'requiresApproval',
+        'candidates',
+        'records',
+      ],
+      additionalProperties: false,
+    ),
+    annotations: _annotations('Recheck Retained Container Cleanup'),
+  ),
   // ---- registry（3）----
   ToolCatalogEntry(
     name: 'registry_status',

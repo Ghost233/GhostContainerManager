@@ -426,6 +426,12 @@ void main() {
 
 class _FakeProjectService implements ProjectService {
   @override
+  Future<Map<String, Object?>> recheckRetainedCleanup({
+    required String path,
+    required String planId,
+  }) => throw UnsupportedError('Not used');
+
+  @override
   Future<Map<String, Object?>> planRetainedContainerCleanup(String path) =>
       throw UnsupportedError('Not used');
 

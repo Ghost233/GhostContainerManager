@@ -769,6 +769,267 @@ void main() {
   );
 
   test(
+    'recheck limits fresh approval to failures from the original plan',
+    () async {
+      final managed = await Directory('${workspace.path}/managed').create();
+      final path = await managed.resolveSymbolicLinks();
+      final registry = projects.directoryRegistry;
+      final runtime = bridge as _DockerIdentityBridge;
+      const exit = '2026-10-20T09:00:00Z';
+      final failures = {'b' * 64, 'c' * 64, '7' * 64};
+      final dependedOn = 'c' * 64;
+      final unapproved = '7' * 64;
+      final deleted = 'a' * 64;
+      final pending = 'd' * 64;
+      Future<void> register(String id, {bool keep = false}) async {
+        final name = 'gcm-task-${id.substring(0, 32)}';
+        final row = snapshotPayload(
+          id: name,
+          status: 'stopped',
+          labels: {composeTaskLabel: name},
+        );
+        (row['configuration'] as Map)['docker'] = {
+          'Id': id,
+          'State': {'Status': 'exited', 'Running': false, 'FinishedAt': exit},
+        };
+        runtime.containers.add(row);
+        await registry.registerRetainedContainer(path, id, name);
+        await registry.updateRetainedContainer(
+          path,
+          id,
+          (row, _) async => RetainedContainer(
+            id: id,
+            name: name,
+            collectedExit: exit,
+            keep: keep,
+          ),
+        );
+      }
+
+      for (final id in [deleted, ...failures, pending]) {
+        await register(id);
+      }
+      runtime.deniedDeletes.addAll(failures);
+      runtime.pendingDeletes.add(pending);
+      final original = await projects.planProjectCleanup(path: path);
+      final originalId = original['planId'] as String;
+      final first = await projects.executeProjectCleanup(
+        path: path,
+        planId: originalId,
+        approved: [deleted, ...failures, pending],
+      );
+      expect(first['deleted'], [deleted]);
+      expect(first['pending'], [pending]);
+      expect(
+        (first['failed'] as List).map((item) => item['id']),
+        unorderedEquals(failures),
+      );
+      final extra = 'e' * 64;
+      final kept = 'f' * 64;
+      await register(extra);
+      await register(kept, keep: true);
+      final restarted = ProjectService(
+        cli: BridgeProjectCli(runtime),
+        containerService: containers,
+        imageService: ImageService(bridge: runtime),
+        resourceDirectory: '${workspace.path}/resources',
+        directoryRegistry: DirectoryRegistry(registry.storage),
+      );
+      await server.stop();
+      server = GcmMcpServer(
+        systemService: SystemService(bridge: runtime),
+        containerService: containers,
+        projectService: restarted,
+        port: 0,
+        enableJsonResponse: true,
+      );
+      await server.start();
+      final (session, version) = await initialize();
+      var sequence = 50;
+      Future<Map<String, dynamic>> call(
+        String tool,
+        Map<String, Object?> arguments,
+      ) async {
+        final (status, body, _) = await rpc(
+          {
+            'jsonrpc': '2.0',
+            'id': sequence++,
+            'method': 'tools/call',
+            'params': {'name': tool, 'arguments': arguments},
+          },
+          sessionId: session,
+          protocolVersion: version,
+        );
+        expect(status, 200);
+        return (body!['result'] as Map).cast<String, dynamic>();
+      }
+
+      Future<Map<String, dynamic>> business(
+        String tool,
+        Map<String, Object?> args, {
+        bool denied = false,
+      }) async {
+        final result = await call('gcm_call', {
+          'tool': tool,
+          'arguments': args,
+        });
+        expect(result['isError'] == true, denied, reason: '$result');
+        return (result['structuredContent'] as Map).cast<String, dynamic>();
+      }
+
+      final discovered = await call('gcm_help', {
+        'tool': 'project_cleanup_recheck',
+      });
+      expect(discovered['isError'], isNot(true), reason: '$discovered');
+      await business('project_cleanup_recheck', {
+        'path': workspace.path,
+        'planId': originalId,
+      }, denied: true);
+      final before = await registry.storage.readAsString();
+      Future<Map<String, dynamic>> recheck() => business(
+        'project_cleanup_recheck',
+        {'path': path, 'planId': originalId},
+      );
+      final check = await recheck();
+      catalogEntryByName('project_cleanup_recheck')!.outputSchema
+          .validate(check);
+      expect(
+        (check['candidates'] as List).map((row) => row['id']),
+        unorderedEquals(failures),
+      );
+      expect(check['records'], [
+        allOf(
+          containsPair('id', pending),
+          containsPair('progress', 'accepted'),
+        ),
+      ]);
+      final pendingName = 'gcm-task-${pending.substring(0, 32)}';
+      final pendingRow = runtime.containers.singleWhere(
+        (row) => (row['configuration'] as Map)['id'] == pendingName,
+      );
+      final docker = (pendingRow['configuration'] as Map)['docker'] as Map;
+      (docker['State'] as Map)['Status'] = 'removing';
+      expect((await recheck())['records'], [
+        containsPair('progress', 'deleting'),
+      ]);
+      runtime.unavailableInspect = true;
+      expect(
+        (await recheck())['records'],
+        contains(
+          allOf(
+            containsPair('id', pending),
+            containsPair('progress', 'unavailable'),
+          ),
+        ),
+      );
+      runtime.unavailableInspect = false;
+      expect(await registry.storage.readAsString(), before);
+      expect(runtime.deleteCalls, 5);
+      Future<Map<String, dynamic>> execute(
+        String plan,
+        List<String> ids, {
+        bool denied = false,
+      }) => business('project_cleanup_execute', {
+        'path': path,
+        'planId': plan,
+        'approved': ids,
+      }, denied: denied);
+      await execute(originalId, [failures.first], denied: true);
+      final approval = check['planId'] as String;
+      for (final id in [deleted, pending, extra, kept]) {
+        await execute(approval, [id], denied: true);
+      }
+      runtime.deniedDeletes.clear();
+      await registry.updateRetainedContainer(
+        path,
+        kept,
+        (row, _) async => RetainedContainer(
+          id: row.id,
+          name: row.name,
+          keep: true,
+          dependsOn: [dependedOn],
+        ),
+      );
+      final retried = await execute(approval, [failures.first, dependedOn]);
+      expect(retried['deleted'], [failures.first]);
+      expect(retried['skipped'], [containsPair('reason', 'dependency')]);
+      expect(runtime.deleteCalls, 6);
+      final replacementId = '0' * 64;
+      docker['Id'] = replacementId;
+      await registry.registerRetainedContainer(
+        path,
+        replacementId,
+        pendingName,
+      );
+      final originalDirectory = await managed.rename(
+        '${workspace.path}/temporarily-moved',
+      );
+      await managed.create();
+      final deferred = await recheck();
+      expect(deferred['candidates'], isEmpty);
+      expect(
+        deferred['records'],
+        contains(
+          allOf(
+            containsPair('id', pending),
+            containsPair('observation', 'absent'),
+            containsPair('status', 'pending'),
+            containsPair('reconciliation', 'deferred'),
+          ),
+        ),
+      );
+      expect(
+        (await registry.retainedCleanupRecords(path))
+            .singleWhere((row) => row.id == pending)
+            .outcome
+            .status,
+        RetainedCleanupStatus.pending,
+      );
+      await managed.delete();
+      await originalDirectory.rename(managed.path);
+      final finished = await recheck();
+      expect((finished['candidates'] as List).single['id'], unapproved);
+      expect(finished['records'], [
+        allOf(
+          containsPair('observation', 'absent'),
+          containsPair('reconciliation', 'settled'),
+        ),
+      ]);
+      expect(
+        (await DirectoryRegistry(registry.storage).retainedCleanupRecords(path))
+            .singleWhere((row) => row.id == pending)
+            .outcome
+            .status,
+        RetainedCleanupStatus.alreadyAbsent,
+      );
+      expect(
+        (await DirectoryRegistry(registry.storage).retainedContainers(path))
+            .map((row) => row.id),
+        isNot(contains(pending)),
+      );
+      expect(
+        (await registry.retainedContainers(path)).map((row) => row.id),
+        contains(replacementId),
+      );
+      expect((await containers.inspect(pendingName)).dockerId, replacementId);
+      final preview = await business('project_cleanup_plan', {'path': path});
+      expect(preview['retained'], isNot(contains(containsPair('id', pending))));
+      await managed.rename('${workspace.path}/moved');
+      final missing = await recheck();
+      expect(missing['candidates'], isEmpty);
+      expect(missing['records'], [containsPair('progress', 'drifted')]);
+      await managed.create();
+      final rebuilt = await recheck();
+      expect(rebuilt['candidates'], isEmpty);
+      expect(rebuilt['records'], [
+        containsPair('reason', 'directoryIdentityChanged'),
+      ]);
+      await execute(finished['planId'] as String, [unapproved], denied: true);
+      expect(runtime.deleteCalls, 6);
+    },
+  );
+
+  test(
     'reads old image protection through HTTP MCP after the tag moves',
     () async {
       final directory = await workspace.resolveSymbolicLinks();
@@ -1215,6 +1476,8 @@ class _KubernetesImageFixture implements KubernetesReadSession {
 class _DockerIdentityBridge extends FakeContainerBridge {
   bool keepAfterDelete = false;
   bool unavailableInspect = false;
+  final deniedDeletes = <String>{};
+  final pendingDeletes = <String>{};
   Future<void> Function(String)? afterDelete;
 
   String _nativeName(String id) {
@@ -1236,7 +1499,11 @@ class _DockerIdentityBridge extends FakeContainerBridge {
 
   @override
   Future<void> containerDelete(String id, {bool force = false}) async {
-    if (keepAfterDelete) {
+    if (deniedDeletes.contains(id)) {
+      deleteCalls++;
+      throw const BridgeCallException('permission denied');
+    }
+    if (keepAfterDelete || pendingDeletes.contains(id)) {
       deleteCalls++;
     } else {
       await super.containerDelete(_nativeName(id), force: force);

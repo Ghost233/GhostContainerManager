@@ -43,7 +43,9 @@ class _CleanupPlan {
     this.candidates, {
     required this.requestedPath,
     required this.directoryIdentity,
+    this.originalPlanId,
   });
+  final String? originalPlanId;
   final String? requestedPath;
   final String? directoryIdentity;
   final String? project;
@@ -449,8 +451,9 @@ class ProjectCleanup {
       });
 
   Future<Map<String, Object?>> observeRetainedCleanupRecord(
-    RetainedCleanupRecord record,
-  ) async {
+    RetainedCleanupRecord record, {
+    bool includeProgress = false,
+  }) async {
     final data = record.toJson();
     if (!record.outcome.status.needsReadback) return data;
     try {
@@ -460,8 +463,21 @@ class ProjectCleanup {
         _ when live.dockerId == record.id => 'present',
         _ => 'unavailable',
       };
+      if (includeProgress) {
+        final docker = live?.rawConfiguration['docker'];
+        final state = docker is Map ? docker['State'] : null;
+        data['progress'] = switch (data['observation']) {
+          'absent' => 'alreadyAbsent',
+          'present' when state is Map && state['Status'] == 'removing' =>
+            'deleting',
+          'present' when record.outcome.reason == 'stillPresent' => 'accepted',
+          'present' => 'submissionUnverified',
+          _ => 'unavailable',
+        };
+      }
     } on Object {
       data['observation'] = 'unavailable';
+      if (includeProgress) data['progress'] = 'unavailable';
     }
     return data;
   }
@@ -697,9 +713,11 @@ class ProjectCleanup {
     }
     _plans.removeWhere((_, p) => !_clock().isBefore(p.expiresAt));
     _plans.removeWhere(
-      (_, p) => approvalPath == null
-          ? p.project == project && p.path == null
-          : p.path == approvalPath,
+      (_, p) =>
+          p.originalPlanId == null &&
+          (approvalPath == null
+              ? p.project == project && p.path == null
+              : p.path == approvalPath),
     );
     final planId = _token();
     final expires = _clock().add(const Duration(minutes: 30));
@@ -722,6 +740,121 @@ class ProjectCleanup {
       'requiresApproval': true,
       'candidates': candidates,
       'retained': retained,
+    };
+  });
+
+  Future<Map<String, Object?>> recheckRetainedCleanup({
+    required String? project,
+    required String path,
+    required DirectoryRegistry registry,
+    required String originalPlanId,
+  }) => _serial(() async {
+    final history = await registry.retainedCleanupRecords(path);
+    final original = history.where((record) => record.planId == originalPlanId);
+    if (original.isEmpty) {
+      throw const GcmException(GcmErrorCode.notFound, '该管理目录没有此计划的回收记录。');
+    }
+    final latest = {for (final record in history) record.id: record};
+    final identity = await registry.directoryIdentity(path);
+    final retained = identity == null
+        ? const <RetainedContainer>[]
+        : await registry.retainedContainers(path);
+    final owned = {for (final row in retained) row.id: row};
+    final operationPending = (await registry.pendingIntents()).any(
+      (intent) => intent.directory == path,
+    );
+    final candidates = <String, _Resource>{};
+    final records = <Map<String, Object?>>[];
+    for (final record in original) {
+      if (record.outcome.status.needsReadback) {
+        var observation = await observeRetainedCleanupRecord(
+          record,
+          includeProgress: true,
+        );
+        if (observation['observation'] == 'absent') {
+          final settled = await registry.confirmRetainedCleanupAbsent(
+            record,
+            () async {
+              observation = await observeRetainedCleanupRecord(
+                record,
+                includeProgress: true,
+              );
+              return observation['observation'] == 'absent';
+            },
+          );
+          if (settled) {
+            observation['status'] = RetainedCleanupStatus.alreadyAbsent.name;
+            observation['reason'] = 'absenceVerified';
+          }
+          if (observation['observation'] == 'absent') {
+            observation['reconciliation'] = settled ? 'settled' : 'deferred';
+          }
+        }
+        records.add(observation);
+        continue;
+      }
+      if (record.outcome.status != RetainedCleanupStatus.failed ||
+          latest[record.id] != record) {
+        continue;
+      }
+      final row = owned[record.id];
+      String? reason;
+      if (record.directoryIdentity == null) {
+        reason = 'directoryIdentityUnverified';
+      } else if (identity != record.directoryIdentity) {
+        reason = 'directoryIdentityChanged';
+      } else if (row == null || row.name != record.reference) {
+        reason = 'recordChanged';
+      } else if (operationPending) {
+        reason = 'operationPending';
+      } else {
+        try {
+          reason = await _directoryRetention(row, retained, await _all());
+        } on Object {
+          reason = 'readbackUnavailable';
+        }
+      }
+      if (reason == null) {
+        candidates[record.id] = _directoryResource(path, row!);
+      } else {
+        records.add({
+          ...record.toJson(),
+          'reason': reason,
+          'progress': switch (reason) {
+            'missing' => 'alreadyAbsent',
+            'readbackUnavailable' => 'unavailable',
+            _ => 'drifted',
+          },
+        });
+      }
+    }
+    final now = _clock();
+    final expires = now.add(const Duration(minutes: 30));
+    String? planId;
+    if (candidates.isNotEmpty) {
+      _plans.removeWhere((_, plan) => !now.isBefore(plan.expiresAt));
+      planId = _token();
+      _plans[planId] = _CleanupPlan(
+        project,
+        path,
+        expires,
+        candidates,
+        requestedPath: path,
+        directoryIdentity: identity,
+        originalPlanId: originalPlanId,
+      );
+    }
+    return {
+      'path': path,
+      'originalPlanId': originalPlanId,
+      'planId': ?planId,
+      if (planId != null) 'expiresAt': expires.toUtc().toIso8601String(),
+      'requiresApproval': true,
+      'candidates': [
+        for (final row in candidates.values)
+          {...row.data, 'reason': 'failed', 'dataEffect': '删除容器可写层；卷和宿主挂载数据保留'},
+      ],
+      'records': records,
     };
   });
 
@@ -802,6 +935,7 @@ class ProjectCleanup {
             source: source,
             time: _clock(),
             expectedDirectoryIdentity: plan.directoryIdentity!,
+            originalPlanId: plan.originalPlanId,
             reclaim: (row, retained, beforeDelete) async {
               if (jsonEncode(_directoryResource(path, row).data) !=
                   jsonEncode(candidate.data)) {

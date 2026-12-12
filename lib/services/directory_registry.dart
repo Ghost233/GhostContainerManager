@@ -325,7 +325,10 @@ class _RegistryData {
         ),
       if (retainedCleanup.isNotEmpty)
         'retainedCleanup': retainedCleanup.map(
-          (key, record) => MapEntry(key, record.toJson()),
+          (key, record) => MapEntry(key, {
+            ...record.toJson(),
+            'directoryIdentity': ?record.directoryIdentity,
+          }),
         ),
     };
   }
@@ -1238,6 +1241,52 @@ class DirectoryRegistry {
     ];
   }
 
+  /// Settle only the original operation after confirming its native ID is gone.
+  Future<bool> confirmRetainedCleanupAbsent(
+    RetainedCleanupRecord original,
+    Future<bool> Function() verifyAbsence,
+  ) => _locked('.lock', () async {
+    final identity = original.directoryIdentity;
+    if (identity == null) return false;
+    final data = await _read();
+    final key = '${original.planId}:${original.id}';
+    final resourceKey = _resourceKey(original.path, 'container:${original.id}');
+    final record = data.retainedCleanup[key];
+    final resources = data.entries[original.path];
+    if (record == null ||
+        !record.outcome.status.needsReadback ||
+        record.path != original.path ||
+        record.reference != original.reference ||
+        record.directoryIdentity != identity ||
+        data.directoryIdentities[resourceKey] != identity ||
+        data.retained[original.id]?.name != original.reference ||
+        resources == null ||
+        !resources.any((item) => _resourceContainerId(item) == original.id) ||
+        await directoryIdentity(original.path) != identity ||
+        !await verifyAbsence() ||
+        await directoryIdentity(original.path) != identity) {
+      return false;
+    }
+    resources.removeWhere((item) => _resourceContainerId(item) == original.id);
+    data.retained.remove(original.id);
+    data.directoryIdentities.remove(resourceKey);
+    data.retainedCleanup[key] = RetainedCleanupRecord(
+      planId: record.planId,
+      path: record.path,
+      id: record.id,
+      reference: record.reference,
+      source: record.source,
+      time: record.time,
+      directoryIdentity: identity,
+      outcome: (
+        status: RetainedCleanupStatus.alreadyAbsent,
+        reason: 'absenceVerified',
+      ),
+    );
+    await _write(data);
+    return true;
+  });
+
   /// Journals the submission under the same lock that protects registration.
   Future<RetainedCleanupOutcome> reclaimRetainedContainer(
     String path,
@@ -1247,6 +1296,7 @@ class DirectoryRegistry {
     required RetainedCleanupSource source,
     required DateTime time,
     required String expectedDirectoryIdentity,
+    String? originalPlanId,
     required Future<RetainedCleanupOutcome> Function(
       RetainedContainer,
       Iterable<RetainedContainer>,
@@ -1267,6 +1317,7 @@ class DirectoryRegistry {
           source: source,
           time: time,
           outcome: outcome,
+          directoryIdentity: expectedDirectoryIdentity,
         );
         return _write(data);
       }
@@ -1280,6 +1331,20 @@ class DirectoryRegistry {
       if (data.directoryIdentities[resourceKey] != expectedDirectoryIdentity ||
           await directoryIdentity(path) != expectedDirectoryIdentity) {
         return skip('ownerChanged');
+      }
+      if (originalPlanId != null) {
+        final latest = data.retainedCleanup.values
+            .where((record) => record.id == id)
+            .lastOrNull;
+        if (latest?.planId != originalPlanId ||
+            latest?.path != path ||
+            latest?.directoryIdentity != expectedDirectoryIdentity ||
+            latest?.outcome.status != RetainedCleanupStatus.failed) {
+          return (
+            status: RetainedCleanupStatus.skipped,
+            reason: 'attemptChanged',
+          );
+        }
       }
       if (data.retainedCleanup.values.any(
         (row) => row.id == id && row.outcome.status.needsReadback,

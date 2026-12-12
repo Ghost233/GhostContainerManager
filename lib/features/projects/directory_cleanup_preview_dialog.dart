@@ -43,6 +43,7 @@ class _DirectoryCleanupPreviewDialogState
   CleanupPreviewMode _mode = CleanupPreviewMode.history;
   Map<String, Object?>? _report;
   Map<String, Object?>? _execution;
+  Map<String, Object?>? _recheckReport;
   List<Map<String, Object?>>? _records;
   String? _error;
   bool _selecting = false;
@@ -72,6 +73,7 @@ class _DirectoryCleanupPreviewDialogState
       _path = path;
       _report = null;
       _execution = null;
+      _recheckReport = null;
       _records = null;
       _error = null;
     });
@@ -121,7 +123,7 @@ class _DirectoryCleanupPreviewDialogState
           .where((item) => item['action'] == 'removeStoppedContainer')
           .toList();
 
-  Future<void> _approve() async {
+  Future<void> _approve({Map<String, Object?>? recheck}) async {
     final path = _path;
     if (_busy || path == null) return;
     final shown = _retainedCandidates.map((item) => item['id']).toSet();
@@ -130,11 +132,12 @@ class _DirectoryCleanupPreviewDialogState
       _error = null;
     });
     try {
-      final plan = await widget.service.planRetainedContainerCleanup(path);
+      final plan =
+          recheck ?? await widget.service.planRetainedContainerCleanup(path);
       if (!mounted) return;
       final candidates = (plan['candidates'] as List)
           .cast<Map<String, Object?>>()
-          .where((item) => shown.contains(item['id']))
+          .where((item) => recheck != null || shown.contains(item['id']))
           .toList();
       if (candidates.isEmpty) {
         setState(() => _error = '可批准的容器已变化，请重新预览。');
@@ -157,6 +160,7 @@ class _DirectoryCleanupPreviewDialogState
         setState(() {
           _report = null;
           _execution = execution;
+          _recheckReport = null;
           _records = null;
         });
       }
@@ -193,6 +197,27 @@ class _DirectoryCleanupPreviewDialogState
     }
   }
 
+  Future<void> _recheck(String planId) async {
+    final path = _path;
+    if (_busy || path == null) return;
+    setState(() {
+      _loading = true;
+      _recheckReport = null;
+      _error = null;
+    });
+    try {
+      final report = await widget.service.recheckRetainedCleanup(
+        path: path,
+        planId: planId,
+      );
+      if (mounted) setState(() => _recheckReport = report);
+    } catch (_) {
+      if (mounted) setState(() => _error = '无法重查此计划的回收结果。');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -201,6 +226,15 @@ class _DirectoryCleanupPreviewDialogState
     final error = _error;
     final registeredPaths = _registeredPaths;
     final registeredPathsError = _registeredPathsError;
+    final recheck = _recheckReport;
+    final recheckPlans = <String>{
+      if (_execution case {'planId': final String id})
+        if ([
+          'pending',
+          'failed',
+        ].any((key) => (_execution?[key] as List?)?.isNotEmpty ?? false))
+          id,
+    };
     final directoryStatus = switch (report?['directoryStatus']) {
       'missing' => '目录已不存在，以下仍显示已登记资源。',
       'identityChanged' => '目录身份已变化，以下仍显示原有登记。',
@@ -359,12 +393,49 @@ class _DirectoryCleanupPreviewDialogState
                       style: monoTextStyle(context),
                     ),
                 ],
+              for (final plan in recheckPlans)
+                OutlinedButton(
+                  onPressed: _busy ? null : () => _recheck(plan),
+                  child: const Text('重查此计划'),
+                ),
+            ],
+            if (recheck != null) ...[
+              const SizedBox(height: 24),
+              Text('重查结果', style: theme.textTheme.titleSmall),
+              if (recheck['planId'] != null)
+                OutlinedButton(
+                  onPressed: _busy ? null : () => _approve(recheck: recheck),
+                  child: const Text('选择要重新批准的容器…'),
+                )
+              else
+                const Text('没有可重新批准的失败项。'),
+              for (final row
+                  in (recheck['records'] as List).cast<Map<String, Object?>>())
+                _PreviewItem(
+                  item: {
+                    ...row,
+                    'identity': row['id'],
+                    'reasons': [
+                      switch (row['progress']) {
+                        'alreadyAbsent'
+                            when row['reconciliation'] == 'deferred' =>
+                          '原生容器已不存在，原登记未结算',
+                        'alreadyAbsent' => '原生容器已不存在',
+                        'accepted' => '已受理，容器仍存在',
+                        'deleting' => '仍在删除',
+                        'submissionUnverified' => '提交结果未确认，容器仍存在',
+                        'drifted' => '条件已变化，继续保留',
+                        _ => '读回不可用',
+                      },
+                    ],
+                  },
+                ),
             ],
             if (_records case final records?) ...[
               const SizedBox(height: 24),
               Text('最近回收记录', style: theme.textTheme.titleSmall),
               if (records.isEmpty) const Text('暂无回收记录'),
-              for (final record in records)
+              for (final record in records) ...[
                 _PreviewItem(
                   item: {
                     ...record,
@@ -381,6 +452,17 @@ class _DirectoryCleanupPreviewDialogState
                     ],
                   },
                 ),
+                if (record['status'] == 'failed' ||
+                    record['status'] == 'submitted' ||
+                    record['status'] == 'pending')
+                  if (recheckPlans.add(record['planId'] as String))
+                    OutlinedButton(
+                      onPressed: _busy
+                          ? null
+                          : () => _recheck(record['planId'] as String),
+                      child: const Text('重查此计划'),
+                    ),
+              ],
             ],
           ],
         ),

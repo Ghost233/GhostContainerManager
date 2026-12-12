@@ -284,6 +284,22 @@ void registerProjectTools(
       );
     }),
   );
+  registerCatalogTool(
+    service,
+    'project_cleanup_recheck',
+    callback: (args, extra) => guardToolCall(() async {
+      final result = await projectService.recheckRetainedCleanup(
+        path: args['path'] as String,
+        planId: args['planId'] as String,
+      );
+      return (
+        data: result,
+        summary:
+            '可重新批准 ${(result['candidates'] as List).length} 项，'
+            '其余重查结果 ${(result['records'] as List).length} 项。',
+      );
+    }),
+  );
 
   registerCatalogTool(
     service,

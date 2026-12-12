@@ -863,6 +863,36 @@ void main() {
     expect(find.text('已长期保留。可以主动暂停，释放前须先解除长期保留。'), findsOneWidget);
     expect(service.retained, isTrue);
   });
+
+  testWidgets('桌面重查原计划并单独批准失败项', (tester) async {
+    final service = _CleanupPreviewProjectService();
+    await _pumpPage(
+      tester,
+      projectService: service,
+      selectCleanupDirectory: () async => '/workspace',
+    );
+    Future<void> tap(String text) async {
+      final control = find.text(text);
+      await tester.ensureVisible(control);
+      await tester.tap(control);
+      await tester.pumpAndSettle();
+    }
+
+    await tap('目录清理预览…');
+    await tap('选择目录…');
+    await tap('读取回收记录');
+    await tap('重查此计划');
+    expect(service.approvals, isEmpty);
+    expect(find.textContaining('仍在删除'), findsOneWidget);
+    await tap('选择要重新批准的容器…');
+    expect(find.byType(CheckboxListTile), findsOneWidget);
+    expect(find.widgetWithText(TextButton, '暂时保留'), findsOneWidget);
+    await tap('fixture-task-failed');
+    await tap('回收已选（1）');
+    expect(service.approvals, [
+      ['fixture-failed'],
+    ]);
+  });
 }
 
 class _CleanupPreviewProjectService implements ProjectService {
@@ -899,10 +929,55 @@ class _CleanupPreviewProjectService implements ProjectService {
     required List<String> approved,
     RetainedCleanupSource source = RetainedCleanupSource.manual,
   }) async {
-    expect(planId, 'fixture-plan');
+    expect(
+      planId,
+      approved.contains('fixture-failed') ? 'fresh-plan' : 'fixture-plan',
+    );
     expect(source, RetainedCleanupSource.desktop);
     approvals.add(approved);
     return {'deleted': [], 'pending': approved, 'skipped': [], 'failed': []};
+  }
+
+  @override
+  Future<List<RetainedCleanupRecord>> retainedCleanupRecords(
+    String path, {
+    String? planId,
+  }) async => [
+    RetainedCleanupRecord(
+      planId: 'old-plan',
+      path: path,
+      id: 'pending-id',
+      reference: 'pending-task',
+      source: RetainedCleanupSource.mcp,
+      time: DateTime.utc(2026),
+      outcome: (status: RetainedCleanupStatus.pending, reason: 'stillPresent'),
+    ),
+  ];
+
+  @override
+  Future<Map<String, Object?>> observeRetainedCleanupRecord(
+    RetainedCleanupRecord record,
+  ) async => record.toJson();
+
+  @override
+  Future<Map<String, Object?>> recheckRetainedCleanup({
+    required String path,
+    required String planId,
+  }) async {
+    expect(path, '/workspace');
+    expect(planId, 'old-plan');
+    return {
+      'planId': 'fresh-plan',
+      'candidates': [candidate('failed')],
+      'records': [
+        {
+          'id': 'pending-id',
+          'reference': 'pending-task',
+          'progress': 'deleting',
+          'reason': 'stillPresent',
+        },
+      ],
+    };
   }
 
   @override
