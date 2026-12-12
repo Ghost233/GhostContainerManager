@@ -23,6 +23,7 @@ import 'errors.dart';
 import 'image_deletion_audit.dart';
 import 'image_models.dart';
 import 'image_service.dart';
+import 'kubernetes_service.dart';
 import 'project_build_log_store.dart';
 import 'project_cleanup.dart';
 
@@ -821,6 +822,79 @@ class ProjectService {
       resolved.project,
       () => _cleanup.plan(resolved.project),
     );
+  }
+
+  Future<List<String>> registeredCleanupDirectories() =>
+      directoryRegistry.registeredDirectories();
+
+  /// Observes the directory without registering resources or issuing approval.
+  Future<Map<String, Object?>> previewDirectoryCleanup({
+    required String path,
+    required CleanupPreviewMode mode,
+    KubernetesService? kubernetes,
+  }) async {
+    if (!path.startsWith('/') || path.contains('\x00')) {
+      _invalid('请指定绝对管理目录。');
+    }
+    final String canonical;
+    final available = await Directory(path).exists();
+    if (available) {
+      canonical = await _cleanupDirectory(path);
+    } else {
+      canonical = Uri.file(path).normalizePath().toFilePath();
+    }
+    final registered = (await registeredCleanupDirectories()).contains(
+      canonical,
+    );
+    if (!available && !registered) _invalid('管理目录不存在且没有历史登记。');
+    final protection = available
+        ? (registered ? 'directoryIdentityUnverified' : null)
+        : 'directoryMissing';
+    final retained = <Map<String, Object?>>[];
+    final unavailable = <Map<String, Object?>>[];
+    final unassociated = <Map<String, Object?>>[];
+    await _cleanup.appendDockerCleanupPreview(
+      directoryRegistry,
+      canonical,
+      mode,
+      directoryProtection: protection,
+      retained: retained,
+      unavailable: unavailable,
+      unassociated: unassociated,
+    );
+    if (kubernetes == null) {
+      unavailable.add({
+        'reference': 'Kubernetes',
+        'reason': 'capabilityUnavailable',
+        'action': 'retain',
+      });
+    } else {
+      await appendKubernetesCleanupPreview(
+        kubernetes,
+        directoryRegistry,
+        canonical,
+        mode,
+        retained: retained,
+        unavailable: unavailable,
+        unassociated: unassociated,
+      );
+    }
+    return {
+      'path': canonical,
+      'mode': mode.name,
+      'executable': false,
+      'directoryStatus': !available
+          ? 'missing'
+          : registered
+          ? 'identityUnverified'
+          : 'available',
+      'requiresApproval': true,
+      'candidates': const <Map<String, Object?>>[],
+      'retained': retained,
+      'confirmationRequired': const <Map<String, Object?>>[],
+      'unavailable': unavailable,
+      'unassociated': unassociated,
+    };
   }
 
   Future<Map<String, Object?>> releaseProjectResourceKeep({

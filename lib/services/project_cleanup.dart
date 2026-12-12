@@ -17,7 +17,11 @@ import 'image_deletion_audit.dart';
 import 'image_models.dart';
 import 'image_service.dart';
 
+part 'directory_cleanup_preview.dart';
+
 const _projectLabel = 'com.ghost233.project';
+
+enum CleanupPreviewMode { history, workspace, deep }
 
 class _Resource {
   _Resource(this.data);
@@ -454,29 +458,36 @@ class ProjectCleanup {
           ? 'missing'
           : 'identityChanged';
     }
-    if (!_matchesRetained(live, row)) return 'identityChanged';
+    return _directoryProtection(live, row, retained, legacy).firstOrNull;
+  }
+
+  static List<String> _directoryProtection(
+    ContainerSnapshotInfo live,
+    RetainedContainer row,
+    Iterable<RetainedContainer> retained,
+    List<_Resource> legacy,
+  ) {
+    if (!_matchesRetained(live, row)) return ['identityChanged'];
     final exit = _stoppedExit(live);
-    if (exit == null) {
-      return live.state == ContainerState.stopped
-          ? 'notExited'
-          : live.state.wireName;
-    }
-    if (row.keep) return 'keep';
-    if (exit != row.collectedExit) return 'resultsPending';
-    if (retained.any((other) => other.dependsOn.contains(row.id))) {
-      return 'dependency';
-    }
-    if (legacy.any(
-      (record) =>
-          record.kind == 'container' &&
-          (record.reference == row.id ||
-              (record.reference == row.name &&
-                  record.identity ==
-                      live.createdAt?.toUtc().toIso8601String())),
-    )) {
-      return 'projectReference';
-    }
-    return null;
+    return [
+      if (exit == null)
+        live.state == ContainerState.stopped
+            ? 'notExited'
+            : live.state.wireName,
+      if (row.keep) 'keep',
+      if (exit != null && exit != row.collectedExit) 'resultsPending',
+      if (retained.any((other) => other.dependsOn.contains(row.id)))
+        'dependency',
+      if (legacy.any(
+        (record) =>
+            record.kind == 'container' &&
+            (record.reference == row.id ||
+                (record.reference == row.name &&
+                    record.identity ==
+                        live.createdAt?.toUtc().toIso8601String())),
+      ))
+        'projectReference',
+    ];
   }
 
   static bool _matchesRetained(

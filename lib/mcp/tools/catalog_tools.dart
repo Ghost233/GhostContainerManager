@@ -67,7 +67,9 @@ ToolCallbackRegistry buildBusinessToolRegistry({
   final compose = composeService;
   if (compose != null) registerComposeTools(registry, compose);
   final project = projectService;
-  if (project != null) registerProjectTools(registry, project);
+  if (project != null) {
+    registerProjectTools(registry, project, kubernetes: kubernetesService);
+  }
   final registrySvc = registryService;
   if (registrySvc != null) registerRegistryTools(registry, registrySvc);
   if (kubernetesService != null) {

@@ -14,10 +14,12 @@ import '../../app/placeholders.dart';
 import '../../services/container_service.dart';
 import '../../services/image_footprint_service.dart';
 import '../../services/image_service.dart';
+import '../../services/kubernetes_service.dart';
 import '../../services/project_service.dart';
 import '../../ui/text.dart';
 import '../containers/containers_page.dart' show AppOwnedTag;
 import '../system/readiness_controller.dart';
+import 'directory_cleanup_preview_dialog.dart';
 import 'project_detail.dart';
 
 /// 项目列表页：工具栏（搜索/磁盘快照刷新/新建）+ 表头 + 行列表。
@@ -29,6 +31,8 @@ class ProjectsPage extends StatefulWidget {
     required this.imageService,
     required this.controller,
     this.footprintService,
+    this.kubernetes,
+    this.selectCleanupDirectory,
     required this.onOpenRuntime,
   });
 
@@ -36,6 +40,8 @@ class ProjectsPage extends StatefulWidget {
   final ContainerService containerService;
   final ImageService imageService;
   final ReadinessController controller;
+  final KubernetesService? kubernetes;
+  final Future<String?> Function()? selectCleanupDirectory;
 
   /// Optional seam for widget tests; production owns one shared cache service.
   final ImageFootprintService? footprintService;
@@ -194,10 +200,21 @@ class _ProjectsPageState extends State<ProjectsPage> {
   @override
   Widget build(BuildContext context) {
     if (!_ready) {
-      return PlaceholderSectionPage(
-        title: '项目',
-        controller: widget.controller,
-        onOpenRuntime: widget.onOpenRuntime,
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 12, 24, 8),
+            child: _cleanupPreviewButton(),
+          ),
+          Expanded(
+            child: PlaceholderSectionPage(
+              title: '项目',
+              controller: widget.controller,
+              onOpenRuntime: widget.onOpenRuntime,
+            ),
+          ),
+        ],
       );
     }
     final selected = _selectedProject;
@@ -226,7 +243,10 @@ class _ProjectsPageState extends State<ProjectsPage> {
     final theme = Theme.of(context);
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 12, 24, 8),
-      child: Row(
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 240),
@@ -245,7 +265,6 @@ class _ProjectsPageState extends State<ProjectsPage> {
               ),
             ),
           ),
-          const Spacer(),
           // 全局磁盘快照（df）：工具栏单一展示位（第 7 条）。
           if (_diskBytes != null)
             Padding(
@@ -267,7 +286,6 @@ class _ProjectsPageState extends State<ProjectsPage> {
               padding: const EdgeInsets.symmetric(horizontal: 12),
             ),
           ),
-          const SizedBox(width: 8),
           FilledButton.icon(
             key: const Key('init-project-button'),
             onPressed: _initProject,
@@ -278,7 +296,27 @@ class _ProjectsPageState extends State<ProjectsPage> {
               padding: const EdgeInsets.symmetric(horizontal: 12),
             ),
           ),
+          _cleanupPreviewButton(),
         ],
+      ),
+    );
+  }
+
+  Widget _cleanupPreviewButton() {
+    return OutlinedButton.icon(
+      onPressed: () => showDialog<void>(
+        context: context,
+        builder: (context) => DirectoryCleanupPreviewDialog(
+          service: widget.service,
+          kubernetes: widget.kubernetes,
+          selectDirectory: widget.selectCleanupDirectory,
+        ),
+      ),
+      icon: const Icon(Icons.fact_check_outlined, size: 16),
+      label: const Text('目录清理预览…'),
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(0, 32),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
       ),
     );
   }

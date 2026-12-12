@@ -251,6 +251,7 @@ class _AppShellState extends State<AppShell> {
           service: widget.projects,
           containerService: widget.containers,
           imageService: widget.images,
+          kubernetes: widget.kubernetes,
           controller: widget.readiness,
           onOpenRuntime: () =>
               setState(() => _selected = kSidebarItems.indexOf('运行时')),

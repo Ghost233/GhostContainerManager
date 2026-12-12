@@ -222,11 +222,14 @@ class DockerContainerBridge
     final rows = <Map<String, Object?>>[];
     // Bounded argv; deleted containers between list and inspect are surfaced.
     for (var i = 0; i < ids.length; i += 100) {
-      final values = await _json([
-        'container',
-        'inspect',
-        ...ids.skip(i).take(100),
-      ]) as List;
+      final batch = ids.skip(i).take(100).toSet();
+      final values = await _json(['container', 'inspect', ...batch]) as List;
+      if (values.length != batch.length ||
+          values.any((value) => value is! Map || !batch.remove(value['Id']))) {
+        throw const BridgeCallException(
+          'Incomplete Docker container inventory',
+        );
+      }
       rows.addAll(
         values.map(
           (v) => normalizeContainer(Map<String, Object?>.from(v as Map)),

@@ -13,6 +13,9 @@ import 'package:mcp_dart/mcp_dart.dart';
 import '../tool_catalog.dart';
 import '../tool_registrar.dart';
 
+import '../../services/errors.dart';
+import '../../services/kubernetes_service.dart';
+import '../../services/project_cleanup.dart';
 import '../../services/project_service.dart';
 import 'pagination.dart';
 import 'system_tools.dart';
@@ -21,8 +24,9 @@ import 'system_tools.dart';
 /// module only translates MCP schemas, progress, cancellation and summaries.
 void registerProjectTools(
   ToolRegistrar service,
-  ProjectService projectService,
-) {
+  ProjectService projectService, {
+  KubernetesService? kubernetes,
+}) {
   registerCatalogTool(
     service,
     'project_list',
@@ -173,6 +177,27 @@ void registerProjectTools(
     service,
     'project_cleanup_plan',
     callback: (args, extra) => guardToolCall(() async {
+      if (args['mode'] case final String mode) {
+        final path = args['path'] as String?;
+        if (path == null || args['project'] != null) {
+          throw const GcmException(
+            GcmErrorCode.invalidArgument,
+            '显式回收预览模式需要 path，不能同时指定 project。',
+          );
+        }
+        final preview = await projectService.previewDirectoryCleanup(
+          path: path,
+          mode: CleanupPreviewMode.values.byName(mode),
+          kubernetes: kubernetes,
+        );
+        return (
+          data: preview,
+          summary:
+              '${preview['path']} · $mode，只读预览：'
+              '${(preview['candidates'] as List).length} 个候选，'
+              '${(preview['unavailable'] as List).length} 项无法读取',
+        );
+      }
       final result = await projectService.planProjectCleanup(
         project: args['project'] as String?,
         path: args['path'] as String?,

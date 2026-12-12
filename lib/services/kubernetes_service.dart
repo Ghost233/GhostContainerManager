@@ -8,6 +8,7 @@ import 'errors.dart';
 import 'kubernetes_joint_test.dart';
 import 'kubernetes_project_config.dart';
 import 'kubernetes_test_run.dart';
+import 'project_cleanup.dart' show CleanupPreviewMode;
 export 'kubernetes_joint_test.dart';
 export 'kubernetes_test_run.dart' show KubernetesTestCleanup;
 
@@ -15,6 +16,7 @@ part 'kubernetes_workspace_tests.dart';
 part 'kubernetes_test_retention.dart';
 part 'kubernetes_test_cancellation.dart';
 part 'kubernetes_joint_tests.dart';
+part 'kubernetes_cleanup_preview.dart';
 
 enum KubernetesOwnershipKind { workspace, system, public, unassociated }
 
@@ -707,8 +709,9 @@ class KubernetesService {
     KubernetesReadSession session,
     String path, {
     String? labelSelector,
+    List<Map<String, dynamic>>? observedItems,
   }) async {
-    final items = <Map<String, dynamic>>[];
+    final items = observedItems ?? <Map<String, dynamic>>[];
     final tokens = <String>{};
     String? token;
     do {

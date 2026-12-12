@@ -8,6 +8,8 @@ import 'package:ghost_container_manager/mcp/tool_registrar.dart';
 import 'package:ghost_container_manager/mcp/tools/catalog_tools.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
+import 'package:ghost_container_manager/services/kubernetes_service.dart';
+import 'package:ghost_container_manager/services/project_cleanup.dart';
 import 'package:ghost_container_manager/services/project_build_log_store.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 import 'package:mcp_dart/mcp_dart.dart';
@@ -423,6 +425,17 @@ void main() {
 }
 
 class _FakeProjectService implements ProjectService {
+  @override
+  Future<List<String>> registeredCleanupDirectories() =>
+      throw UnsupportedError('Not used');
+
+  @override
+  Future<Map<String, Object?>> previewDirectoryCleanup({
+    required String path,
+    required CleanupPreviewMode mode,
+    KubernetesService? kubernetes,
+  }) => throw UnsupportedError('Not used');
+
   @override
   DirectoryRegistry get directoryRegistry => throw UnsupportedError('Not used');
 

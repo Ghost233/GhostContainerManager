@@ -4,9 +4,17 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
+import 'package:ghost_container_manager/bridge/project_cli_adapter.dart';
 import 'package:ghost_container_manager/mcp/mcp_server.dart';
+import 'package:ghost_container_manager/mcp/tool_catalog.dart';
+import 'package:mcp_dart/mcp_dart.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
+import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/image_service.dart';
+import 'package:ghost_container_manager/services/project_service.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
+
+import '../services/container_service_test.dart' show snapshotPayload;
 
 /// End-to-end evidence for issue #16 acceptance 3: an MCP client speaking
 /// Streamable HTTP calls the system_* tools and gets structured results;
@@ -14,15 +22,28 @@ import 'package:ghost_container_manager/services/system_service.dart';
 void main() {
   late FakeContainerBridge bridge;
   late GcmMcpServer server;
+  late Directory workspace;
+  late ContainerService containers;
   final http = HttpClient();
 
   Uri endpoint() => Uri.parse('http://127.0.0.1:${server.boundPort}/mcp');
 
   setUp(() async {
-    bridge = FakeContainerBridge();
+    workspace = await Directory.systemTemp.createTemp('gcm-http-preview-');
+    bridge = _DockerIdentityBridge();
+    containers = ContainerService(bridge: bridge);
     server = GcmMcpServer(
       systemService: SystemService(bridge: bridge),
-      containerService: ContainerService(bridge: bridge),
+      containerService: containers,
+      projectService: ProjectService(
+        cli: BridgeProjectCli(bridge),
+        containerService: containers,
+        imageService: ImageService(bridge: bridge),
+        resourceDirectory: '${workspace.path}/resources',
+        directoryRegistry: DirectoryRegistry(
+          File('${workspace.path}/registry'),
+        ),
+      ),
       port: 0,
       enableJsonResponse: true,
     );
@@ -31,6 +52,8 @@ void main() {
 
   tearDown(() async {
     await server.stop();
+    await containers.dispose();
+    await workspace.delete(recursive: true);
   });
 
   /// Sends one JSON-RPC message; returns (statusCode, decoded body, headers).
@@ -112,6 +135,221 @@ void main() {
     final names = tools.map((t) => (t as Map)['name']).toSet();
     expect(names, containsAll(['gcm_help', 'gcm_call']));
   });
+
+  test(
+    'cleanup preview discovers modes, reads results and cannot execute',
+    () async {
+      final (session, version) = await initialize();
+      var id = 20;
+      Future<Map> call(String name, Map<String, Object?> arguments) async {
+        final (status, body, _) = await rpc(
+          {
+            'jsonrpc': '2.0',
+            'id': id++,
+            'method': 'tools/call',
+            'params': {'name': name, 'arguments': arguments},
+          },
+          sessionId: session,
+          protocolVersion: version,
+        );
+        expect(status, 200);
+        return body!['result'] as Map;
+      }
+
+      final help = await call('gcm_help', {'tool': 'project_cleanup_plan'});
+      final tool = (help['structuredContent'] as Map)['tool'] as Map;
+      final schema = catalogEntryByName('project_cleanup_plan')!.outputSchema;
+      expect(tool['outputSchema'], schema.toJson());
+      expect(tool['inputSchema']['properties']['mode']['enum'], [
+        'history',
+        'workspace',
+        'deep',
+      ]);
+      final path = await workspace.resolveSymbolicLinks();
+      for (final mode in ['history', 'workspace', 'deep']) {
+        final result = await call('gcm_call', {
+          'tool': 'project_cleanup_plan',
+          'arguments': {'path': path, 'mode': mode},
+        });
+        expect(result['isError'], isNot(true));
+        final preview = result['structuredContent'] as Map;
+        schema.validate(preview);
+        expect(preview['path'], path);
+        expect(preview['mode'], mode);
+        expect(preview['executable'], false);
+        expect(preview.containsKey('planId'), isFalse);
+      }
+      for (final arguments in [
+        {'path': path, 'mode': 'unknown'},
+        {'project': 'demo', 'mode': 'history'},
+      ]) {
+        final denied = await call('gcm_call', {
+          'tool': 'project_cleanup_plan',
+          'arguments': arguments,
+        });
+        expect(denied['isError'], true);
+      }
+      expect(await File('$path/registry').exists(), isFalse);
+
+      final managed = await Directory('$path/managed').create();
+      final child = await Directory('${managed.path}/child').create();
+      final alias = await Link('$path/alias').create(managed.path);
+      final registry = DirectoryRegistry(File('$path/registry'));
+      final parentId = 'a' * 64;
+      final childId = 'b' * 64;
+      final unknownId = 'c' * 64;
+      final firstTask = 'd' * 64;
+      final secondTask = 'e' * 64;
+      const finishedAt = '2026-10-20T09:00:00Z';
+      for (final (taskId, suffix) in [(firstTask, 'd'), (secondTask, 'e')]) {
+        final name = 'gcm-task-${suffix * 32}';
+        final row = snapshotPayload(
+          id: name,
+          status: 'stopped',
+          labels: {composeTaskLabel: name},
+        );
+        (row['configuration'] as Map)['docker'] = {
+          'Id': taskId,
+          'State': {
+            'Status': 'exited',
+            'Running': false,
+            'FinishedAt': finishedAt,
+          },
+        };
+        bridge.containers.add(row);
+        await registry.registerRetainedContainer(managed.path, taskId, name);
+        await registry.updateRetainedContainer(
+          managed.path,
+          taskId,
+          (row, _) async => RetainedContainer(
+            id: row.id,
+            name: row.name,
+            collectedExit: finishedAt,
+          ),
+        );
+      }
+      for (final (name, identity) in [
+        ('owned', parentId),
+        ('child', childId),
+        ('unrecorded', unknownId),
+      ]) {
+        final row = snapshotPayload(
+          id: name,
+          status: 'stopped',
+          labels: {'com.docker.compose.project': 'shared-name'},
+        );
+        (row['configuration'] as Map)['docker'] = {'Id': identity};
+        bridge.containers.add(row);
+      }
+      await registry.registerContainer(managed.path, parentId);
+      await registry.registerContainer(child.path, childId);
+      final before = await registry.storage.readAsString();
+      Future<Map> business(String tool, Map<String, Object?> args) async {
+        final result = await call('gcm_call', {
+          'tool': tool,
+          'arguments': args,
+        });
+        expect(result['isError'], isNot(true), reason: '$result');
+        return result['structuredContent'] as Map;
+      }
+
+      final record = await business('project_resource_record', {
+        'project': 'compat',
+        'kind': 'container',
+        'reference': 'owned',
+        'purpose': 'acceptance',
+        'temporary': true,
+        'resultsCollected': true,
+      });
+      final legacy = await business('project_cleanup_plan', {
+        'project': 'compat',
+      });
+      expect((legacy['candidates'] as List).single['id'], record['id']);
+      expect(legacy.containsKey('mode'), isFalse);
+      schema.validate(legacy);
+      final directoryPlan = await business('project_cleanup_plan', {
+        'path': managed.path,
+      });
+      schema.validate(directoryPlan);
+      expect((directoryPlan['candidates'] as List).map((row) => row['id']), [
+        firstTask,
+        secondTask,
+      ]);
+      final previews = await Future.wait(
+        ['history', 'workspace', 'deep'].map(
+          (mode) => business('project_cleanup_plan', {
+            'path': mode == 'workspace' ? managed.path : alias.path,
+            'mode': mode,
+          }),
+        ),
+      );
+      for (final result in previews) {
+        expect(result['path'], managed.path);
+        expect(result['directoryStatus'], 'identityUnverified');
+        expect(result['candidates'], isEmpty);
+        expect(
+          result['retained'],
+          contains(containsPair('identity', parentId)),
+        );
+        expect(
+          result['retained'],
+          isNot(contains(containsPair('identity', childId))),
+        );
+        expect(
+          result['unassociated'],
+          contains(containsPair('identity', unknownId)),
+        );
+      }
+      bridge.containerListThrows = true;
+      final incomplete = await business('project_cleanup_plan', {
+        'path': managed.path,
+        'mode': 'history',
+      });
+      expect(incomplete['candidates'], isEmpty);
+      expect(
+        incomplete['unavailable'],
+        contains(containsPair('reason', 'inventoryIncomplete')),
+      );
+      expect(
+        incomplete['retained'],
+        contains(containsPair('identity', parentId)),
+      );
+      bridge.containerListThrows = false;
+      expect(await registry.storage.readAsString(), before);
+      expect(bridge.deleteCalls, 0);
+      final denied = await call('gcm_call', {
+        'tool': 'project_cleanup_execute',
+        'arguments': {
+          'project': 'compat',
+          'planId': legacy['planId'],
+          'approved': [childId],
+        },
+      });
+      expect(denied['isError'], true);
+      final executed = await business('project_cleanup_execute', {
+        'project': 'compat',
+        'planId': legacy['planId'],
+        'approved': [record['id']],
+      });
+      expect(executed['deleted'], [record['id']]);
+      expect(bridge.deleteCalls, 1);
+      final directoryResult = await business('project_cleanup_execute', {
+        'path': alias.path,
+        'planId': directoryPlan['planId'],
+        'approved': [firstTask],
+      });
+      expect(directoryResult['deleted'], [firstTask]);
+      expect(bridge.deleteCalls, 2);
+      expect(
+        (await registry.retainedContainers(managed.path)).map((row) => row.id),
+        [secondTask],
+      );
+      expect(
+        bridge.containers.map((row) => (row['configuration'] as Map)['id']),
+        ['gcm-task-${'e' * 32}', 'child', 'unrecorded'],
+      );
+    },
+  );
 
   test('system_status 返回结构化结果（两级错误模型成功路径）', () async {
     final (sessionId, protocolVersion) = await initialize();
@@ -291,4 +529,23 @@ void main() {
       isEmpty,
     );
   });
+}
+
+class _DockerIdentityBridge extends FakeContainerBridge {
+  String _nativeName(String id) {
+    for (final row in containers) {
+      final config = row['configuration'] as Map;
+      final docker = config['docker'];
+      if (docker is Map && docker['Id'] == id) return config['id'] as String;
+    }
+    return id;
+  }
+
+  @override
+  Future<Map<String, Object?>> containerInspect(String id) =>
+      super.containerInspect(_nativeName(id));
+
+  @override
+  Future<void> containerDelete(String id, {bool force = false}) =>
+      super.containerDelete(_nativeName(id), force: force);
 }

@@ -580,6 +580,25 @@ class DirectoryRegistry {
     return List.unmodifiable((await _read()).entries[identity] ?? <String>[]);
   }
 
+  Future<List<String>> registeredDirectories() async {
+    final data = await _read();
+    return {
+      ...data.entries.keys,
+      for (final namespaces in data.kubernetes.values) ...namespaces.values,
+      for (final intent in data.intents.values) intent.directory,
+    }.toList()..sort();
+  }
+
+  Future<Map<String, List<String>>> kubernetesNamespaceRegistrations(
+    String canonicalDirectory,
+  ) async => {
+    for (final target in (await _read()).kubernetes.entries)
+      target.key: [
+        for (final namespace in target.value.entries)
+          if (namespace.value == canonicalDirectory) namespace.key,
+      ],
+  };
+
   /// Current registry ownership indexed by complete runtime container ID.
   Future<Map<String, String>> containerOwners() async => {
     for (final entry in (await _read()).entries.entries)
@@ -896,10 +915,18 @@ class DirectoryRegistry {
 
   Future<List<RetainedContainer>> retainedContainers(String path) async {
     final directory = await canonicalPath(path);
+    return retainedContainerRegistrations(directory);
+  }
+
+  Future<List<RetainedContainer>> retainedContainerRegistrations(
+    String canonicalDirectory,
+  ) async {
     final data = await _read();
     return [
       for (final id
-          in (data.entries[directory] ?? []).map(_resourceContainerId).toSet())
+          in (data.entries[canonicalDirectory] ?? [])
+              .map(_resourceContainerId)
+              .toSet())
         ?data.retained[id],
     ];
   }

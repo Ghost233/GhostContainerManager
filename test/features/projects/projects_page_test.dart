@@ -10,6 +10,7 @@ import 'package:ghost_container_manager/features/system/readiness_controller.dar
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/image_footprint_service.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
+import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import 'package:ghost_container_manager/services/project_build_log_store.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 import 'package:ghost_container_manager/services/project_cleanup.dart';
@@ -64,6 +65,8 @@ _pumpPage(
   FakeProjectCli? cli,
   ImageFootprintService? footprintService,
   List<String>? projectPaths,
+  ProjectService? projectService,
+  Future<String?> Function()? selectCleanupDirectory,
 }) async {
   final fakeBridge = bridge ?? FakeContainerBridge();
   final fakeCli = cli ?? FakeProjectCli();
@@ -75,16 +78,18 @@ _pumpPage(
   final containers = ContainerService(bridge: fakeBridge);
   addTearDown(containers.dispose);
   final images = ImageService(bridge: fakeBridge);
-  final service = ProjectService(
-    cli: fakeCli,
-    containerService: containers,
-    imageService: images,
-    cleanup: ProjectCleanup(containers: containers, images: images),
-    projectPaths: projectPaths ?? const [],
-    buildLogDirectory: Directory.systemTemp
-        .createTempSync('gcm-projects-page-logs-')
-        .path,
-  );
+  final service =
+      projectService ??
+      ProjectService(
+        cli: fakeCli,
+        containerService: containers,
+        imageService: images,
+        cleanup: ProjectCleanup(containers: containers, images: images),
+        projectPaths: projectPaths ?? const [],
+        buildLogDirectory: Directory.systemTemp
+            .createTempSync('gcm-projects-page-logs-')
+            .path,
+      );
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
@@ -94,6 +99,7 @@ _pumpPage(
           imageService: images,
           controller: readiness,
           footprintService: footprintService ?? _FakeImageFootprintService(),
+          selectCleanupDirectory: selectCleanupDirectory,
           onOpenRuntime: () {},
         ),
       ),
@@ -703,6 +709,130 @@ void main() {
     await _pumpPage(tester, bridge: fixture.bridge, cli: fixture.cli);
     expect(find.text('＋ 从目录新建项目…'), findsOneWidget);
   });
+
+  testWidgets('项目列表可打开目录清理预览', (tester) async {
+    final service = _CleanupPreviewProjectService();
+    await _pumpPage(
+      tester,
+      projectService: service,
+      selectCleanupDirectory: () async => '/workspace-alias',
+    );
+    await tester.tap(find.text('目录清理预览…'));
+    await tester.pumpAndSettle();
+    final run = find.text('生成预览');
+    await tester.tap(find.text('选择目录…'));
+    await tester.pumpAndSettle();
+    await tester.tap(run);
+    await tester.pumpAndSettle();
+    expect(find.text('/workspace'), findsOneWidget);
+    expect(find.text('清理候选（1）'), findsOneWidget);
+    expect(find.text('保留（1）'), findsOneWidget);
+    expect(find.text('需要明确确认（1）'), findsOneWidget);
+    expect(find.text('无法检查（1）'), findsOneWidget);
+    expect(find.text('未关联（1）'), findsOneWidget);
+    expect(find.text('数据影响：测试卷中的数据需先确认'), findsOneWidget);
+    expect(find.text('执行清理'), findsNothing);
+
+    await tester.tap(find.text('工作区清理'));
+    await tester.pumpAndSettle();
+    expect(find.text('清理候选（1）'), findsNothing);
+    await tester.tap(run);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('预览失败'), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '生成预览'))
+          .onPressed,
+      isNotNull,
+    );
+
+    await tester.tap(find.byType(DropdownButton<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('/missing-workspace').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('深度清理'));
+    await tester.pumpAndSettle();
+    await tester.tap(run);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('目录已不存在'), findsOneWidget);
+    expect(service.calls, [
+      (path: '/workspace-alias', mode: CleanupPreviewMode.history),
+      (path: '/workspace-alias', mode: CleanupPreviewMode.workspace),
+      (path: '/missing-workspace', mode: CleanupPreviewMode.deep),
+    ]);
+  });
+
+  testWidgets('Docker 未就绪时仍可打开目录清理预览', (tester) async {
+    tester.view.physicalSize = const Size(480, 700);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final bridge = FakeContainerBridge()..binaryPath = null;
+    await _pumpPage(
+      tester,
+      bridge: bridge,
+      projectService: _CleanupPreviewProjectService(),
+    );
+    expect(find.text('运行时未就绪，项目暂不可用'), findsOneWidget);
+    await tester.tap(find.text('目录清理预览…'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择已登记目录'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _CleanupPreviewProjectService implements ProjectService {
+  final calls = <({String path, CleanupPreviewMode mode})>[];
+
+  @override
+  Future<List<ProjectSummary>> listProjects() async => [];
+
+  @override
+  Future<int> diskUsageBytes() async => 0;
+
+  @override
+  Future<List<String>> registeredCleanupDirectories() async => [
+    '/missing-workspace',
+  ];
+
+  @override
+  Future<Map<String, Object?>> previewDirectoryCleanup({
+    required String path,
+    required CleanupPreviewMode mode,
+    KubernetesService? kubernetes,
+  }) async {
+    calls.add((path: path, mode: mode));
+    if (mode == CleanupPreviewMode.workspace) {
+      throw StateError('运行时不可用');
+    }
+    return {
+      'path': path == '/workspace-alias' ? '/workspace' : path,
+      'mode': mode.name,
+      'directoryStatus': mode == CleanupPreviewMode.deep
+          ? 'missing'
+          : 'available',
+      'candidates': [
+        {'reference': 'old-container'},
+      ],
+      'retained': [
+        {'reference': 'active-container', 'reason': '仍在运行'},
+      ],
+      'confirmationRequired': [
+        {'identity': 'test-volume', 'dataEffect': '测试卷中的数据需先确认'},
+      ],
+      'unavailable': [
+        {'reason': '无法读取 Kubernetes 目标'},
+      ],
+      'unassociated': [
+        {'reference': 'unlinked-image'},
+      ],
+    };
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _FakeImageFootprintService implements ImageFootprintService {

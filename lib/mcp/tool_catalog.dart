@@ -13,6 +13,8 @@ library;
 
 import 'package:mcp_dart/mcp_dart.dart';
 
+import '../services/project_cleanup.dart';
+
 import 'tool_registrar.dart';
 
 const String _prefixPattern = r'^[a-z0-9][a-z0-9.-]{0,126}$';
@@ -1731,9 +1733,17 @@ final List<ToolCatalogEntry> kToolCatalog = [
     domain: 'project',
     title: 'Plan Project Cleanup',
     description:
-        '预览管理目录或项目的清理候选及保留原因。path 可用于预览明确留存的 Compose 容器，'
-        '返回完整 ID、产物收集状态、依赖及数据影响。计划有效 30 分钟，新的同范围计划替换旧计划，应用重启后失效。',
-    inputSchema: _selectorInput(),
+        '传绝对管理目录 path 和 mode（history/workspace/deep）读取只读回收预览。'
+        '开工先检查以复用已有环境，结束后在移除工作树前检查，并分别报告业务测试与资源收尾结果。'
+        '显式模式不发放执行计划。如帮助未声明 mode，请报告未检查，禁止回退调用旧计划。'
+        '省略 mode 沿用旧客户端范围和 30 分钟审批计划；显式同范围旧计划会替换先前计划。',
+    inputSchema: _selectorInput(
+      properties: {
+        'mode': JsonString(
+          enumValues: CleanupPreviewMode.values.map((m) => m.name).toList(),
+        ),
+      },
+    ),
     outputSchema: const JsonObject(
       properties: {
         'project': JsonString(),
@@ -1743,14 +1753,48 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'requiresApproval': JsonBoolean(),
         'candidates': JsonArray(items: JsonObject()),
         'retained': JsonArray(items: JsonObject()),
+        'mode': JsonString(enumValues: ['history', 'workspace', 'deep']),
+        'executable': JsonBoolean(),
+        'directoryStatus': JsonString(
+          enumValues: ['available', 'missing', 'identityUnverified'],
+        ),
+        'confirmationRequired': JsonArray(items: JsonObject()),
+        'unavailable': JsonArray(items: JsonObject()),
+        'unassociated': JsonArray(items: JsonObject()),
       },
-      required: [
-        'planId',
-        'expiresAt',
-        'requiresApproval',
-        'candidates',
-        'retained',
-      ],
+      required: ['requiresApproval', 'candidates', 'retained'],
+      additionalProperties: false,
+      extra: {
+        'if': {
+          'required': ['mode'],
+        },
+        'then': {
+          'required': [
+            'path',
+            'directoryStatus',
+            'executable',
+            'confirmationRequired',
+            'unavailable',
+            'unassociated',
+          ],
+          'properties': {
+            'executable': {'const': false},
+          },
+          'not': {
+            'anyOf': [
+              {
+                'required': ['planId'],
+              },
+              {
+                'required': ['expiresAt'],
+              },
+            ],
+          },
+        },
+        'else': {
+          'required': ['planId', 'expiresAt'],
+        },
+      },
     ),
     annotations: _annotations('Plan Project Cleanup'),
   ),
