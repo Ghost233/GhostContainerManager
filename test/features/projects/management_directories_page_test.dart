@@ -50,7 +50,7 @@ void main() {
           ),
         ),
       );
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await _waitForVisible(tester, find.text('已登记 · 2'));
     });
     await tester.pumpAndSettle();
     final search = find.byType(TextField);
@@ -64,8 +64,7 @@ void main() {
     expect(find.textContaining('短期联调分支'), findsNothing);
     await tester.runAsync(() async {
       await tester.tap(find.widgetWithText(ChoiceChip, '资源'));
-      await tester.pump();
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await _waitForVisible(tester, find.text('2' * 64));
     });
     await tester.pumpAndSettle();
     expect(find.text('2' * 64), findsOneWidget);
@@ -75,14 +74,7 @@ void main() {
     expect(find.text('2' * 64), findsNothing);
     await tester.runAsync(() async {
       await tester.tap(find.widgetWithText(ChoiceChip, '依赖'));
-      for (
-        var attempt = 0;
-        attempt < 40 && !tester.any(find.text('引用与保护'));
-        attempt++
-      ) {
-        await tester.pump();
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-      }
+      await _waitForVisible(tester, find.text('引用与保护'));
     });
     await tester.pump();
     expect(find.text('引用与保护'), findsOneWidget);
@@ -90,8 +82,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
     await tester.runAsync(() async {
       await tester.tap(find.widgetWithText(ChoiceChip, '资源'));
-      await tester.pump();
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await _waitForVisible(tester, find.text('Docker 登记容器'));
     });
     await tester.pumpAndSettle();
     expect(find.text('2' * 64), findsNothing);
@@ -133,6 +124,17 @@ void main() {
     expect(find.text('读取管理目录失败'), findsNothing);
     expect(find.text('尚无已登记的管理目录'), findsOneWidget);
   });
+}
+
+// Call inside runAsync so registry I/O and Flutter frames can both settle.
+Future<void> _waitForVisible(WidgetTester tester, Finder finder) async {
+  final elapsed = Stopwatch()..start();
+  do {
+    await tester.pump();
+    if (tester.any(finder)) return;
+    await Future<void>.delayed(const Duration(milliseconds: 25));
+  } while (elapsed.elapsed < const Duration(seconds: 4));
+  expect(finder, findsWidgets, reason: 'Widget did not appear before timeout');
 }
 
 class _UnreadableRegistry extends DirectoryRegistry {
