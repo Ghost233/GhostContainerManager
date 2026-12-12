@@ -798,6 +798,50 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('桌面仅批准展示的留存容器，暂时保留不执行', (tester) async {
+    final service = _CleanupPreviewProjectService()
+      ..showRetainedCandidates = true;
+    await _pumpPage(
+      tester,
+      projectService: service,
+      selectCleanupDirectory: () async => '/workspace-alias',
+    );
+    await tester.tap(find.text('目录清理预览…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('选择目录…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('生成预览'));
+    await tester.pumpAndSettle();
+    final choose = find.text('选择要回收的容器…');
+    await tester.ensureVisible(choose);
+    await tester.tap(choose);
+    await tester.pumpAndSettle();
+    expect(find.byType(CheckboxListTile), findsNWidgets(2));
+    final cancel = find.widgetWithText(TextButton, '暂时保留');
+    expect(tester.widget<TextButton>(cancel).autofocus, isTrue);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '回收已选（0）'))
+          .onPressed,
+      isNull,
+    );
+    await tester.tap(find.widgetWithText(CheckboxListTile, 'fixture-task-a'));
+    await tester.tap(cancel);
+    await tester.pumpAndSettle();
+    expect(service.approvals, isEmpty);
+    await tester.tap(choose);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(CheckboxListTile, 'fixture-task-a'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('回收已选（1）'));
+    await tester.pumpAndSettle();
+    expect(service.approvals, [
+      ['fixture-a'],
+    ]);
+    expect(find.text('待核对（1）'), findsOneWidget);
+    expect(find.textContaining('已删除（'), findsNothing);
+  });
+
   testWidgets('目录设置可开启长期保留并确认有效结果', (tester) async {
     final service = _CleanupPreviewProjectService();
     await _pumpPage(
@@ -823,7 +867,43 @@ void main() {
 
 class _CleanupPreviewProjectService implements ProjectService {
   final calls = <({String path, CleanupPreviewMode mode})>[];
+  final approvals = <List<String>>[];
   bool retained = false;
+  bool showRetainedCandidates = false;
+
+  Map<String, Object?> candidate(String suffix) => {
+    'id': 'fixture-$suffix',
+    'reference': 'fixture-task-$suffix',
+    'reason': 'eligible',
+    'action': 'removeStoppedContainer',
+    'dataEffect': '保留卷和宿主挂载数据',
+  };
+
+  @override
+  Future<Map<String, Object?>> planRetainedContainerCleanup(
+    String path,
+  ) async => {
+    'planId': 'fixture-plan',
+    'candidates': [
+      candidate('a'),
+      candidate('b'),
+      candidate('added-after-preview'),
+    ],
+  };
+
+  @override
+  Future<Map<String, Object?>> executeProjectCleanup({
+    String? project,
+    String? path,
+    required String planId,
+    required List<String> approved,
+    RetainedCleanupSource source = RetainedCleanupSource.manual,
+  }) async {
+    expect(planId, 'fixture-plan');
+    expect(source, RetainedCleanupSource.desktop);
+    approvals.add(approved);
+    return {'deleted': [], 'pending': approved, 'skipped': [], 'failed': []};
+  }
 
   @override
   Future<DirectoryCleanupPolicy> readDirectoryCleanupPolicy(
@@ -893,6 +973,7 @@ class _CleanupPreviewProjectService implements ProjectService {
       ],
       'confirmationRequired': [
         {'identity': 'test-volume', 'dataEffect': '测试卷中的数据需先确认'},
+        if (showRetainedCandidates) ...[candidate('a'), candidate('b')],
       ],
       'unavailable': [
         {'reason': '无法读取 Kubernetes 目标'},

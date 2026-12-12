@@ -244,11 +244,43 @@ void registerProjectTools(
         path: args['path'] as String?,
         planId: args['planId'] as String,
         approved: (args['approved'] as List).cast<String>(),
+        source: RetainedCleanupSource.mcp,
       );
       return (
         data: result,
         summary:
-            '清理完成：删除 ${(result['deleted'] as List).length} 项，跳过 ${(result['skipped'] as List).length} 项，失败 ${(result['failed'] as List).length} 项',
+            '清理结果：已删除 ${(result['deleted'] as List).length} 项，'
+            '已不存在 ${(result['alreadyAbsent'] as List?)?.length ?? 0} 项，'
+            '待核对 ${(result['pending'] as List?)?.length ?? 0} 项，'
+            '跳过 ${(result['skipped'] as List).length} 项，失败 ${(result['failed'] as List).length} 项',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'project_cleanup_records',
+    callback: (args, extra) => guardToolCall(() async {
+      final records = await projectService.retainedCleanupRecords(
+        args['path'] as String,
+        planId: args['planId'] as String?,
+      );
+      final (:limit, :offset) = listPageArguments(args);
+      final page = listPageSlice(records, limit: limit, offset: offset);
+      final observed = [
+        for (final record in page)
+          await projectService.observeRetainedCleanupRecord(record),
+      ];
+      return (
+        data: {
+          'records': observed,
+          ...listPageEnvelope(
+            total: records.length,
+            returned: page.length,
+            offset: offset,
+          ),
+        },
+        summary: '留存容器回收记录 ${page.length}/${records.length} 项',
       );
     }),
   );

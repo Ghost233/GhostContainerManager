@@ -10,7 +10,7 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 | mount | `mount_list`, `mount_inspect` |
 | network | `network_list`, `network_get` |
 | compose | `compose_list`, `compose_events`, `compose_config`, `compose_up`, `compose_run`, `compose_task_status`, `compose_task_wait`, `compose_task_cancel`, `compose_exec`, `compose_logs`, `compose_stop`, `compose_down` |
-| project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute` |
+| project | `project_list`, `project_get`, `project_init`, `project_build`, `project_test`, `project_reclaim`, `project_publish`, `project_restore`, `project_resource_record`, `project_resource_release_keep`, `project_cleanup_plan`, `project_cleanup_execute`, `project_cleanup_records` |
 | registry | `registry_status`, `registry_start`, `registry_stop` |
 | kubernetes | `kubernetes_namespace_list`, `kubernetes_namespace_register_public`, `kubernetes_namespace_unregister_public`, `kubernetes_resource_list`, `kubernetes_workspace_services_start`, `kubernetes_workspace_test_start`, `kubernetes_workspace_test_status`, `kubernetes_workspace_test_cancel`, `kubernetes_workspace_test_logs`, `kubernetes_joint_test_bind`, `kubernetes_joint_test_list`, `kubernetes_joint_test_status` |
 
@@ -125,7 +125,11 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 
 前台或后台 `compose_run` 使用 `rm: false` 时，退出的容器按完整 ID 登记在管理目录。取回结果后，通过 `project_resource_record` 传入 `path`、`kind: "container"`、完整 ID 作为 `reference`、`purpose` 和 `resultsCollected: true`，确认这次退出的产物已收集。容器再次运行并退出后需要重新确认。
 
-用 `project_cleanup_plan` 的 `path` 预览该目录下的留存容器。将计划的 `planId`、同一 `path` 和明确批准的候选 ID 列表 `approved` 传给 `project_cleanup_execute`。执行前重查目录归属、退出状态、产物确认和引用，再按完整 ID 删除满足条件的容器。
+用 `project_cleanup_plan` 的 `path` 和 `mode: "history"` 只读检查留存容器。`confirmationRequired` 列出可单独确认的项，只读检查不会签发或替换审批令牌。省略 `mode` 沿用旧范围，显式取得 30 分钟有效的审批计划。将计划的 `planId`、同一 `path` 和非空、无重复的批准候选 ID 列表 `approved` 传给 `project_cleanup_execute`。执行前重查目录归属、退出状态、产物确认和引用，再按完整 ID 非强制删除满足条件的容器。
+
+留存容器提交前保存回执。`deleted` 表示提交后已核实完整 ID 消失，`alreadyAbsent` 表示已确认原对象不存在，`pending` 表示仍在或无法核实。后两项仅在有对应结果时返回。卷、宿主挂载数据和未批准对象继续保留。
+
+用 `project_cleanup_records` 传绝对 `path` 和可选 `planId` 查询回执，支持 `limit` / `offset`。记录包含时间、计划 ID、路径、资源名称与完整 ID、来源、状态和原因。`submitted` 和 `pending` 可附加当前观察 `present`、`absent` 或 `unavailable`。查询可在服务重启后使用，读取本身不会改变回执或重放删除。
 
 ### 目录清理策略
 

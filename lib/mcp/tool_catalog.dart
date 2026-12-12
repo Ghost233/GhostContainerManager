@@ -1915,6 +1915,8 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'path': JsonString(),
         'planId': JsonString(),
         'deleted': JsonArray(items: JsonString()),
+        'alreadyAbsent': JsonArray(items: JsonString()),
+        'pending': JsonArray(items: JsonString()),
         'skipped': JsonArray(items: JsonObject()),
         'failed': JsonArray(items: JsonObject()),
         'imageDeletionAudit': _imageDeletionAuditReceipts,
@@ -1922,6 +1924,67 @@ final List<ToolCatalogEntry> kToolCatalog = [
       required: ['planId', 'deleted', 'skipped', 'failed'],
     ),
     annotations: _annotations('Execute Approved Cleanup', destructive: true),
+  ),
+  ToolCatalogEntry(
+    name: 'project_cleanup_records',
+    domain: 'project',
+    title: 'Read Retained Container Cleanup Records',
+    description:
+        '按绝对管理目录读取留存容器回收记录，可按 planId 过滤。'
+        '待核对项补充原生 ID 的当前观察，不重复提交删除；不可读时返回 unavailable。',
+    inputSchema: const JsonObject(
+      properties: {
+        'path': JsonString(),
+        'planId': JsonString(),
+        ..._listPageInputProperties,
+      },
+      required: ['path'],
+      additionalProperties: false,
+    ),
+    outputSchema: JsonObject(
+      properties: {
+        'records': JsonArray(
+          items: JsonObject(
+            properties: {
+              'path': const JsonString(),
+              'planId': const JsonString(),
+              'id': const JsonString(),
+              'reference': const JsonString(),
+              'source': JsonString(
+                enumValues: RetainedCleanupSource.values
+                    .map((s) => s.name)
+                    .toList(),
+              ),
+              'time': const JsonString(),
+              'status': JsonString(
+                enumValues: RetainedCleanupStatus.values
+                    .map((s) => s.name)
+                    .toList(),
+              ),
+              'reason': const JsonString(),
+              'observation': const JsonString(
+                enumValues: ['present', 'absent', 'unavailable'],
+              ),
+            },
+            required: const [
+              'path',
+              'planId',
+              'id',
+              'reference',
+              'source',
+              'time',
+              'status',
+              'reason',
+            ],
+            additionalProperties: false,
+          ),
+        ),
+        ..._listPageOutputProperties,
+      },
+      required: const ['records', ..._listPageRequired],
+      additionalProperties: false,
+    ),
+    annotations: _readOnly('Read Retained Container Cleanup Records'),
   ),
   // ---- registry（3）----
   ToolCatalogEntry(

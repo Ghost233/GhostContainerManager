@@ -9,6 +9,7 @@ extension DirectoryCleanupInventory on ProjectCleanup {
     required String? directoryIdentity,
     required bool directoryMissing,
     required List<Map<String, Object?>> retained,
+    required List<Map<String, Object?>> confirmationRequired,
     required List<Map<String, Object?>> unavailable,
     required List<Map<String, Object?>> unassociated,
   }) => _serial(() async {
@@ -17,6 +18,7 @@ extension DirectoryCleanupInventory on ProjectCleanup {
     final List<RetainedContainer> registered;
     final List<_Resource> legacy;
     final List<CreationIntent> intents;
+    final Set<String> pending;
     try {
       owners = await registry.containerOwners();
       protections = await registry.containerRegistrationProtections(
@@ -26,6 +28,10 @@ extension DirectoryCleanupInventory on ProjectCleanup {
       );
       registered = await registry.retainedContainerRegistrations(path);
       intents = await registry.pendingIntents();
+      pending = {
+        for (final record in await registry.retainedCleanupRecords(path))
+          if (record.outcome.status.needsReadback) record.id,
+      };
       legacy = await _all();
     } on Object {
       unavailable.add(_previewIssue('登记', 'registrationUnavailable'));
@@ -69,6 +75,7 @@ extension DirectoryCleanupInventory on ProjectCleanup {
       final reasons = <String>[
         if (owner == null) 'unassociated',
         ?protections[id],
+        if (pending.contains(id)) 'deletePending',
         if (owner == path && lifecyclePending) 'operationPending',
         if (row != null)
           ...ProjectCleanup._directoryProtection(
@@ -82,7 +89,10 @@ extension DirectoryCleanupInventory on ProjectCleanup {
               ? 'historyNotProved'
               : 'exclusiveUseUnknown',
       ];
-      if (reasons.isEmpty) reasons.add('historyNotProved');
+      final eligible = reasons.isEmpty && mode == CleanupPreviewMode.history;
+      if (reasons.isEmpty) {
+        reasons.add(eligible ? 'eligible' : 'exclusiveUseUnknown');
+      }
       final item = <String, Object?>{
         'id': id,
         'identity': id,
@@ -98,22 +108,30 @@ extension DirectoryCleanupInventory on ProjectCleanup {
           ...dependentIds,
         ],
         'dataEffect': '移除容器可写层时保留卷和宿主挂载数据',
-        'action': 'retain',
+        'action': eligible ? 'removeStoppedContainer' : 'retain',
       };
-      (owner == null ? unassociated : retained).add(item);
+      (eligible
+              ? confirmationRequired
+              : owner == null
+              ? unassociated
+              : retained)
+          .add(item);
     }
     for (final entry in owners.entries) {
       if (entry.value != path || liveIds.contains(entry.key)) continue;
       final row = registeredById[entry.key];
       final replaced =
           row != null && containers.any((live) => live.id == row.name);
+      final runtimeReason = replaced ? 'identityChanged' : 'missing';
+      final pendingDelete = pending.contains(entry.key);
       retained.add({
         ..._previewIssue(
           row?.name ?? entry.key,
-          replaced ? 'identityChanged' : 'missing',
+          pendingDelete ? 'deletePending' : runtimeReason,
         ),
         'reasons': [
-          replaced ? 'identityChanged' : 'missing',
+          if (pendingDelete) 'deletePending',
+          runtimeReason,
           ?protections[entry.key],
         ],
         'kind': 'container',

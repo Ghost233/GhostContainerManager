@@ -290,6 +290,29 @@ class ContainerService {
     }
   }
 
+  /// Cleanup relies on an authoritative inventory when the CLI reports a
+  /// missing object. The generic error mapping can also match missing contexts.
+  Future<ContainerSnapshotInfo?> inspectForCleanup(String reference) async {
+    try {
+      return await inspect(reference);
+    } on GcmException catch (error) {
+      if (error.code != GcmErrorCode.notFound) rethrow;
+      final inventory = await readRuntimeContainers();
+      final live = inventory
+          .where((row) => row.dockerId == reference || row.id == reference)
+          .firstOrNull;
+      if (live != null) return live;
+      final ids = inventory.map((row) => row.dockerId).toSet();
+      if (ids.contains(null) || ids.length != inventory.length) {
+        throw const GcmException(
+          GcmErrorCode.runtimeUnavailable,
+          '容器清单不完整，无法核对原生身份。',
+        );
+      }
+      return null;
+    }
+  }
+
   /// Single stats snapshot. Fails with [GcmErrorCode.conflict] when the
   /// container is not running (upstream behaviour) — callers that want
   /// zeros for stopped containers handle it at the adaptor.
@@ -747,26 +770,39 @@ class ContainerService {
     String id, {
     required String name,
     required Future<String?> Function() recheck,
+    required Future<void> Function() beforeDelete,
   }) => _enqueue<String?>(
     id: name,
     kind: _ContainerWriteKind.delete,
     activity: ContainerActivity.deleting,
+    parameters: id,
     action: () async {
       final reason = await recheck();
       if (reason != null) return reason;
+      await beforeDelete();
+      final changed = await recheck();
+      if (changed != null) return changed;
+      var acknowledged = false;
       try {
         await _bridge.containerDelete(id);
+        acknowledged = true;
       } on BridgeCallException catch (error) {
         final mapped = mapContainerFailure(error, operation: 'delete', id: id);
-        if (mapped.code == GcmErrorCode.conflict ||
-            mapped.code == GcmErrorCode.notFound) {
-          final changed = await recheck();
-          if (changed != null) return changed;
+        if (mapped.code == GcmErrorCode.permissionDenied) {
+          return 'permissionDenied';
         }
-        throw mapped;
       }
-      _removeContainer(name);
-      return null;
+      try {
+        final current = await inspectForCleanup(id);
+        if (current != null) {
+          if (current.dockerId != id) return 'readbackUnavailable';
+          return acknowledged ? 'stillPresent' : 'submissionUnverified';
+        }
+      } on Object {
+        return 'readbackUnavailable';
+      }
+      if (_containerOrNull(name)?.dockerId == id) _removeContainer(name);
+      return acknowledged ? null : 'missing';
     },
   );
 

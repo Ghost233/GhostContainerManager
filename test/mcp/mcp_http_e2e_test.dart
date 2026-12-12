@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -470,12 +471,43 @@ void main() {
       });
       expect(executed['deleted'], [record['id']]);
       expect(bridge.deleteCalls, 1);
+      final runtime = bridge as _DockerIdentityBridge;
+      final firstName = 'gcm-task-${'d' * 32}';
+      final replacementId = '1' * 64;
+      runtime.afterDelete = (id) async {
+        expect(id, firstTask);
+        final replacement = snapshotPayload(id: firstName, status: 'running');
+        (replacement['configuration'] as Map)['docker'] = {'Id': replacementId};
+        runtime.containers.add(replacement);
+        await containers.refresh();
+      };
       final directoryResult = await business('project_cleanup_execute', {
         'path': alias.path,
         'planId': directoryPlan['planId'],
         'approved': [firstTask],
       });
       expect(directoryResult['deleted'], [firstTask]);
+      expect(
+        containers.currentContainers.map((row) => row.dockerId),
+        contains(replacementId),
+      );
+      final recordsHelp = await call('gcm_help', {
+        'tool': 'project_cleanup_records',
+      });
+      final recordsTool =
+          (recordsHelp['structuredContent'] as Map)['tool'] as Map;
+      expect(recordsTool['annotations']['readOnlyHint'], true);
+      final receipts = await business('project_cleanup_records', {
+        'path': alias.path,
+        'planId': directoryPlan['planId'],
+      });
+      expect(receipts['records'], [
+        allOf(
+          containsPair('id', firstTask),
+          containsPair('source', 'mcp'),
+          containsPair('status', 'deleted'),
+        ),
+      ]);
       expect(bridge.deleteCalls, 2);
       expect(
         (await registry.retainedContainers(managed.path)).map((row) => row.id),
@@ -483,7 +515,7 @@ void main() {
       );
       expect(
         bridge.containers.map((row) => (row['configuration'] as Map)['id']),
-        ['gcm-task-${'e' * 32}', 'child', 'unrecorded'],
+        ['gcm-task-${'e' * 32}', 'child', 'unrecorded', firstName],
       );
       final previousPlan = await business('project_cleanup_plan', {
         'path': managed.path,
@@ -546,6 +578,193 @@ void main() {
         contains(containsPair('identity', unknownId)),
       );
       expect(bridge.deleteCalls, 2);
+    },
+  );
+
+  test(
+    'retained container delete acceptance does not prove disappearance',
+    () async {
+      final path = await workspace.resolveSymbolicLinks();
+      final registry = projects.directoryRegistry;
+      final id = 'a' * 64;
+      final name = 'gcm-task-${'a' * 32}';
+      final row = snapshotPayload(
+        id: name,
+        status: 'stopped',
+        labels: {composeTaskLabel: name},
+      );
+      const exit = '2026-10-20T09:00:00Z';
+      (row['configuration'] as Map)['docker'] = {
+        'Id': id,
+        'State': {'Status': 'exited', 'Running': false, 'FinishedAt': exit},
+      };
+      bridge.containers.add(row);
+      await registry.registerRetainedContainer(path, id, name);
+      await registry.updateRetainedContainer(
+        path,
+        id,
+        (row, _) async =>
+            RetainedContainer(id: row.id, name: row.name, collectedExit: exit),
+      );
+      Future<void> completeIntent(String operation, String containerId) async {
+        for (final phase in [
+          CreationPhase.created,
+          CreationPhase.registered,
+          CreationPhase.completed,
+        ]) {
+          await registry.advanceIntent(
+            operation,
+            phase,
+            containerId: containerId,
+          );
+        }
+      }
+
+      await registry.createIntent(
+        operationId: 'completed-fixture',
+        directory: path,
+        businessName: 'completed-fixture',
+        runtimeName: 'completed-fixture',
+      );
+      await completeIntent('completed-fixture', 'b' * 64);
+      final stalePlan = await projects.planProjectCleanup(path: path);
+      expect((stalePlan['candidates'] as List).single['id'], id);
+      await registry.createIntent(
+        operationId: 'pending-fixture',
+        directory: path,
+        businessName: 'pending-fixture',
+        runtimeName: 'pending-fixture',
+      );
+      final blocked = await projects.executeProjectCleanup(
+        path: path,
+        planId: stalePlan['planId'] as String,
+        approved: [id],
+      );
+      expect(blocked['skipped'], [containsPair('reason', 'operationPending')]);
+      expect(
+        (await projects.planProjectCleanup(path: path))['candidates'],
+        isEmpty,
+      );
+      await completeIntent('pending-fixture', 'c' * 64);
+      final plan = await projects.planProjectCleanup(path: path);
+      final planId = plan['planId'] as String;
+      final runtime = bridge as _DockerIdentityBridge;
+      runtime.keepAfterDelete = true;
+      final (session, version) = await initialize();
+      var requestId = 40;
+      Future<Map> call(
+        String tool,
+        Map arguments, {
+        bool denied = false,
+      }) async {
+        final (status, body, _) = await rpc(
+          {
+            'jsonrpc': '2.0',
+            'id': requestId++,
+            'method': 'tools/call',
+            'params': {
+              'name': 'gcm_call',
+              'arguments': {'tool': tool, 'arguments': arguments},
+            },
+          },
+          sessionId: session,
+          protocolVersion: version,
+        );
+        expect(status, 200);
+        final result = body!['result'] as Map;
+        expect(result['isError'] == true, denied, reason: '$result');
+        return result['structuredContent'] as Map;
+      }
+
+      Future<Map> execute(List<String> approved, {bool denied = false}) => call(
+        'project_cleanup_execute',
+        {'path': path, 'planId': planId, 'approved': approved},
+        denied: denied,
+      );
+      for (final invalid in <List<String>>[
+        [],
+        [id, id],
+        ['b' * 64],
+      ]) {
+        await execute(invalid, denied: true);
+      }
+      expect(runtime.deleteCalls, 0);
+      expect(
+        await projects.retainedCleanupRecords(path, planId: planId),
+        isEmpty,
+      );
+      final restarted = ProjectService(
+        cli: BridgeProjectCli(runtime),
+        containerService: containers,
+        imageService: ImageService(bridge: runtime),
+        resourceDirectory: '${workspace.path}/resources',
+        directoryRegistry: DirectoryRegistry(registry.storage),
+      );
+      final competingPlan = await restarted.planProjectCleanup(path: path);
+      final submitted = Completer<void>();
+      final release = Completer<void>();
+      runtime.afterDelete = (_) async {
+        submitted.complete();
+        await release.future;
+        runtime.unavailableInspect = true;
+      };
+      final initial = execute([id]);
+      await submitted.future.timeout(const Duration(seconds: 3));
+      expect(
+        (await restarted.retainedCleanupRecords(
+          path,
+          planId: planId,
+        )).single.outcome.status,
+        RetainedCleanupStatus.submitted,
+      );
+      final competing = restarted.executeProjectCleanup(
+        path: path,
+        planId: competingPlan['planId'] as String,
+        approved: [id],
+      );
+      release.complete();
+      final result = await initial;
+      expect(result['deleted'], isEmpty);
+      expect(result['pending'], [id]);
+      expect((await competing)['skipped'], [
+        containsPair('reason', 'deletePending'),
+      ]);
+      runtime.unavailableInspect = false;
+      await execute([id], denied: true);
+      expect((await registry.retainedContainers(path)).single.id, id);
+      expect((await containers.inspect(id)).dockerId, id);
+      final next = await restarted.planProjectCleanup(path: path);
+      expect(next['candidates'], isEmpty);
+      expect(next['retained'], [containsPair('reason', 'deletePending')]);
+      final before = await registry.storage.readAsString();
+      Future<Map> records({int offset = 0}) => call('project_cleanup_records', {
+        'path': path,
+        'planId': planId,
+        'limit': 1,
+        'offset': offset,
+      });
+      final page = await records();
+      catalogEntryByName('project_cleanup_records')!.outputSchema
+          .validate(page);
+      expect(page['records'], [
+        allOf(
+          containsPair('status', 'pending'),
+          containsPair('reason', 'readbackUnavailable'),
+          containsPair('observation', 'present'),
+        ),
+      ]);
+      expect((await records(offset: 1))['records'], isEmpty);
+      runtime.unavailableInspect = true;
+      expect((await records())['records'], [
+        containsPair('observation', 'unavailable'),
+      ]);
+      runtime.unavailableInspect = false;
+      runtime.containers.clear();
+      expect((await records())['records'], [
+        containsPair('observation', 'absent'),
+      ]);
+      expect(await registry.storage.readAsString(), before);
+      expect(runtime.deleteCalls, 1);
     },
   );
 
@@ -994,6 +1213,10 @@ class _KubernetesImageFixture implements KubernetesReadSession {
 }
 
 class _DockerIdentityBridge extends FakeContainerBridge {
+  bool keepAfterDelete = false;
+  bool unavailableInspect = false;
+  Future<void> Function(String)? afterDelete;
+
   String _nativeName(String id) {
     for (final row in containers) {
       final config = row['configuration'] as Map;
@@ -1004,10 +1227,20 @@ class _DockerIdentityBridge extends FakeContainerBridge {
   }
 
   @override
-  Future<Map<String, Object?>> containerInspect(String id) =>
-      super.containerInspect(_nativeName(id));
+  Future<Map<String, Object?>> containerInspect(String id) async {
+    if (unavailableInspect) {
+      throw const BridgeCallException('fixture runtime unavailable');
+    }
+    return super.containerInspect(_nativeName(id));
+  }
 
   @override
-  Future<void> containerDelete(String id, {bool force = false}) =>
-      super.containerDelete(_nativeName(id), force: force);
+  Future<void> containerDelete(String id, {bool force = false}) async {
+    if (keepAfterDelete) {
+      deleteCalls++;
+    } else {
+      await super.containerDelete(_nativeName(id), force: force);
+    }
+    await afterDelete?.call(id);
+  }
 }

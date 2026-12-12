@@ -448,6 +448,24 @@ class ProjectCleanup {
         'temporary': true,
       });
 
+  Future<Map<String, Object?>> observeRetainedCleanupRecord(
+    RetainedCleanupRecord record,
+  ) async {
+    final data = record.toJson();
+    if (!record.outcome.status.needsReadback) return data;
+    try {
+      final live = await _containers.inspectForCleanup(record.id);
+      data['observation'] = switch (live) {
+        null => 'absent',
+        _ when live.dockerId == record.id => 'present',
+        _ => 'unavailable',
+      };
+    } on Object {
+      data['observation'] = 'unavailable';
+    }
+    return data;
+  }
+
   Future<ContainerSnapshotInfo?> _inspectContainer(String ref) async {
     try {
       return await _containers.inspect(ref);
@@ -462,9 +480,9 @@ class ProjectCleanup {
     Iterable<RetainedContainer> retained,
     List<_Resource> legacy,
   ) async {
-    final live = await _inspectContainer(row.id);
+    final live = await _containers.inspectForCleanup(row.id);
     if (live == null) {
-      return await _inspectContainer(row.name) == null
+      return await _containers.inspectForCleanup(row.name) == null
           ? 'missing'
           : 'identityChanged';
     }
@@ -619,6 +637,7 @@ class ProjectCleanup {
     String? project, {
     String? path,
     DirectoryRegistry? registry,
+    bool registeredContainersOnly = false,
   }) => _serial(() async {
     if (project != null) _project(project);
     final all = await _all();
@@ -627,11 +646,25 @@ class ProjectCleanup {
         : await registry!.directoryIdentity(path);
     final directoryRows = path == null
         ? const <RetainedContainer>[]
+        : registeredContainersOnly
+        ? await registry!.retainedContainers(path)
         : await _retainedIn(registry!, path);
+    final pending = path == null
+        ? const <String>{}
+        : {
+            for (final record in await registry!.retainedCleanupRecords(path))
+              if (record.outcome.status.needsReadback) record.id,
+          };
+    final operationPending =
+        path != null &&
+        (await registry!.pendingIntents()).any(
+          (intent) => intent.directory == path,
+        );
     // Preserve the project selector contract when there are no directory records.
     final approvalPath = project != null && directoryRows.isEmpty ? null : path;
     final rows = [
-      if (project != null) ...all.where((row) => row.project == project),
+      if (project != null && !registeredContainersOnly)
+        ...all.where((row) => row.project == project),
       if (path != null)
         for (final row in directoryRows) _directoryResource(path, row),
     ];
@@ -639,11 +672,15 @@ class ProjectCleanup {
     final retained = <Map<String, Object?>>[];
     for (final row in rows) {
       final reason = row.data.containsKey('path')
-          ? await _directoryRetention(
-              directoryRows.firstWhere((item) => item.id == row.id),
-              directoryRows,
-              all,
-            )
+          ? pending.contains(row.id)
+                ? 'deletePending'
+                : operationPending
+                ? 'operationPending'
+                : await _directoryRetention(
+                    directoryRows.firstWhere((item) => item.id == row.id),
+                    directoryRows,
+                    all,
+                  )
           : await _retention(row, all);
       final item = <String, Object?>{
         ...row.data,
@@ -694,6 +731,7 @@ class ProjectCleanup {
     DirectoryRegistry? registry,
     required String planId,
     required List<String> approved,
+    RetainedCleanupSource source = RetainedCleanupSource.manual,
   }) => _serial(() async {
     if (project != null) _project(project);
     final plan = _plans[planId];
@@ -721,6 +759,8 @@ class ProjectCleanup {
     // Consume before side effects: replay cannot broaden or repeat approval.
     _plans.remove(planId);
     final deleted = <String>[];
+    final alreadyAbsent = <String>[];
+    final pending = <String>[];
     final skipped = <Map<String, Object?>>[];
     final failed = <Map<String, Object?>>[];
     final audit = <Map<String, Object?>>[];
@@ -754,25 +794,70 @@ class ProjectCleanup {
 
       try {
         if (path != null && candidate.data.containsKey('path')) {
-          final reason = await registry!.reclaimRetainedContainer(path, id, (
-            row,
-            retained,
-          ) async {
-            if (jsonEncode(_directoryResource(path, row).data) !=
-                jsonEncode(candidate.data)) {
-              return 'recordChanged';
-            }
-            final all = await _all();
-            return _containers.deleteStoppedDockerContainer(
-              id,
-              name: row.name,
-              recheck: () => _directoryRetention(row, retained, all),
-            );
-          });
-          if (reason == null) {
-            deleted.add(id);
-          } else {
-            skipped.add({'id': id, 'reason': reason});
+          final outcome = await registry!.reclaimRetainedContainer(
+            path,
+            id,
+            planId: planId,
+            reference: candidate.reference,
+            source: source,
+            time: _clock(),
+            expectedDirectoryIdentity: plan.directoryIdentity!,
+            reclaim: (row, retained, beforeDelete) async {
+              if (jsonEncode(_directoryResource(path, row).data) !=
+                  jsonEncode(candidate.data)) {
+                return (
+                  status: RetainedCleanupStatus.skipped,
+                  reason: 'recordChanged',
+                );
+              }
+              final reason = await _containers.deleteStoppedDockerContainer(
+                id,
+                name: row.name,
+                recheck: () async {
+                  if (!_clock().isBefore(plan.expiresAt)) return 'planExpired';
+                  if (await registry.directoryIdentity(path) !=
+                      plan.directoryIdentity) {
+                    return 'ownerChanged';
+                  }
+                  return _directoryRetention(row, retained, await _all());
+                },
+                beforeDelete: beforeDelete,
+              );
+              return switch (reason) {
+                null => (
+                  status: RetainedCleanupStatus.deleted,
+                  reason: 'absenceVerified',
+                ),
+                'missing' => (
+                  status: RetainedCleanupStatus.alreadyAbsent,
+                  reason: reason,
+                ),
+                'stillPresent' ||
+                'submissionUnverified' ||
+                'readbackUnavailable' => (
+                  status: RetainedCleanupStatus.pending,
+                  reason: reason,
+                ),
+                'permissionDenied' => (
+                  status: RetainedCleanupStatus.failed,
+                  reason: reason,
+                ),
+                _ => (status: RetainedCleanupStatus.skipped, reason: reason),
+              };
+            },
+          );
+          switch (outcome.status) {
+            case RetainedCleanupStatus.deleted:
+              deleted.add(id);
+            case RetainedCleanupStatus.alreadyAbsent:
+              alreadyAbsent.add(id);
+            case RetainedCleanupStatus.submitted ||
+                RetainedCleanupStatus.pending:
+              pending.add(id);
+            case RetainedCleanupStatus.skipped:
+              skipped.add({'id': id, 'reason': outcome.reason});
+            case RetainedCleanupStatus.failed:
+              failed.add({'id': id, 'error': outcome.reason});
           }
           continue;
         }
@@ -826,7 +911,14 @@ class ProjectCleanup {
                 : GcmErrorCode.internal.wireName,
           );
         }
-        failed.add({'id': id, 'error': error.toString()});
+        failed.add({
+          'id': id,
+          'error': candidate.data.containsKey('path')
+              ? error is GcmException
+                    ? error.code.wireName
+                    : GcmErrorCode.internal.wireName
+              : error.toString(),
+        });
       }
     }
     return {
@@ -834,6 +926,8 @@ class ProjectCleanup {
       'path': ?plan.path,
       'planId': planId,
       'deleted': deleted,
+      if (alreadyAbsent.isNotEmpty) 'alreadyAbsent': alreadyAbsent,
+      if (pending.isNotEmpty) 'pending': pending,
       'skipped': skipped,
       'failed': failed,
       if (audit.isNotEmpty) 'imageDeletionAudit': audit,

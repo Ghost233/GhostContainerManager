@@ -12,6 +12,7 @@ import 'kubernetes_joint_test.dart';
 import 'kubernetes_test_run.dart';
 
 part 'directory_cleanup_policy.dart';
+part 'retained_cleanup_record.dart';
 
 // macOS flock locks open file descriptions, unlike process-scoped fcntl locks.
 // Isolates can therefore contend safely even inside the same process.
@@ -276,6 +277,7 @@ class _RegistryData {
     this.publicNamespaces,
     this.directoryIdentities,
     this.cleanupPolicies,
+    this.retainedCleanup,
   );
   final Map<String, List<String>> entries;
   final Map<String, CreationIntent> intents;
@@ -287,6 +289,7 @@ class _RegistryData {
 
   final Map<String, String> directoryIdentities;
   final Map<String, _StoredCleanupPolicy> cleanupPolicies;
+  final Map<String, RetainedCleanupRecord> retainedCleanup;
 
   int get _version {
     if (publicNamespaces.isNotEmpty) return 6;
@@ -319,6 +322,10 @@ class _RegistryData {
       if (cleanupPolicies.isNotEmpty)
         'cleanupPolicies': cleanupPolicies.map(
           (path, policy) => MapEntry(path, policy.toJson()),
+        ),
+      if (retainedCleanup.isNotEmpty)
+        'retainedCleanup': retainedCleanup.map(
+          (key, record) => MapEntry(key, record.toJson()),
         ),
     };
   }
@@ -433,7 +440,7 @@ class DirectoryRegistry {
       if (error.osError?.errorCode == 2 &&
           await FileSystemEntity.type(storage.path, followLinks: false) ==
               FileSystemEntityType.notFound) {
-        return _RegistryData({}, {}, {}, {}, {}, {}, {}, {}, {});
+        return _RegistryData({}, {}, {}, {}, {}, {}, {}, {}, {}, {});
       }
       rethrow;
     }
@@ -451,7 +458,21 @@ class DirectoryRegistry {
     var publicNamespaces = <String, Map<String, String>>{};
     final directoryIdentities = <String, String>{};
     final cleanupPolicies = <String, _StoredCleanupPolicy>{};
+    final retainedCleanup = <String, RetainedCleanupRecord>{};
     if (data.containsKey('version')) {
+      if (data.containsKey('retainedCleanup')) {
+        final raw = data.remove('retainedCleanup');
+        if (raw is! Map<String, dynamic>) {
+          throw const FormatException('Invalid retained cleanup records');
+        }
+        for (final entry in raw.entries) {
+          final record = RetainedCleanupRecord.fromJson(entry.value);
+          if (entry.key != '${record.planId}:${record.id}') {
+            throw const FormatException('Invalid retained cleanup record key');
+          }
+          retainedCleanup[entry.key] = record;
+        }
+      }
       if (data.containsKey('cleanupPolicies')) {
         final raw = data.remove('cleanupPolicies');
         if (raw is! Map<String, dynamic>) {
@@ -615,6 +636,7 @@ class DirectoryRegistry {
       publicNamespaces,
       directoryIdentities,
       cleanupPolicies,
+      retainedCleanup,
     );
   }
 
@@ -1206,38 +1228,104 @@ class DirectoryRegistry {
     });
   }
 
-  /// Holds the ownership and metadata lock through runtime recheck and removal.
-  Future<String?> reclaimRetainedContainer(
+  Future<List<RetainedCleanupRecord>> retainedCleanupRecords(
     String path,
-    String id,
-    Future<String?> Function(RetainedContainer, Iterable<RetainedContainer>)
-    reclaim,
   ) async {
-    final directory = await canonicalPath(path);
+    final data = await _read();
+    return [
+      for (final row in data.retainedCleanup.values)
+        if (row.path == path) row,
+    ];
+  }
+
+  /// Journals the submission under the same lock that protects registration.
+  Future<RetainedCleanupOutcome> reclaimRetainedContainer(
+    String path,
+    String id, {
+    required String planId,
+    required String reference,
+    required RetainedCleanupSource source,
+    required DateTime time,
+    required String expectedDirectoryIdentity,
+    required Future<RetainedCleanupOutcome> Function(
+      RetainedContainer,
+      Iterable<RetainedContainer>,
+      Future<void> Function(),
+    )
+    reclaim,
+  }) async {
     return _locked('.lock', () async {
       final data = await _read();
-      if (directory != path ||
-          !_matchesIdentity(
-            data,
-            _resourceKey(path, 'container:$id'),
-            await directoryIdentity(path),
-          )) {
-        return 'ownerChanged';
+      final key = '$planId:$id';
+      final resourceKey = _resourceKey(path, 'container:$id');
+      Future<void> record(RetainedCleanupOutcome outcome) {
+        data.retainedCleanup[key] = RetainedCleanupRecord(
+          planId: planId,
+          path: path,
+          id: id,
+          reference: reference,
+          source: source,
+          time: time,
+          outcome: outcome,
+        );
+        return _write(data);
       }
-      final resources = data.entries[directory];
+
+      Future<RetainedCleanupOutcome> skip(String reason) async {
+        final outcome = (status: RetainedCleanupStatus.skipped, reason: reason);
+        await record(outcome);
+        return outcome;
+      }
+
+      if (data.directoryIdentities[resourceKey] != expectedDirectoryIdentity ||
+          await directoryIdentity(path) != expectedDirectoryIdentity) {
+        return skip('ownerChanged');
+      }
+      if (data.retainedCleanup.values.any(
+        (row) => row.id == id && row.outcome.status.needsReadback,
+      )) {
+        return skip('deletePending');
+      }
+      if (_pendingIntents(data).any((intent) => intent.directory == path)) {
+        return skip('operationPending');
+      }
+      final resources = data.entries[path];
       final row = data.retained[id];
       if (row == null ||
           resources == null ||
           !resources.any((item) => _resourceContainerId(item) == id)) {
-        return 'recordChanged';
+        return skip('recordChanged');
       }
-      final reason = await reclaim(row, data.retained.values);
-      if (reason != null) return reason;
-      resources.removeWhere((item) => _resourceContainerId(item) == id);
-      data.retained.remove(id);
-      data.directoryIdentities.remove(_resourceKey(path, 'container:$id'));
-      await _write(data);
-      return null;
+      RetainedCleanupOutcome outcome;
+      try {
+        outcome = await reclaim(row, data.retained.values, () async {
+          await _requireIdentity(path, expectedDirectoryIdentity);
+          await record((
+            status: RetainedCleanupStatus.submitted,
+            reason: 'eligible',
+          ));
+        });
+      } on Object catch (error) {
+        // The callback can throw after submission. The durable marker must
+        // block a new delete until the original operation is checked.
+        if (data.retainedCleanup[key]?.outcome.status.needsReadback == true) {
+          rethrow;
+        }
+        outcome = (
+          status: RetainedCleanupStatus.failed,
+          reason: error is GcmException
+              ? error.code.wireName
+              : GcmErrorCode.internal.wireName,
+        );
+      }
+      if (outcome.status == RetainedCleanupStatus.deleted ||
+          outcome.status == RetainedCleanupStatus.alreadyAbsent) {
+        resources.removeWhere((item) => _resourceContainerId(item) == id);
+        data.retained.remove(id);
+        data.directoryIdentities.remove(resourceKey);
+      }
+      await record(outcome);
+      return outcome;
     });
   }
 
@@ -1327,13 +1415,15 @@ class DirectoryRegistry {
   /// Snapshot of unfinished operations, including those requiring inspection.
   /// Recovery must re-read each intent under [withIntentLock] before acting.
   Future<List<CreationIntent>> pendingIntents() async {
-    final intents =
-        (await _read()).intents.values
-            .where((intent) => intent.phase != CreationPhase.completed)
-            .toList()
-          ..sort((a, b) => a.operationId.compareTo(b.operationId));
+    final intents = _pendingIntents(await _read()).toList()
+      ..sort((a, b) => a.operationId.compareTo(b.operationId));
     return List.unmodifiable(intents);
   }
+
+  Iterable<CreationIntent> _pendingIntents(_RegistryData data) => data
+      .intents
+      .values
+      .where((intent) => intent.phase != CreationPhase.completed);
 
   Future<CreationIntent?> readIntent(String operationId) async {
     if (!_operationPattern.hasMatch(operationId)) {

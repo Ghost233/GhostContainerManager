@@ -426,6 +426,21 @@ void main() {
 
 class _FakeProjectService implements ProjectService {
   @override
+  Future<Map<String, Object?>> planRetainedContainerCleanup(String path) =>
+      throw UnsupportedError('Not used');
+
+  @override
+  Future<List<RetainedCleanupRecord>> retainedCleanupRecords(
+    String path, {
+    String? planId,
+  }) => throw UnsupportedError('Not used');
+
+  @override
+  Future<Map<String, Object?>> observeRetainedCleanupRecord(
+    RetainedCleanupRecord record,
+  ) => throw UnsupportedError('Not used');
+
+  @override
   Future<DirectoryCleanupPolicy> readDirectoryCleanupPolicy(String path) =>
       throw UnsupportedError('Not used');
 
@@ -524,6 +539,7 @@ class _FakeProjectService implements ProjectService {
     String? path,
     required String planId,
     required List<String> approved,
+    RetainedCleanupSource source = RetainedCleanupSource.manual,
   }) async {
     _throwError();
     lastApproved = approved;

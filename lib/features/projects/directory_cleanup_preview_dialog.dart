@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
+import '../../services/directory_registry.dart';
 import '../../services/kubernetes_service.dart';
 import '../../services/project_cleanup.dart';
 import '../../services/project_service.dart';
@@ -41,9 +42,12 @@ class _DirectoryCleanupPreviewDialogState
   String? _registeredPathsError;
   CleanupPreviewMode _mode = CleanupPreviewMode.history;
   Map<String, Object?>? _report;
+  Map<String, Object?>? _execution;
+  List<Map<String, Object?>>? _records;
   String? _error;
   bool _selecting = false;
   bool _loading = false;
+  bool _showingApproval = false;
 
   bool get _busy => _selecting || _loading;
 
@@ -67,6 +71,8 @@ class _DirectoryCleanupPreviewDialogState
     setState(() {
       _path = path;
       _report = null;
+      _execution = null;
+      _records = null;
       _error = null;
     });
   }
@@ -104,6 +110,84 @@ class _DirectoryCleanupPreviewDialogState
       if (mounted) setState(() => _report = report);
     } catch (error) {
       if (mounted) setState(() => _error = '预览失败：$error');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  List<Map<String, Object?>> get _retainedCandidates =>
+      (_report?['confirmationRequired'] as List? ?? const [])
+          .whereType<Map<String, Object?>>()
+          .where((item) => item['action'] == 'removeStoppedContainer')
+          .toList();
+
+  Future<void> _approve() async {
+    final path = _path;
+    if (_busy || path == null) return;
+    final shown = _retainedCandidates.map((item) => item['id']).toSet();
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final plan = await widget.service.planRetainedContainerCleanup(path);
+      if (!mounted) return;
+      final candidates = (plan['candidates'] as List)
+          .cast<Map<String, Object?>>()
+          .where((item) => shown.contains(item['id']))
+          .toList();
+      if (candidates.isEmpty) {
+        setState(() => _error = '可批准的容器已变化，请重新预览。');
+        return;
+      }
+      setState(() => _showingApproval = true);
+      final approved = await showDialog<List<String>>(
+        context: context,
+        builder: (context) => _RetainedApprovalDialog(candidates: candidates),
+      );
+      if (!mounted || approved == null) return;
+      setState(() => _showingApproval = false);
+      final execution = await widget.service.executeProjectCleanup(
+        path: path,
+        planId: plan['planId'] as String,
+        approved: approved,
+        source: RetainedCleanupSource.desktop,
+      );
+      if (mounted) {
+        setState(() {
+          _report = null;
+          _execution = execution;
+          _records = null;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _error = '无法执行清理。请核对回收记录并重新预览。');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _showingApproval = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _readRecords() async {
+    final path = _path;
+    if (_busy || path == null) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final records = await widget.service.retainedCleanupRecords(path);
+      final observed = [
+        for (final record in records.take(50))
+          await widget.service.observeRetainedCleanupRecord(record),
+      ];
+      if (mounted) setState(() => _records = observed);
+    } catch (_) {
+      if (mounted) setState(() => _error = '无法读取回收记录。');
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -219,10 +303,28 @@ class _DirectoryCleanupPreviewDialogState
               ],
             ),
             const SizedBox(height: 12),
-            FilledButton(
-              onPressed: _busy || path == null ? null : _preview,
-              child: Text(_loading ? '正在预览…' : '生成预览'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton(
+                  onPressed: _busy || path == null ? null : _preview,
+                  child: const Text('生成预览'),
+                ),
+                if (_mode == CleanupPreviewMode.history &&
+                    _retainedCandidates.isNotEmpty)
+                  OutlinedButton(
+                    onPressed: _busy ? null : _approve,
+                    child: const Text('选择要回收的容器…'),
+                  ),
+                if (path != null)
+                  OutlinedButton(
+                    onPressed: _busy ? null : _readRecords,
+                    child: const Text('读取回收记录'),
+                  ),
+              ],
             ),
+            if (_loading && !_showingApproval) const LinearProgressIndicator(),
             if (error != null) ...[
               const SizedBox(height: 12),
               SelectableText(
@@ -236,6 +338,50 @@ class _DirectoryCleanupPreviewDialogState
               const SizedBox(height: 24),
               _PreviewResults(report: report),
             ],
+            if (_execution case final execution?) ...[
+              const SizedBox(height: 24),
+              Text('回收结果', style: theme.textTheme.titleSmall),
+              for (final (key, label) in [
+                ('deleted', '已删除'),
+                ('alreadyAbsent', '已不存在'),
+                ('pending', '待核对'),
+                ('skipped', '已跳过'),
+                ('failed', '失败'),
+              ])
+                if (execution[key] case final List items
+                    when items.isNotEmpty) ...[
+                  Text('$label（${items.length}）'),
+                  for (final item in items)
+                    SelectableText(
+                      item is Map
+                          ? '${item['id']} · ${item['reason'] ?? item['error']}'
+                          : '$item',
+                      style: monoTextStyle(context),
+                    ),
+                ],
+            ],
+            if (_records case final records?) ...[
+              const SizedBox(height: 24),
+              Text('最近回收记录', style: theme.textTheme.titleSmall),
+              if (records.isEmpty) const Text('暂无回收记录'),
+              for (final record in records)
+                _PreviewItem(
+                  item: {
+                    ...record,
+                    'identity': record['id'],
+                    'reason': '${record['status']} · ${record['reason']}',
+                    'reasons': [
+                      '${record['time']} · ${record['source']}',
+                      if (record['observation'] case final String observation)
+                        switch (observation) {
+                          'present' => '读回：原生 ID 仍存在',
+                          'absent' => '读回：原生 ID 已不存在',
+                          _ => '读回不可用',
+                        },
+                    ],
+                  },
+                ),
+            ],
           ],
         ),
       ),
@@ -243,6 +389,72 @@ class _DirectoryCleanupPreviewDialogState
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('关闭'),
+        ),
+      ],
+    );
+  }
+}
+
+class _RetainedApprovalDialog extends StatefulWidget {
+  const _RetainedApprovalDialog({required this.candidates});
+
+  final List<Map<String, Object?>> candidates;
+
+  @override
+  State<_RetainedApprovalDialog> createState() =>
+      _RetainedApprovalDialogState();
+}
+
+class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
+  final _selected = <String>{};
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return AlertDialog(
+      title: const Text('批准回收留存容器'),
+      scrollable: true,
+      content: SizedBox(
+        width: 480,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final item in widget.candidates)
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(item['reference'] as String),
+                subtitle: Text(
+                  '${item['id']}\n${item['dataEffect']}',
+                  style: monoTextStyle(context),
+                ),
+                value: _selected.contains(item['id']),
+                onChanged: (selected) => setState(() {
+                  final id = item['id'] as String;
+                  if (selected == true) {
+                    _selected.add(id);
+                  } else {
+                    _selected.remove(id);
+                  }
+                }),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          autofocus: true,
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('暂时保留'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: colors.error,
+            foregroundColor: colors.onError,
+          ),
+          onPressed: _selected.isEmpty
+              ? null
+              : () => Navigator.of(context).pop(_selected.toList()),
+          child: Text('回收已选（${_selected.length}）'),
         ),
       ],
     );

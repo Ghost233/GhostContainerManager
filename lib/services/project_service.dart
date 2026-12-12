@@ -827,6 +827,44 @@ class ProjectService {
   Future<List<String>> registeredCleanupDirectories() =>
       directoryRegistry.registeredDirectories();
 
+  Future<Map<String, Object?>> planRetainedContainerCleanup(String path) async {
+    final scope = await _cleanupScope(path);
+    Future<Map<String, Object?>> plan() => _cleanup.plan(
+      scope.project,
+      path: scope.path,
+      registry: directoryRegistry,
+      registeredContainersOnly: true,
+    );
+    return scope.project == null
+        ? plan()
+        : _withProjectLock(scope.project!, plan);
+  }
+
+  Future<List<RetainedCleanupRecord>> retainedCleanupRecords(
+    String path, {
+    String? planId,
+  }) async {
+    if (!path.startsWith('/') || path.contains('\x00')) {
+      _invalid('请指定绝对管理目录。');
+    }
+    final canonical = await Directory(path).exists()
+        ? await _cleanupDirectory(path)
+        : Uri.file(path).normalizePath().toFilePath();
+    final records = await directoryRegistry.retainedCleanupRecords(canonical);
+    return records
+        .where((record) => planId == null || record.planId == planId)
+        .toList()
+      ..sort((a, b) {
+        final time = b.time.compareTo(a.time);
+        if (time != 0) return time;
+        return '${a.planId}:${a.id}'.compareTo('${b.planId}:${b.id}');
+      });
+  }
+
+  Future<Map<String, Object?>> observeRetainedCleanupRecord(
+    RetainedCleanupRecord record,
+  ) => _cleanup.observeRetainedCleanupRecord(record);
+
   Future<DirectoryCleanupPolicy> readDirectoryCleanupPolicy(
     String path,
   ) async => directoryRegistry.cleanupPolicy(await _cleanupDirectory(path));
@@ -890,6 +928,7 @@ class ProjectService {
         ? await directoryRegistry.cleanupDirectoryStatus(canonical, identity)
         : 'missing';
     final retained = <Map<String, Object?>>[];
+    final confirmationRequired = <Map<String, Object?>>[];
     final unavailable = <Map<String, Object?>>[];
     final unassociated = <Map<String, Object?>>[];
     await _cleanup.appendDockerCleanupPreview(
@@ -900,6 +939,7 @@ class ProjectService {
       directoryIdentity: identity,
       directoryMissing: !available,
       retained: retained,
+      confirmationRequired: confirmationRequired,
       unavailable: unavailable,
       unassociated: unassociated,
     );
@@ -929,7 +969,7 @@ class ProjectService {
       'requiresApproval': true,
       'candidates': const <Map<String, Object?>>[],
       'retained': retained,
-      'confirmationRequired': const <Map<String, Object?>>[],
+      'confirmationRequired': confirmationRequired,
       'unavailable': unavailable,
       'unassociated': unassociated,
     };
@@ -952,6 +992,7 @@ class ProjectService {
     String? path,
     required String planId,
     required List<String> approved,
+    RetainedCleanupSource source = RetainedCleanupSource.manual,
   }) async {
     if (project == null && path != null) {
       final scope = await _cleanupScope(path);
@@ -961,6 +1002,7 @@ class ProjectService {
         registry: directoryRegistry,
         planId: planId,
         approved: approved,
+        source: source,
       );
       return scope.project == null
           ? execute()

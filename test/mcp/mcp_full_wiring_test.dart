@@ -409,6 +409,7 @@ void main() {
         'project_cleanup_policy_tighten',
         'project_cleanup_plan',
         'project_cleanup_execute',
+        'project_cleanup_records',
         'project_resource_release_keep',
         'project_publish',
         'project_restore',
