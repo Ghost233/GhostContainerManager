@@ -44,6 +44,7 @@ void main() {
 
   Future<void> startServer() async {
     containers = ContainerService(bridge: bridge);
+    late final ComposeService compose;
     projects = ProjectService(
       cli: BridgeProjectCli(bridge),
       containerService: containers,
@@ -51,6 +52,23 @@ void main() {
       resourceDirectory: '${workspace.path}/resources',
       clock: () => DateTime.now().add(clockOffset),
       directoryRegistry: DirectoryRegistry(File('${workspace.path}/registry')),
+      readComposeVolumeReferences: (path, project, role, volume) =>
+          compose.readStaticVolumeReferences(path, project, role, volume),
+      verifyComposeVolumeSource:
+          (path, source, service, role, volume, destination) =>
+              compose.verifyWorkspaceVolumeSource(
+                path,
+                source,
+                service,
+                role,
+                volume,
+                destination,
+              ),
+    );
+    compose = ComposeService(
+      bridge: bridge,
+      containerService: containers,
+      directoryRegistry: projects.directoryRegistry,
     );
     server = GcmMcpServer(
       systemService: SystemService(bridge: bridge),
@@ -67,11 +85,7 @@ void main() {
         },
       ),
       projectService: projects,
-      composeService: ComposeService(
-        bridge: bridge,
-        containerService: containers,
-        directoryRegistry: projects.directoryRegistry,
-      ),
+      composeService: compose,
       port: 0,
       enableJsonResponse: true,
     );
@@ -2119,6 +2133,307 @@ void main() {
   });
 
   test(
+    'HTTP deep cleanup discovery and approval stay separate from B',
+    () async {
+      final (session, version) = await initialize();
+      var requestId = 100;
+      Future<Map> call(String name, Map<String, Object?> arguments) async {
+        final (status, body, _) = await rpc(
+          {
+            'jsonrpc': '2.0',
+            'id': requestId++,
+            'method': 'tools/call',
+            'params': {'name': name, 'arguments': arguments},
+          },
+          sessionId: session,
+          protocolVersion: version,
+        );
+        expect(status, 200);
+        return body!['result'] as Map;
+      }
+
+      final help = await call('gcm_help', {'tool': 'project_cleanup_plan'});
+      expect(jsonEncode(help), contains('逐卷二次确认'));
+      final response = await call('gcm_call', {
+        'tool': 'project_cleanup_plan',
+        'arguments': {
+          'path': await workspace.resolveSymbolicLinks(),
+          'mode': 'deep',
+          'prepareApproval': true,
+        },
+      });
+      expect(response['isError'], isNot(true), reason: '$response');
+      final plan = response['structuredContent'] as Map;
+      catalogEntryByName('project_cleanup_plan')!.outputSchema.validate(plan);
+      expect(plan['candidates'], isEmpty);
+      expect(plan['planId'], isNull);
+      expect(jsonEncode(plan), contains('workspaceReleaseUnverified'));
+    },
+  );
+
+  test('HTTP deep cleanup verifies Compose creation, one approval, and lost response', () async {
+    final runtime = bridge as _DockerIdentityBridge;
+    runtime.statusResult = const BridgeCommandResult(
+      exitCode: 0,
+      stdout: '{"ID":"fixture-daemon"}',
+      stderr: '',
+    );
+    final path = await workspace.resolveSymbolicLinks();
+    final file = File('$path/compose.yaml');
+    final containerId = 'e' * 64;
+    const roles = ['kept', 'selected', 'preexisting'];
+    await file.writeAsString(
+      [
+        'name: fixture',
+        'services:',
+        '  app:',
+        '    image: fixture:latest',
+        '    volumes:',
+        for (final role in roles) '      - $role:/$role',
+        'volumes:',
+        for (final role in roles) '  $role: {}',
+      ].join('\n'),
+    );
+    final volumes = <String, Map<String, Object?>>{};
+    final deleteAttempts = <String>[];
+    void createVolume(String role) {
+      final name = 'fixture_$role';
+      volumes[name] = {
+        'Name': name,
+        'CreatedAt': '2026-01-01T00:00:00Z',
+        'Mountpoint': '/fixture/$name',
+        'Driver': 'local',
+        'Scope': 'local',
+        'Options': null,
+        'Labels': {
+          'com.docker.compose.project': 'fixture',
+          'com.docker.compose.volume': role,
+        },
+      };
+    }
+
+    createVolume('preexisting');
+    final mounts = [
+      for (final role in roles)
+        {
+          'Type': 'volume',
+          'Name': 'fixture_$role',
+          'Source': '/fixture/fixture_$role',
+          'Destination': '/$role',
+        },
+    ];
+    runtime.onComposeCommand = (arguments) async {
+      if (arguments.contains('config')) {
+        return BridgeCommandResult(
+          exitCode: 0,
+          stderr: '',
+          stdout: jsonEncode({
+            'name': 'fixture',
+            'services': {
+              'app': {
+                'image': 'fixture:latest',
+                'volumes': [
+                  for (final role in roles)
+                    {'source': role, 'target': '/$role', 'type': 'volume'},
+                ],
+              },
+            },
+            'volumes': {
+              for (final role in roles) role: {'name': 'fixture_$role'},
+            },
+          }),
+        );
+      }
+      expect(arguments, contains('up'));
+      createVolume('selected');
+      createVolume('kept');
+      final labels = {
+        'com.docker.compose.project': 'fixture',
+        'com.docker.compose.service': 'app',
+        'com.docker.compose.project.working_dir': path,
+        'com.docker.compose.project.config_files': file.path,
+      };
+      final row = snapshotPayload(
+        id: 'fixture-app-1',
+        status: 'stopped',
+        ip: null,
+        labels: labels,
+      );
+      (row['configuration'] as Map)['docker'] = {
+        'Id': containerId,
+        'Mounts': mounts,
+        'State': {
+          'Status': 'exited',
+          'Running': false,
+          'ExitCode': 0,
+          'FinishedAt': '2026-01-01T00:00:00Z',
+        },
+        'Config': {'Labels': labels},
+        'HostConfig': {'AutoRemove': false},
+        'NetworkSettings': {'Networks': <String, Object?>{}},
+      };
+      runtime.containers.add(row);
+      return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+    };
+    runtime.onCliCommand = (arguments) async {
+      final output = switch (arguments) {
+        ['volume', 'ls', '--quiet'] => volumes.keys.join('\n'),
+        ['volume', 'inspect', final String name] => jsonEncode([
+          volumes[name]!,
+        ]),
+        ['container', 'ls', '--all', '--quiet', '--no-trunc'] =>
+          runtime.containers.isEmpty ? '' : containerId,
+        ['container', 'inspect', final String id] => jsonEncode([
+          {'Id': id, 'Mounts': mounts},
+        ]),
+        _ => null,
+      };
+      if (output != null) {
+        return BridgeCommandResult(exitCode: 0, stdout: output, stderr: '');
+      }
+      expect(arguments, ['volume', 'rm', 'fixture_selected']);
+      deleteAttempts.add(arguments.last);
+      expect(runtime.containers, isEmpty);
+      volumes.remove(arguments.last);
+      throw const BridgeCallException(
+        'fixture lost reply after volume removal',
+      );
+    };
+    var (session, version) = await initialize();
+    var requestId = 200;
+    Future<Map> invoke(String tool, Map<String, Object?> arguments) async {
+      final (status, body, _) = await rpc(
+        {
+          'jsonrpc': '2.0',
+          'id': requestId++,
+          'method': 'tools/call',
+          'params': {
+            'name': 'gcm_call',
+            'arguments': {'tool': tool, 'arguments': arguments},
+          },
+        },
+        sessionId: session,
+        protocolVersion: version,
+      );
+      expect(status, 200);
+      return body!['result'] as Map;
+    }
+
+    Future<Map> data(String tool, Map<String, Object?> arguments) async {
+      final result = await invoke(tool, arguments);
+      expect(result['isError'], isNot(true), reason: '$result');
+      final response = result['structuredContent'] as Map;
+      catalogEntryByName(tool)!.outputSchema.validate(response);
+      return response;
+    }
+
+    Future<Map> plan(String mode) => data('project_cleanup_plan', {
+      'path': path,
+      'mode': mode,
+      'prepareApproval': true,
+    });
+    Future<Map> approval(
+      Object? planId,
+      List<Object?> ids, {
+      Object? confirmed,
+    }) => invoke('project_cleanup_execute', {
+      'path': path,
+      'planId': planId,
+      'approved': ids,
+      'confirmedVolume': ?confirmed,
+    });
+
+    await data('compose_up', {
+      'file': file.path,
+      'path': path,
+      'projectName': 'fixture',
+    });
+    expect((await plan('deep'))['candidates'], isEmpty);
+    final release = await plan('workspace');
+    expect(
+      (await approval(release['planId'], ['fixture_selected']))['isError'],
+      isTrue,
+    );
+    expect(
+      (await approval(release['planId'], [containerId]))['isError'],
+      isNot(true),
+    );
+    expect(
+      volumes.keys,
+      unorderedEquals([for (final role in roles) 'fixture_$role']),
+    );
+    expect(deleteAttempts, isEmpty);
+
+    final deep = await plan('deep');
+    expect(
+      deep['retained'],
+      contains(containsPair('reference', 'fixture_preexisting')),
+    );
+    final rows = (deep['candidates'] as List).cast<Map>();
+    expect(
+      rows.map((row) => row['reference']),
+      unorderedEquals(['fixture_kept', 'fixture_selected']),
+      reason: '$deep',
+    );
+    final ids = rows.map((row) => row['id']).toList();
+    expect((await approval(deep['planId'], ids))['isError'], isTrue);
+    expect(deleteAttempts, isEmpty);
+    final selected = rows.singleWhere(
+      (row) => row['reference'] == 'fixture_selected',
+    )['id'];
+    expect(rows.singleWhere((row) => row['id'] == selected)['previousMounts'], [
+      'fixture-app-1 · /selected',
+    ]);
+    final other = ids.singleWhere((id) => id != selected);
+    expect((await approval(deep['planId'], [selected]))['isError'], isTrue);
+    expect(
+      (await approval(deep['planId'], [selected], confirmed: other))['isError'],
+      isTrue,
+    );
+    expect(deleteAttempts, isEmpty);
+    final response = await approval(deep['planId'], [
+      selected,
+    ], confirmed: selected);
+    expect(response['isError'], isNot(true), reason: '$response');
+    final result = response['structuredContent'] as Map;
+    expect(result['pending'], [selected]);
+    expect(
+      (result['volumes'] as List).single['observation']['data'],
+      'unknown',
+    );
+    expect(deleteAttempts, ['fixture_selected']);
+    expect(
+      volumes.keys,
+      unorderedEquals(['fixture_kept', 'fixture_preexisting']),
+    );
+
+    await server.stop();
+    await containers.dispose();
+    await startServer();
+    (session, version) = await initialize();
+    expect(
+      (await approval(deep['planId'], [
+        selected,
+      ], confirmed: selected))['isError'],
+      isTrue,
+    );
+    final records = await data('project_cleanup_records', {
+      'path': path,
+      'planId': deep['planId'],
+    });
+    final receipt = (records['records'] as List).single as Map;
+    expect(receipt['status'], 'pending');
+    expect(receipt['volumeResult'], containsPair('volume', 'absent'));
+    expect(receipt['volumeResult'], containsPair('data', 'unknown'));
+    final checked = await data('project_cleanup_recheck', {
+      'path': path,
+      'planId': deep['planId'],
+    });
+    expect((checked['records'] as List).single['reconciliation'], 'settled');
+    expect(deleteAttempts, ['fixture_selected']);
+  });
+
+  test(
     'HTTP workspace approval executes only the approved Compose container',
     () async {
       bridge.statusResult = const BridgeCommandResult(
@@ -3169,6 +3484,15 @@ class _DockerIdentityBridge extends FakeContainerBridge {
 
   void Function()? onComposeUp;
   Future<BridgeCommandResult> Function(List<String>)? onComposeCommand;
+  Future<BridgeCommandResult> Function(List<String>)? onCliCommand;
+
+  @override
+  Future<BridgeCommandResult> cliRun(
+    List<String> arguments, {
+    Duration? timeout,
+  }) =>
+      onCliCommand?.call(arguments) ??
+      super.cliRun(arguments, timeout: timeout);
 
   @override
   Future<BridgeCommandResult> composeRun(

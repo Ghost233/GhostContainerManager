@@ -3,7 +3,7 @@ import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/local_kubernetes.dart';
 
 void main() {
-  test('release delete only permits scoped workloads and preserves both preconditions', () {
+  test('release delete permits scoped workloads and claims with both preconditions', () {
     const deployment = '/apis/apps/v1/namespaces/work/deployments/app';
     expect(kubernetesReleaseDeleteOptions(deployment, 'object-uid', '17'), {
       'apiVersion': 'v1',
@@ -19,9 +19,23 @@ void main() {
       )['propagationPolicy'],
       'Foreground',
     );
+    expect(
+      kubernetesReleaseDeleteOptions(
+        '/api/v1/namespaces/work/persistentvolumeclaims/data',
+        'claim-uid',
+        '18',
+      ),
+      {
+        'apiVersion': 'v1',
+        'kind': 'DeleteOptions',
+        'propagationPolicy': 'Foreground',
+        'preconditions': {'uid': 'claim-uid', 'resourceVersion': '18'},
+      },
+    );
     for (final path in [
       '/api/v1/namespaces/work',
-      '/api/v1/namespaces/work/persistentvolumeclaims/data',
+      '/api/v1/persistentvolumes/backing',
+      '/api/v1/namespaces/work/persistentvolumeclaims',
       '/apis/apps/v1/namespaces/work/statefulsets/app',
       '/api/v1/namespaces/work/services/app?dryRun=All',
     ]) {

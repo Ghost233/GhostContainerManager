@@ -15,6 +15,7 @@ import 'compose_project_input.dart';
 import 'container_models.dart';
 import 'container_service.dart';
 import 'directory_registry.dart';
+import 'docker_volume_identity.dart';
 import 'errors.dart';
 import 'image_models.dart' show isFullImageId, splitImageReference;
 import 'kubernetes_service.dart';
@@ -896,6 +897,7 @@ class ComposeService {
     }
     final engine = dryRun ? null : await _containerService.readEngineId();
     final beforeNetworks = engine == null ? null : await _networkSnapshot();
+    final beforeVolumes = engine == null ? null : await _volumeNames();
     final result = await _bridge.composeRun([...scope.arguments, ...command]);
     var history = const <Map<String, Object?>>[];
     if (!dryRun) {
@@ -903,6 +905,9 @@ class ComposeService {
         final after = await _registerUpContainers(scope, source: input);
         if (result.ok && beforeNetworks != null) {
           await _registerUpNetworks(scope, input, beforeNetworks, engine!);
+        }
+        if (result.ok && beforeVolumes != null) {
+          await _registerUpVolumes(scope, input, after, beforeVolumes, engine!);
         }
         if (result.ok) history = _unverifiedRollouts(scope.containers, after);
       } catch (error) {
@@ -925,6 +930,96 @@ class ComposeService {
     } on Object {
       // Missing network provenance does not block Compose up.
       return null;
+    }
+  }
+
+  Future<Set<String>?> _volumeNames() async {
+    try {
+      return await readDockerVolumeNames(_bridge.cliRun);
+    } on Object {
+      return null;
+    }
+  }
+
+  Future<void> _registerUpVolumes(
+    _ManagedComposeProject scope,
+    ComposeProjectInput input,
+    Map<String, ContainerSnapshotInfo> after,
+    Set<String> before,
+    String engine,
+  ) async {
+    final recorded = await _collectNewComposeVolumes(
+      scope,
+      input,
+      after,
+      before,
+      engine,
+    );
+    if (recorded.isNotEmpty &&
+        await _containerService.readEngineId() == engine) {
+      await _registry.registerContainers(
+        scope.directory,
+        const [],
+        volumes: recorded,
+        expectedDirectoryIdentity: scope.directoryIdentity,
+      );
+    }
+  }
+
+  Future<Map<String, String>> _collectNewComposeVolumes(
+    _ManagedComposeProject scope,
+    ComposeProjectInput input,
+    Map<String, ContainerSnapshotInfo> after,
+    Set<String> before,
+    String engine,
+  ) async {
+    try {
+      final names = await _volumeNames();
+      if (names == null || names.every(before.contains)) return {};
+      final sources = await _registry.composeSources(scope.directory);
+      final config = await _trustedVolumeConfig(scope.directory, input);
+      if (config == null || config['name'] != scope.project) return {};
+      final found = <String, String>{};
+      for (final name in names.difference(before)) {
+        final row = await inspectDockerVolume(_bridge.cliRun, name);
+        final identity = dockerVolumeIdentity(row, engine);
+        final labels = row['Labels'];
+        if (identity == null ||
+            labels is! Map ||
+            labels[projectLabel] != scope.project ||
+            labels[composeVolumeRole] is! String) {
+          continue;
+        }
+        final role = labels[composeVolumeRole] as String;
+        if (after.entries.any((entry) {
+          if (scope.containers.containsKey(entry.key) ||
+              sources[entry.key]?.projectName != scope.project) {
+            return false;
+          }
+          final live = entry.value;
+          final service = live.labels[serviceLabel];
+          final mounts = dockerVolumeMounts(live.rawConfiguration['docker']);
+          return service != null &&
+              mounts.any(
+                (mount) =>
+                    mount.name == name &&
+                    mount.source == row['Mountpoint'] &&
+                    _managedVolumeMount(
+                      config,
+                      service,
+                      role,
+                      name,
+                      mount.destination,
+                    ),
+              );
+        })) {
+          found[identity] = name;
+        }
+      }
+      return found;
+    } on Object {
+      // Incomplete volume provenance leaves data protected without blocking up.
+      return {};
     }
   }
 

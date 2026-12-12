@@ -143,7 +143,7 @@ extension WorkspaceRelease on ProjectCleanup {
     }.toList()..sort();
     final namespaces =
         {
-          if (plan?.workspaceRelease == true)
+          if (plan?.workspaceRelease == true || plan?.deepCleanup == true)
             for (final id in approved)
               if (plan!.candidates[id]?.data case {
                 'engine': 'kubernetes',
@@ -478,7 +478,10 @@ extension WorkspaceRelease on ProjectCleanup {
                         '释放计划已过期。',
                       );
                     }
-                    await beforeDelete();
+                    await beforeDelete(
+                      workspaceVolumes: (row.data['workspaceVolumes'] as List?)
+                          ?.cast<Map<String, Object?>>(),
+                    );
                   }, approvalCurrent: approvalCurrent);
             }
             if (row.kind != 'container') {
@@ -567,6 +570,14 @@ extension WorkspaceRelease on ProjectCleanup {
             final config = raw is Map ? raw['Config'] : null;
             final timeout = config is Map ? config['StopTimeout'] : null;
             var submitted = false;
+            final volumes = current == null
+                ? null
+                : await inspectWorkspaceReleaseVolumes(
+                    registry,
+                    path,
+                    current,
+                    expectedEngineId: plan.workspaceEngineId,
+                  );
             final reason = await _containers.deleteStoppedDockerContainer(
               id,
               name: row.reference,
@@ -583,7 +594,10 @@ extension WorkspaceRelease on ProjectCleanup {
                   await _containers.readEngineId() == plan.workspaceEngineId,
               stopTimeoutSeconds: timeout is int && timeout >= 0 ? timeout : 10,
               beforeDelete: () async {
-                await beforeDelete(engineId: plan.workspaceEngineId);
+                await beforeDelete(
+                  engineId: plan.workspaceEngineId,
+                  workspaceVolumes: volumes,
+                );
                 submitted = true;
               },
             );
@@ -654,8 +668,12 @@ extension WorkspaceRelease on ProjectCleanup {
 
 Map<String, Object?> _workspaceCandidateForDisplay(Map<String, Object?> row) =>
     {...row}..removeWhere(
-      (key, _) =>
-          const {'drainUrl', 'sourceDigest', 'specDigest'}.contains(key),
+      (key, _) => const {
+        'drainUrl',
+        'sourceDigest',
+        'specDigest',
+        'workspaceVolumes',
+      }.contains(key),
     );
 
 bool _isWorkspaceId(String? value) =>

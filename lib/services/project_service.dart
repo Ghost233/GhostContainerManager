@@ -386,6 +386,8 @@ class ProjectService {
     DirectoryRegistry? directoryRegistry,
     ReadImageHistoryReplacement? readComposeImageReferences,
     ReadWorkspaceNetworkReferences? readComposeNetworkReferences,
+    ReadWorkspaceVolumeReferences? readComposeVolumeReferences,
+    VerifyWorkspaceVolumeSource? verifyComposeVolumeSource,
     DateTime Function()? clock,
   }) => ProjectService._(
     cli,
@@ -399,6 +401,8 @@ class ProjectService {
     directoryRegistry: directoryRegistry,
     readComposeImageReferences: readComposeImageReferences,
     readComposeNetworkReferences: readComposeNetworkReferences,
+    readComposeVolumeReferences: readComposeVolumeReferences,
+    verifyComposeVolumeSource: verifyComposeVolumeSource,
     clock: clock,
   );
 
@@ -414,6 +418,8 @@ class ProjectService {
     DirectoryRegistry? directoryRegistry,
     ReadImageHistoryReplacement? readComposeImageReferences,
     ReadWorkspaceNetworkReferences? readComposeNetworkReferences,
+    ReadWorkspaceVolumeReferences? readComposeVolumeReferences,
+    VerifyWorkspaceVolumeSource? verifyComposeVolumeSource,
     DateTime Function()? clock,
     // Keep the public named parameter while initializing a private field.
     // ignore: prefer_initializing_formals
@@ -435,6 +441,8 @@ class ProjectService {
              runWorkspaceDocker: _cli.run,
              readWorkspaceComposeImages: readComposeImageReferences,
              readWorkspaceNetworkReferences: readComposeNetworkReferences,
+             readWorkspaceVolumeReferences: readComposeVolumeReferences,
+             verifyWorkspaceVolumeSource: verifyComposeVolumeSource,
              clock: clock,
            ),
        _clock = clock ?? DateTime.now,
@@ -1073,6 +1081,23 @@ class ProjectService {
     KubernetesService? kubernetes,
   }) => _planWorkspace(path, kubernetes, null);
 
+  Future<Map<String, Object?>> planDeepCleanup({
+    required String path,
+    KubernetesService? kubernetes,
+  }) async {
+    final scope = await _cleanupScope(path);
+    if (scope.project case final project?
+        when _lockedProjects.contains(project)) {
+      throw const GcmException(GcmErrorCode.conflict, '当前项目仍有工作流在执行。');
+    }
+    return _cleanup.planDeepCleanup(
+      directoryRegistry,
+      scope.path,
+      scope.project,
+      kubernetes: kubernetes,
+    );
+  }
+
   Future<Map<String, Object?>> planWorkspacePower({
     required String path,
     required WorkspacePowerAction action,
@@ -1209,6 +1234,7 @@ class ProjectService {
     String? path,
     required String planId,
     required List<String> approved,
+    String? confirmedVolume,
     RetainedCleanupSource source = RetainedCleanupSource.manual,
   }) async {
     if (project == null && path != null) {
@@ -1224,6 +1250,7 @@ class ProjectService {
               registry: directoryRegistry,
               planId: planId,
               approved: approved,
+              confirmedVolume: confirmedVolume,
               source: source,
             ),
           );
@@ -1238,6 +1265,7 @@ class ProjectService {
         project: resolved.project,
         planId: planId,
         approved: approved,
+        confirmedVolume: confirmedVolume,
       ),
     );
   }

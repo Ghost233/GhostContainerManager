@@ -404,6 +404,8 @@ class _RegistryData {
             ...record.toJson(),
             'directoryIdentity': ?record.directoryIdentity,
             'engineId': ?record.engineId,
+            'workspaceVolumes': ?record.workspaceVolumes,
+            'volumeTarget': ?record.volumeTarget,
           }),
         ),
     };
@@ -1502,6 +1504,7 @@ class DirectoryRegistry {
             jsonEncode(original.kubernetesTarget) ||
         record.directoryIdentity != identity ||
         record.engineId != original.engineId ||
+        jsonEncode(record.volumeTarget) != jsonEncode(original.volumeTarget) ||
         (resourceKey != null &&
             data.directoryIdentities[resourceKey] != identity) ||
         (original.workspaceKind == null &&
@@ -1529,6 +1532,8 @@ class DirectoryRegistry {
       engineId: record.engineId,
       workspaceKind: record.workspaceKind,
       kubernetesTarget: record.kubernetesTarget,
+      workspaceVolumes: record.workspaceVolumes,
+      volumeTarget: record.volumeTarget,
       outcome: (
         status: RetainedCleanupStatus.alreadyAbsent,
         reason: 'absenceVerified',
@@ -1559,10 +1564,14 @@ class DirectoryRegistry {
     DirectoryCleanupPolicy? batchPolicy,
     String? workspaceKind,
     Map<String, Object?>? kubernetesTarget,
+    Map<String, Object?>? volumeTarget,
     required Future<RetainedCleanupOutcome> Function(
       RetainedContainer?,
       Iterable<RetainedContainer>,
-      Future<void> Function({String? engineId}),
+      Future<void> Function({
+        String? engineId,
+        List<Map<String, Object?>>? workspaceVolumes,
+      }),
     )
     reclaim,
   }) async {
@@ -1574,6 +1583,7 @@ class DirectoryRegistry {
           ? null
           : _resourceKey(path, resource);
       String? submittedEngineId;
+      List<Map<String, Object?>>? observedVolumes;
       Future<void> record(RetainedCleanupOutcome outcome) {
         data.retainedCleanup[key] = RetainedCleanupRecord(
           planId: planId,
@@ -1587,6 +1597,8 @@ class DirectoryRegistry {
           engineId: submittedEngineId,
           workspaceKind: workspaceKind,
           kubernetesTarget: kubernetesTarget,
+          volumeTarget: volumeTarget,
+          workspaceVolumes: observedVolumes,
         );
         return _write(data);
       }
@@ -1615,6 +1627,14 @@ class DirectoryRegistry {
             batchPolicy.imageHistoryRevision != current.imageHistoryRevision) {
           return skip('historyPolicyChanged');
         }
+      }
+      if (volumeTarget != null &&
+          (await _effectivePolicy(
+            data,
+            path,
+            expectedDirectoryIdentity,
+          )).longTermRetention) {
+        return skip('longTermRetention');
       }
       if (originalPlanId != null) {
         final latest = data.retainedCleanup.values
@@ -1646,9 +1666,16 @@ class DirectoryRegistry {
       }
       RetainedCleanupOutcome outcome;
       try {
-        outcome = await reclaim(row, data.retained.values, ({engineId}) async {
+        outcome = await reclaim(row, data.retained.values, ({
+          engineId,
+          workspaceVolumes,
+        }) async {
           await _requireIdentity(path, expectedDirectoryIdentity);
           submittedEngineId = engineId;
+          observedVolumes =
+              workspaceVolumes != null && workspaceVolumes.isNotEmpty
+              ? workspaceVolumes
+              : null;
           await record((
             status: RetainedCleanupStatus.submitted,
             reason: kubernetesTarget == null ? 'eligible' : 'releasePrepared',
@@ -1680,6 +1707,7 @@ class DirectoryRegistry {
       switch (kind) {
         'image' => null,
         'kubernetes' => null,
+        'volume' => null,
         'network' => 'compose-network:$id',
         _ => 'container:$id',
       };
@@ -1733,9 +1761,17 @@ class DirectoryRegistry {
     String? expectedDirectoryIdentity,
     Map<String, ComposeProjectInput> composeSources = const {},
     List<String> networkIds = const [],
+    Map<String, String> volumes = const {},
   }) async {
     if ([...containerIds, ...networkIds].any((id) => !_validId(id))) {
       throw ArgumentError.value(containerIds, 'containerIds');
+    }
+    if (volumes.entries.any(
+      (entry) =>
+          !_validId(entry.key) ||
+          !RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*$').hasMatch(entry.value),
+    )) {
+      throw ArgumentError('Invalid Compose volume identity');
     }
     final identity = await canonicalPath(path);
     await _locked('.lock', () async {
@@ -1749,6 +1785,14 @@ class DirectoryRegistry {
       }
       for (final id in networkIds) {
         await _register(data, identity, 'compose-network:$id', stamp);
+      }
+      for (final entry in volumes.entries) {
+        await _register(
+          data,
+          identity,
+          'compose-volume:${entry.key}:${entry.value}',
+          stamp,
+        );
       }
       await _write(data);
     });
@@ -1773,6 +1817,11 @@ class DirectoryRegistry {
   /// Legacy opaque resources remain supported. Only `container:<full-id>`
   /// represents container ownership; other strings have no inferred type.
   Future<void> register(String path, String resource) async {
+    if (resource.startsWith('compose-volume:')) {
+      throw ArgumentError(
+        'Compose volume registration requires creation evidence',
+      );
+    }
     final identity = await canonicalPath(path);
     await _locked('.lock', () async {
       final data = await _read();
@@ -1801,7 +1850,9 @@ class DirectoryRegistry {
     String current,
   ) async {
     final id = _resourceContainerId(resource);
-    if (id != null || resource.startsWith('compose-network:')) {
+    if (id != null ||
+        resource.startsWith('compose-network:') ||
+        resource.startsWith('compose-volume:')) {
       for (final entry in data.entries.entries) {
         if (entry.key != identity &&
             entry.value.any(
@@ -1809,7 +1860,7 @@ class DirectoryRegistry {
                   ? item == resource
                   : _resourceContainerId(item) == id,
             )) {
-          throw StateError('Container already belongs to another directory');
+          throw StateError('Resource already belongs to another directory');
         }
       }
     }

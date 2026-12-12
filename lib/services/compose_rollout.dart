@@ -34,6 +34,76 @@ extension ComposeImageReferenceInventory on ComposeService {
     }
     return uses;
   });
+
+  Future<List<String>?> readStaticVolumeReferences(
+    String path,
+    String project,
+    String role,
+    String volume,
+  ) => _registeredComposeReferences((owner, config) {
+    final definitions = config['volumes'];
+    if (definitions == null) return const [];
+    if (definitions is! Map) return null;
+    final uses = <String>[];
+    for (final entry in definitions.entries) {
+      final definition = entry.value;
+      if (definition is! Map || definition['name'] is! String) return null;
+      if (definition['name'] == volume &&
+          (owner != path ||
+              config['name'] != project ||
+              entry.key != role ||
+              !_managedVolumeDefinition(definition, volume))) {
+        uses.add('${entry.key}');
+      }
+    }
+    return uses;
+  }, distinguishDirectory: true);
+
+  Future<bool> verifyWorkspaceVolumeSource(
+    String path,
+    ComposeProjectInput source,
+    String service,
+    String role,
+    String volume,
+    String destination,
+  ) async {
+    final config = await _trustedVolumeConfig(path, source);
+    return config != null &&
+        config['name'] == source.projectName &&
+        _managedVolumeMount(config, service, role, volume, destination);
+  }
+}
+
+bool _managedVolumeDefinition(Object? definition, String volume) =>
+    definition is Map &&
+    definition['name'] == volume &&
+    (!definition.containsKey('external') || definition['external'] == false) &&
+    (!definition.containsKey('driver') || definition['driver'] == 'local') &&
+    (!definition.containsKey('driver_opts') ||
+        (definition['driver_opts'] is Map &&
+            (definition['driver_opts'] as Map).isEmpty));
+
+bool _managedVolumeMount(
+  Map<String, Object?> config,
+  String service,
+  String role,
+  String volume,
+  String destination,
+) {
+  final definitions = config['volumes'];
+  final services = config['services'];
+  final spec = services is Map ? services[service] : null;
+  final mounts = spec is Map ? spec['volumes'] : null;
+  return definitions is Map &&
+      _managedVolumeDefinition(definitions[role], volume) &&
+      mounts is List &&
+      mounts.any(
+        (mount) =>
+            mount is Map &&
+            mount['type'] == 'volume' &&
+            mount['source'] == role &&
+            mount['target'] == destination,
+      );
 }
 
 extension _ComposeRollout on ComposeService {
@@ -419,6 +489,7 @@ extension _ComposeRollout on ComposeService {
     String? excludedProject,
     Set<String>? inspected,
     Set<String>? seen,
+    bool distinguishDirectory = false,
   }) async {
     final references = <String>[];
     final containers = await _containerService.readRuntimeContainers(
@@ -427,8 +498,11 @@ extension _ComposeRollout on ComposeService {
     final owners = await _registry.containerOwners();
     final inspectedFiles = inspected ?? <String>{};
     final seenSources = seen ?? <String>{};
+    String fileKey(String owner, String path) =>
+        distinguishDirectory ? jsonEncode([owner, path]) : path;
     Future<bool> inspectSource(String owner, ComposeProjectInput source) async {
       final key = jsonEncode([
+        if (distinguishDirectory) owner,
         source.projectName,
         source.files,
         source.envFiles,
@@ -443,7 +517,7 @@ extension _ComposeRollout on ComposeService {
         return false;
       }
       if (!seenSources.add(key)) return true;
-      inspectedFiles.addAll(source.files);
+      inspectedFiles.addAll(source.files.map((path) => fileKey(owner, path)));
       final external = await _readConfig(
         ComposeProjectInput(
           files: source.files,
@@ -507,7 +581,7 @@ extension _ComposeRollout on ComposeService {
       }
       await for (final entry in directory.list(followLinks: false)) {
         if (!_composeFilename.hasMatch(entry.uri.pathSegments.last) ||
-            !inspectedFiles.add(entry.path)) {
+            !inspectedFiles.add(fileKey(path, entry.path))) {
           continue;
         }
         if (entry is! File ||
@@ -555,6 +629,29 @@ extension _ComposeRollout on ComposeService {
       await ComposeConfigValidator.readLocalSnapshot(file);
     }
     return true;
+  }
+
+  Future<Map<String, Object?>?> _trustedVolumeConfig(
+    String path,
+    ComposeProjectInput source,
+  ) async {
+    if (!await _trustedComposeInputs(
+      path,
+      File(source.files.first).parent.path,
+      source.files,
+      source.envFiles,
+    )) {
+      return null;
+    }
+    return _readConfig(
+      ComposeProjectInput(
+        files: source.files,
+        envFiles: source.envFiles,
+        projectName: source.projectName,
+        profiles: const ['*'],
+      ),
+      requireComplete: true,
+    );
   }
 }
 

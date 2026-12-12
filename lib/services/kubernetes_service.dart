@@ -26,6 +26,7 @@ part 'kubernetes_cleanup_preview.dart';
 part 'kubernetes_image_references.dart';
 part 'kubernetes_preview_rollout.dart';
 part 'kubernetes_workspace_release.dart';
+part 'kubernetes_deep_cleanup.dart';
 part 'kubernetes_workspace_pause.dart';
 
 enum KubernetesOwnershipKind { workspace, system, public, unassociated }

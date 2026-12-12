@@ -520,6 +520,12 @@ class _FakeProjectService implements ProjectService {
   }) => throw UnsupportedError('Not used');
 
   @override
+  Future<Map<String, Object?>> planDeepCleanup({
+    required String path,
+    KubernetesService? kubernetes,
+  }) => throw UnsupportedError('Not used');
+
+  @override
   Future<Map<String, Object?>> planWorkspacePower({
     required String path,
     required WorkspacePowerAction action,
@@ -596,6 +602,7 @@ class _FakeProjectService implements ProjectService {
     String? path,
     required String planId,
     required List<String> approved,
+    String? confirmedVolume,
     RetainedCleanupSource source = RetainedCleanupSource.manual,
   }) async {
     _throwError();

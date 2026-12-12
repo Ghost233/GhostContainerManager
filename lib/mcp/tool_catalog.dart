@@ -1840,6 +1840,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
         '开工先检查以复用已有环境，结束后在移除工作树前检查，并分别报告业务测试与资源收尾结果。'
         '显式模式默认只读；mode=workspace 且 prepareApproval=true 时签发审批计划。'
         '工作区计划按原生身份逐项列出符合条件的 Docker 与 Kubernetes 对象，并保留数据卷和命名空间。'
+        '工作区已释放后，仅由用户主动以 mode=deep 和 prepareApproval=true 申请独立计划，逐卷二次确认。'
         'workspaceAction 可选择暂停或按本次 GCM 运行中确认成功暂停的对象恢复。须逐项批准，重启后重新按当前配置启动。'
         '如帮助未声明 mode，请报告未检查，禁止回退调用旧计划。'
         '省略 mode 沿用旧客户端范围和 30 分钟审批计划；显式同范围旧计划会替换先前计划。',
@@ -1849,7 +1850,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
           enumValues: CleanupPreviewMode.values.map((m) => m.name).toList(),
         ),
         'prepareApproval': const JsonBoolean(
-          description: '仅配合 path 和 mode=workspace 使用；true 签发审批计划',
+          description: '仅配合 path 和 mode=workspace 或 deep 使用；true 签发相应独立审批计划',
         ),
         'workspaceAction': const JsonString(
           enumValues: ['pause', 'resume'],
@@ -1917,7 +1918,9 @@ final List<ToolCatalogEntry> kToolCatalog = [
           'then': {
             'required': ['path', 'executable', 'unavailable'],
             'properties': {
-              'mode': {'const': 'workspace'},
+              'mode': {
+                'enum': ['workspace', 'deep'],
+              },
             },
           },
           'else': {
@@ -1953,13 +1956,18 @@ final List<ToolCatalogEntry> kToolCatalog = [
     description:
         '仅执行 agent 明确批准的计划候选 ID。使用同一管理目录或项目，执行前重查归属、'
         '身份、状态及引用，保留变化项。计划一次性消费。留存容器按完整 ID 非强制删除，保留卷和宿主挂载数据。'
-        '暂停或恢复使用相应的 workspaceAction 计划，返回已读回的 changed 对象及原副本数。',
+        '暂停或恢复使用相应的 workspaceAction 计划，返回已读回的 changed 对象及原副本数。'
+        'deep 仅在用户逐卷二次确认后提交；confirmedVolume 须与 approved 的唯一卷 ID 一致。分别读回卷或 PVC/PV 与底层数据。',
     inputSchema: _selectorInput(
       properties: <String, JsonSchema>{
         'planId': const JsonString(),
         'approved': const JsonArray(
           items: JsonString(),
           description: '明确批准执行计划动作的候选资源 ID，非空且不重复',
+        ),
+        'confirmedVolume': const JsonString(
+          minLength: 1,
+          description: '仅用于 deep；用户明确二次确认的原计划卷 ID。须与 approved 的唯一 ID 相同。',
         ),
       },
       required: ['planId', 'approved'],
@@ -1974,6 +1982,8 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'changed': JsonArray(items: JsonObject()),
         'alreadyAbsent': JsonArray(items: JsonString()),
         'pending': JsonArray(items: JsonString()),
+        'mode': JsonString(enumValues: ['workspace', 'deep']),
+        'volumes': JsonArray(items: JsonObject()),
         'skipped': JsonArray(items: JsonObject()),
         'failed': JsonArray(items: JsonObject()),
         'imageDeletionAudit': _imageDeletionAuditReceipts,
@@ -2063,7 +2073,8 @@ final List<ToolCatalogEntry> kToolCatalog = [
     title: 'Read Retained Container Cleanup Records',
     description:
         '按绝对管理目录读取留存容器回收记录，可按 planId 过滤。'
-        '待核对项补充原生 ID 的当前观察，不重复提交删除；不可读时返回 unavailable。',
+        '待核对项补充原生 ID 的当前观察，不重复提交删除；不可读时返回 unavailable。'
+        '深度清理卷记录的 volumeResult 分列原生资源、回收策略与底层数据后果。',
     inputSchema: const JsonObject(
       properties: {
         'path': JsonString(),
@@ -2094,8 +2105,18 @@ final List<ToolCatalogEntry> kToolCatalog = [
                     .toList(),
               ),
               'reason': const JsonString(),
+              'workspaceKind': const JsonString(),
+              'kubernetes': const JsonObject(),
+              'progress': const JsonString(),
+              'volumeResult': const JsonObject(),
               'observation': const JsonString(
-                enumValues: ['present', 'absent', 'unavailable'],
+                enumValues: [
+                  'present',
+                  'absent',
+                  'unavailable',
+                  'identityChanged',
+                  'pending',
+                ],
               ),
             },
             required: const [

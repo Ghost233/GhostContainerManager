@@ -31,6 +31,8 @@ class RetainedCleanupRecord {
     this.engineId,
     this.workspaceKind,
     this.kubernetesTarget,
+    this.workspaceVolumes,
+    this.volumeTarget,
   });
 
   final String planId;
@@ -44,6 +46,8 @@ class RetainedCleanupRecord {
   final String? engineId;
   final String? workspaceKind;
   final Map<String, Object?>? kubernetesTarget;
+  final List<Map<String, Object?>>? workspaceVolumes;
+  final Map<String, Object?>? volumeTarget;
 
   Map<String, Object?> toJson() => {
     'planId': planId,
@@ -89,6 +93,12 @@ class RetainedCleanupRecord {
         kubernetesTarget: raw['kubernetes'] == null
             ? null
             : Map<String, Object?>.from(raw['kubernetes'] as Map),
+        workspaceVolumes: (raw['workspaceVolumes'] as List?)
+            ?.map((row) => Map<String, Object?>.from(row as Map))
+            .toList(),
+        volumeTarget: raw['volumeTarget'] == null
+            ? null
+            : Map<String, Object?>.from(raw['volumeTarget'] as Map),
       );
     }
     throw const FormatException('Invalid retained cleanup record');
@@ -102,6 +112,20 @@ class RetainedCleanupRecord {
               RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*$').hasMatch(reference),
         'image' =>
           RegExp(r'^sha256:[0-9a-f]{64}$').hasMatch(id) && reference.isNotEmpty,
+        'volume' => switch (raw['volumeTarget']) {
+          {
+            'id': final String targetId,
+            'reference': final String name,
+            'engine': 'docker' || 'kubernetes',
+            'identity': final String identity,
+          } =>
+            id.isNotEmpty &&
+                targetId == id &&
+                name == reference &&
+                reference.isNotEmpty &&
+                identity.isNotEmpty,
+          _ => false,
+        },
         'kubernetes' => switch (raw['kubernetes']) {
           {
             'identity': final String uid,

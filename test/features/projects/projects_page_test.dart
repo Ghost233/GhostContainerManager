@@ -778,6 +778,80 @@ void main() {
     ]);
   });
 
+  testWidgets('深度清理逐卷确认，取消保留且预览无写入', (tester) async {
+    tester.view.physicalSize = const Size(640, 720);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final service = _CleanupPreviewProjectService();
+    await _pumpPage(
+      tester,
+      projectService: service,
+      selectCleanupDirectory: () async => '/workspace',
+    );
+    Future<void> tap(String label) async {
+      final target = find.text(label);
+      await tester.ensureVisible(target);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    await tap('目录清理预览…');
+    await tap('选择目录…');
+    await tap('深度清理');
+    await tap('生成预览');
+    expect(service.deepPlans, 0);
+    expect(service.approvals, isEmpty);
+    await tap('准备卷清理计划');
+    expect(service.deepPlans, 1);
+    expect(service.approvals, isEmpty);
+    expect(find.text('sharedVolume'), findsOneWidget);
+    expect(find.text('全选候选'), findsNothing);
+    await tap('生成预览');
+    expect(service.deepPlans, 1);
+    await tap('核对并确认 数据库一…');
+    expect(find.text('确认删除单个 PVC'), findsOneWidget);
+    expect(find.text('volume-a-native-identity'), findsOneWidget);
+    expect(find.text('当前挂载及引用：无'), findsOneWidget);
+    expect(find.text('快照：snapshot-a'), findsOneWidget);
+    expect(find.text('可恢复性：fixture recovery'), findsOneWidget);
+    expect(find.text('PVC：名称 pvc-a'), findsOneWidget);
+    expect(find.text('PV：名称 pv-a'), findsOneWidget);
+    expect(find.text('回收策略：Retain'), findsOneWidget);
+    expect(find.text('数据影响：删除 PVC，保留 PV 及其数据。'), findsOneWidget);
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tap('取消');
+    expect(service.approvals, isEmpty);
+    await tap('核对并确认 数据库二…');
+    await tap('删除此 PVC');
+    expect(service.approvals, [
+      ['volume-b'],
+    ]);
+    expect(find.text('执行结果：等待删除完成'), findsOneWidget);
+    expect(find.text('实际读回 · PVC：仍存在'), findsOneWidget);
+    expect(find.text('实际读回 · PV：仍存在'), findsOneWidget);
+    expect(find.text('实际读回 · 数据：未知'), findsOneWidget);
+    expect(find.text('核对并确认 数据库一…'), findsNothing);
+    expect(find.text('重查此计划'), findsNothing);
+    await tap('读取回收记录');
+    expect(find.text('实际读回 · PVC：状态 已不存在'), findsOneWidget);
+    expect(find.text('实际读回 · PV：状态 已保留'), findsOneWidget);
+    expect(service.approvals, [
+      ['volume-b'],
+    ]);
+    await tap('准备卷清理计划');
+    expect(service.deepPlans, 2);
+    expect(find.text('核对并确认 数据库一…'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Docker 未就绪时仍可打开目录清理预览', (tester) async {
     tester.view.physicalSize = const Size(480, 700);
     tester.view.devicePixelRatio = 1;
@@ -1064,6 +1138,39 @@ class _CleanupPreviewProjectService implements ProjectService {
 
   final calls = <({String path, CleanupPreviewMode mode})>[];
   final approvals = <List<String>>[];
+  int deepPlans = 0;
+
+  @override
+  Future<Map<String, Object?>> planDeepCleanup({
+    required String path,
+    KubernetesService? kubernetes,
+  }) async {
+    deepPlans++;
+    return {
+      'planId': 'deep-$deepPlans',
+      'candidates': [
+        for (final (id, label) in [('a', '一'), ('b', '二')])
+          {
+            'id': 'volume-$id',
+            'identity': 'volume-$id-native-identity',
+            'reference': '数据库$label',
+            'engine': 'kubernetes',
+            'action': 'deletePersistentVolumeClaim',
+            'references': <String>[],
+            'snapshots': ['snapshot-$id'],
+            'recoverability': 'fixture recovery',
+            'pvc': {'reference': 'pvc-$id'},
+            'pv': {'reference': 'pv-$id'},
+            'reclaimPolicy': 'Retain',
+            'dataEffect': 'persistentVolumeRetainPolicy',
+          },
+      ],
+      'retained': [
+        {'reference': 'protected-volume', 'reason': 'sharedVolume'},
+      ],
+    };
+  }
+
   WorkspacePowerAction? workspaceAction;
 
   @override
@@ -1188,8 +1295,33 @@ class _CleanupPreviewProjectService implements ProjectService {
     String? path,
     required String planId,
     required List<String> approved,
+    String? confirmedVolume,
     RetainedCleanupSource source = RetainedCleanupSource.manual,
   }) async {
+    if (planId.startsWith('deep-')) {
+      expect(confirmedVolume, approved.single);
+      expect(path, '/workspace');
+      expect(source, RetainedCleanupSource.desktop);
+      expect(planId, 'deep-$deepPlans');
+      approvals.add(approved);
+      return {
+        'planId': planId,
+        'pending': approved,
+        'volumes': [
+          {
+            'id': approved.single,
+            'reference': '数据库二',
+            'status': 'pending',
+            'reason': 'finalizersRemain',
+            'observation': {
+              'pvc': 'present',
+              'pv': 'present',
+              'data': 'unknown',
+            },
+          },
+        ],
+      };
+    }
     expect(
       planId,
       approved.contains('fixture-failed') ? 'fresh-plan' : 'fixture-plan',
@@ -1214,22 +1346,47 @@ class _CleanupPreviewProjectService implements ProjectService {
     String path, {
     String? planId,
   }) async => [
-    RetainedCleanupRecord(
-      planId: 'old-plan',
-      path: path,
-      id: 'pending-id',
-      reference: 'pending-task',
-      source: RetainedCleanupSource.mcp,
-      time: DateTime.utc(2026),
-      outcome: (status: RetainedCleanupStatus.pending, reason: 'stillPresent'),
-    ),
+    if (deepPlans > 0)
+      RetainedCleanupRecord(
+        planId: 'deep-1',
+        path: path,
+        id: 'volume-b',
+        reference: '数据库二',
+        source: RetainedCleanupSource.desktop,
+        time: DateTime.utc(2026),
+        workspaceKind: 'volume',
+        outcome: (
+          status: RetainedCleanupStatus.pending,
+          reason: 'finalizersPending',
+        ),
+      )
+    else
+      RetainedCleanupRecord(
+        planId: 'old-plan',
+        path: path,
+        id: 'pending-id',
+        reference: 'pending-task',
+        source: RetainedCleanupSource.mcp,
+        time: DateTime.utc(2026),
+        outcome: (
+          status: RetainedCleanupStatus.pending,
+          reason: 'stillPresent',
+        ),
+      ),
   ];
 
   @override
   Future<Map<String, Object?>> observeRetainedCleanupRecord(
     RetainedCleanupRecord record, {
     KubernetesService? kubernetes,
-  }) async => record.toJson();
+  }) async => {
+    ...record.toJson(),
+    if (record.workspaceKind == 'volume')
+      'volumeResult': {
+        'pvc': {'observation': 'absent'},
+        'pv': {'observation': 'retained'},
+      },
+  };
 
   @override
   Future<Map<String, Object?>> recheckRetainedCleanup({

@@ -169,6 +169,7 @@ extension KubernetesWorkspaceRelease on KubernetesService {
                 'resourceVersion',
                 'drainUrl',
                 'children',
+                'workspaceVolumes',
               ].any(
                 (key) => jsonEncode(fresh[key]) != jsonEncode(candidate[key]),
               ) ||
@@ -473,6 +474,7 @@ class _KubernetesReleaseInspection {
       final dependsOn = <String>{};
       Uri? route;
       String? sourceDigest;
+      final workspaceVolumes = <Map<String, String>>[];
       if (reasons.isEmpty) {
         if (pending.contains(id) && !executing) reasons.add('deletePending');
         if (item.metadata['deletionTimestamp'] != null) {
@@ -641,6 +643,33 @@ class _KubernetesReleaseInspection {
         );
         route = source?.route;
         sourceDigest = source?.digest;
+        if (workspaceAction == null && source != null) {
+          for (final name
+              in (claims.intersection(source.claims).toList()..sort())) {
+            final claim = objects
+                .where(
+                  (row) =>
+                      row.kind == 'PersistentVolumeClaim' && row.name == name,
+                )
+                .singleOrNull;
+            if (claim == null) continue;
+            final volume = objects
+                .where(
+                  (row) =>
+                      row.kind == 'PersistentVolume' &&
+                      row.name == claim.spec['volumeName'],
+                )
+                .singleOrNull;
+            if (volume != null) {
+              workspaceVolumes.add({
+                'reference': name,
+                'identity': claim.uid,
+                'volumeName': volume.name,
+                'volumeIdentity': volume.uid,
+              });
+            }
+          }
+        }
         if (route == null) reasons.add('exclusiveUseUnknown');
         if (_optionalText(item.metadata['resourceVersion']) == null) {
           reasons.add('identityUnverified');
@@ -670,6 +699,8 @@ class _KubernetesReleaseInspection {
                 : 'retain',
             if (workspaceAction != null) ..._deploymentPowerState(item),
             'sourceDigest': ?sourceDigest,
+            if (workspaceVolumes.isNotEmpty)
+              'workspaceVolumes': workspaceVolumes,
             if (workspaceAction == WorkspacePowerAction.pause)
               'originalReplicas': item.spec['replicas'],
             'children': [
@@ -699,7 +730,7 @@ class _KubernetesReleaseInspection {
   }
 }
 
-Future<({Uri route, String? digest})?> _releaseSource(
+Future<({Uri route, String? digest, Set<String> claims})?> _releaseSource(
   KubernetesServiceOwnership registration,
   String directory,
   String namespace,
@@ -732,6 +763,11 @@ Future<({Uri route, String? digest})?> _releaseSource(
     if (route == null) return null;
     return (
       route: route,
+      claims: _podClaimNames(
+        _optionalObject(
+          _optionalObject(_object(item.body['spec'])['template'])['spec'],
+        ),
+      ),
       digest: captureDigest
           ? sha256
                 .convert(
@@ -748,6 +784,13 @@ Future<({Uri route, String? digest})?> _releaseSource(
     return null;
   }
 }
+
+Set<String> _podClaimNames(Map<String, dynamic> podSpec) => {
+  for (final volume in _array(podSpec['volumes'] ?? const []).map(_object))
+    if (_optionalObject(volume['persistentVolumeClaim'])['claimName']
+        case final String name)
+      name,
+};
 
 bool _releaseHasUnsafeStorage(_CleanupKubeObject item) {
   final spec = _optionalObject(item.podTemplate['spec']);

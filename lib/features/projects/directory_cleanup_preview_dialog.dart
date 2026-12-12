@@ -4,9 +4,11 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
 import '../../services/directory_registry.dart';
+import '../../services/errors.dart';
 import '../../services/kubernetes_service.dart';
 import '../../services/project_cleanup.dart';
 import '../../services/project_service.dart';
+import '../../ui/colors.dart';
 import '../../ui/text.dart';
 import 'directory_cleanup_policy_dialog.dart';
 
@@ -43,6 +45,7 @@ class _DirectoryCleanupPreviewDialogState
   CleanupPreviewMode _mode = CleanupPreviewMode.history;
   Map<String, Object?>? _report;
   Map<String, Object?>? _powerReport;
+  Map<String, Object?>? _volumePlan;
   Map<String, Object?>? _execution;
   Map<String, Object?>? _recheckReport;
   List<Map<String, Object?>>? _records;
@@ -75,6 +78,7 @@ class _DirectoryCleanupPreviewDialogState
       _path = path;
       _report = null;
       _powerReport = null;
+      _volumePlan = null;
       _execution = null;
       _recheckReport = null;
       _records = null;
@@ -118,6 +122,78 @@ class _DirectoryCleanupPreviewDialogState
       if (mounted) setState(() => _error = '预览失败：$error');
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _prepareVolumePlan() async {
+    final path = _path;
+    if (_busy || path == null) return;
+    setState(() {
+      _loading = true;
+      _volumePlan = null;
+      _error = null;
+    });
+    try {
+      final plan = await widget.service.planDeepCleanup(
+        path: path,
+        kubernetes: widget.kubernetes,
+      );
+      if (mounted) setState(() => _volumePlan = plan);
+    } on GcmException catch (error) {
+      if (mounted) setState(() => _error = '无法准备卷清理计划：${error.message}');
+    } catch (_) {
+      if (mounted) setState(() => _error = '无法准备卷清理计划，请重新检查。');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _confirmVolume(Map<String, Object?> volume) async {
+    final path = _path;
+    final planId = _volumePlan?['planId'];
+    final id = volume['id'];
+    if (_busy || path == null || planId is! String || id is! String) return;
+    setState(() {
+      _loading = true;
+      _showingApproval = true;
+      _error = null;
+    });
+    try {
+      final approved = await showDialog<bool>(
+        context: context,
+        builder: (_) => _VolumeConfirmationDialog(volume: volume),
+      );
+      if (!mounted || approved != true) return;
+      setState(() {
+        _showingApproval = false;
+        _volumePlan = null;
+        _report = null;
+        _execution = null;
+        _recheckReport = null;
+        _records = null;
+        _imageRecords = null;
+      });
+      final result = await widget.service.executeProjectCleanup(
+        path: path,
+        planId: planId,
+        approved: [id],
+        confirmedVolume: id,
+        source: RetainedCleanupSource.desktop,
+      );
+      if (mounted) setState(() => _execution = result);
+    } on GcmException catch (error) {
+      if (mounted) setState(() => _error = '卷清理未完成：${error.message}');
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = '无法核实卷清理结果，请读取回收记录并重新准备计划。');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _showingApproval = false;
+        });
+      }
     }
   }
 
@@ -300,9 +376,11 @@ class _DirectoryCleanupPreviewDialogState
     final registeredPaths = _registeredPaths;
     final registeredPathsError = _registeredPathsError;
     final recheck = _recheckReport;
+    final volumePlan = _volumePlan;
     final recheckPlans = <String>{
       if (_execution case {'planId': final String id}
-          when _execution?['workspaceAction'] == null)
+          when _execution?['workspaceAction'] == null &&
+              _execution?['volumes'] == null)
         if ([
           'pending',
           'failed',
@@ -405,6 +483,7 @@ class _DirectoryCleanupPreviewDialogState
                               _mode = option.key;
                               _report = null;
                               _powerReport = null;
+                              _volumePlan = null;
                               _error = null;
                             });
                           },
@@ -420,6 +499,11 @@ class _DirectoryCleanupPreviewDialogState
                   onPressed: _busy || path == null ? null : _preview,
                   child: const Text('生成预览'),
                 ),
+                if (_mode == CleanupPreviewMode.deep && path != null)
+                  OutlinedButton(
+                    onPressed: _busy ? null : _prepareVolumePlan,
+                    child: const Text('准备卷清理计划'),
+                  ),
                 if (_mode == CleanupPreviewMode.history &&
                     _retainedCandidates.isNotEmpty)
                   OutlinedButton(
@@ -470,6 +554,30 @@ class _DirectoryCleanupPreviewDialogState
                 ),
               ),
             ],
+            if (_mode == CleanupPreviewMode.deep && volumePlan != null) ...[
+              const SizedBox(height: 24),
+              Text('卷清理计划', style: theme.textTheme.titleSmall),
+              if (volumePlan['error'] case final String error)
+                Text(_batchError(error)),
+              if (volumePlan['candidates'] case final List<Object?> candidates)
+                if (candidates.isEmpty)
+                  const Text('没有可批准的数据卷。')
+                else
+                  for (final candidate in candidates)
+                    if (candidate case final Map<String, Object?> volume)
+                      OutlinedButton(
+                        onPressed:
+                            _busy ||
+                                volumePlan['planId'] is! String ||
+                                volume['id'] is! String
+                            ? null
+                            : () => _confirmVolume(volume),
+                        child: Text(
+                          '核对并确认 ${volume['reference'] ?? volume['id']}…',
+                        ),
+                      ),
+              _PreviewResults(report: {...volumePlan}..remove('candidates')),
+            ],
             if (report != null) ...[
               const SizedBox(height: 24),
               _PreviewResults(report: report),
@@ -479,9 +587,15 @@ class _DirectoryCleanupPreviewDialogState
               Text(switch (execution['workspaceAction']) {
                 'pause' => '暂停结果',
                 'resume' => '恢复结果',
+                _ when execution['volumes'] is List => '卷清理结果',
                 _ => '回收结果',
               }, style: theme.textTheme.titleSmall),
-              _CleanupOutcome(execution: execution),
+              if (execution['volumes'] case final List<Object?> volumes
+                  when volumes.isNotEmpty)
+                for (final volume in volumes.whereType<Map<String, Object?>>())
+                  _VolumeOutcome(volume: volume)
+              else
+                _CleanupOutcome(execution: execution),
               for (final plan in recheckPlans)
                 OutlinedButton(
                   onPressed: _busy ? null : () => _recheck(plan),
@@ -550,43 +664,48 @@ class _DirectoryCleanupPreviewDialogState
                   },
                 ),
               for (final record in records) ...[
-                _PreviewItem(
-                  item: {
-                    ...record,
-                    'identity': record['id'],
-                    'reason': '${record['status']} · ${record['reason']}',
-                    'reasons': [
-                      if (record['workspaceKind'] case final String kind)
-                        switch (kind) {
-                          'network' => 'B 级网络释放',
-                          'image' => 'B 级镜像释放',
-                          'kubernetes' => 'B 级 Kubernetes 对象释放',
-                          _ => 'B 级容器释放',
-                        },
-                      '${record['time']} · ${record['source']}',
-                      if (record['observation'] case final String observation)
-                        switch (observation) {
-                          'present' => '读回：原生 ID 仍存在',
-                          'absent' => '读回：原生 ID 已不存在',
-                          _ => '读回不可用',
-                        },
-                      if (record['finalizers']
-                          case final List<Object?> finalizers)
-                        if (finalizers.isNotEmpty)
-                          'Finalizer：${finalizers.join(', ')}',
-                    ],
-                  },
-                ),
+                if (record['workspaceKind'] == 'volume') ...[
+                  _VolumeOutcome(volume: record),
+                  SelectableText('${record['time']} · ${record['source']}'),
+                ] else
+                  _PreviewItem(
+                    item: {
+                      ...record,
+                      'identity': record['id'],
+                      'reason': '${record['status']} · ${record['reason']}',
+                      'reasons': [
+                        if (record['workspaceKind'] case final String kind)
+                          switch (kind) {
+                            'network' => 'B 级网络释放',
+                            'image' => 'B 级镜像释放',
+                            'kubernetes' => 'B 级 Kubernetes 对象释放',
+                            _ => 'B 级容器释放',
+                          },
+                        '${record['time']} · ${record['source']}',
+                        if (record['observation'] case final String observation)
+                          switch (observation) {
+                            'present' => '读回：原生 ID 仍存在',
+                            'absent' => '读回：原生 ID 已不存在',
+                            _ => '读回不可用',
+                          },
+                        if (record['finalizers']
+                            case final List<Object?> finalizers)
+                          if (finalizers.isNotEmpty)
+                            'Finalizer：${finalizers.join(', ')}',
+                      ],
+                    },
+                  ),
                 if (record['status'] == 'failed' ||
                     record['status'] == 'submitted' ||
                     record['status'] == 'pending')
-                  if (recheckPlans.add(record['planId'] as String))
-                    OutlinedButton(
-                      onPressed: _busy
-                          ? null
-                          : () => _recheck(record['planId'] as String),
-                      child: const Text('重查此计划'),
-                    ),
+                  if (record['workspaceKind'] != 'volume')
+                    if (recheckPlans.add(record['planId'] as String))
+                      OutlinedButton(
+                        onPressed: _busy
+                            ? null
+                            : () => _recheck(record['planId'] as String),
+                        child: const Text('重查此计划'),
+                      ),
               ],
             ],
           ],
@@ -597,6 +716,148 @@ class _DirectoryCleanupPreviewDialogState
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('关闭'),
         ),
+      ],
+    );
+  }
+}
+
+class _VolumeConfirmationDialog extends StatelessWidget {
+  const _VolumeConfirmationDialog({required this.volume});
+
+  final Map<String, Object?> volume;
+
+  bool get _isClaim => volume['action'] == 'deletePersistentVolumeClaim';
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(_isClaim ? '确认删除单个 PVC' : '确认删除单个数据卷'),
+    scrollable: true,
+    content: SizedBox(
+      width: 480,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _PreviewItem(
+            item: {...volume}
+              ..remove('references')
+              ..remove('dataEffect'),
+          ),
+          if (volume['engine'] case final Object engine)
+            SelectableText('运行时：$engine'),
+          if (volume['engineId'] case final String engineId)
+            SelectableText('引擎身份：$engineId', style: monoTextStyle(context)),
+          SelectableText('当前挂载及引用：${_volumeDetail(volume['references'])}'),
+          if (volume['previousMounts'] case final List<Object?> mounts
+              when mounts.isNotEmpty)
+            SelectableText('历史挂载方：${_volumeDetail(mounts)}'),
+          SelectableText(
+            '快照：${_volumeDetail(volume['snapshots'] ?? volume['snapshot'])}',
+          ),
+          SelectableText('可恢复性：${_volumeDetail(volume['recoverability'])}'),
+          if (volume['pvc'] case final Object pvc)
+            SelectableText('PVC：${_volumeDetail(pvc)}'),
+          if (volume['pv'] case final Object pv)
+            SelectableText('PV：${_volumeDetail(pv)}'),
+          if (volume['reclaimPolicy'] case final Object policy)
+            SelectableText('回收策略：$policy'),
+          SelectableText('数据影响：${_volumeDetail(volume['dataEffect'])}'),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        autofocus: true,
+        onPressed: () => Navigator.of(context).pop(),
+        child: const Text('取消'),
+      ),
+      FilledButton(
+        style: FilledButton.styleFrom(
+          backgroundColor: GcmColors.destructive(context),
+          foregroundColor: Theme.of(context).colorScheme.onError,
+        ),
+        onPressed: () => Navigator.of(context).pop(true),
+        child: Text(_isClaim ? '删除此 PVC' : '删除此卷'),
+      ),
+    ],
+  );
+}
+
+String _volumeDetail(Object? value) => switch (value) {
+  null || 'unknown' => '未知',
+  'unverified' => '未经核实',
+  'persistentVolumeRetainPolicy' => '删除 PVC，保留 PV 及其数据。',
+  'identityChanged' || 'changed' => '原生身份已变化',
+  'retained' => '已保留',
+  'providerDataUnverified' => '无法独立核实存储后端数据',
+  'unavailable' => '无法检查',
+  'present' => '仍存在',
+  'absent' => '已不存在',
+  'deleting' => '仍在删除',
+  List<Object?> values => values.isEmpty ? '无' : values.join('、'),
+  Map<String, Object?> fields => [
+    for (final entry in fields.entries)
+      '${switch (entry.key) {
+        'reference' => '名称',
+        'identity' => '身份',
+        'observation' || 'status' => '状态',
+        'uid' => 'UID',
+        'namespace' => '命名空间',
+        'phase' => '阶段',
+        'reason' => '原因',
+        'reclaimPolicy' => '回收策略',
+        'finalizers' => 'Finalizer',
+        _ => entry.key,
+      }} ${_volumeDetail(entry.value)}',
+  ].join(' · '),
+  _ => value.toString(),
+};
+
+class _VolumeOutcome extends StatelessWidget {
+  const _VolumeOutcome({required this.volume});
+
+  final Map<String, Object?> volume;
+
+  @override
+  Widget build(BuildContext context) {
+    final status = switch (volume['status']) {
+      'deleted' => '已删除',
+      'alreadyAbsent' => '已不存在',
+      'submitted' || 'accepted' => '已受理',
+      'pending' || 'deleting' => '等待删除完成',
+      'denied' || 'protected' || 'skipped' => '已保留',
+      'drifted' => '条件已变化',
+      'failed' => '失败',
+      _ => '状态未知',
+    };
+    final readback = volume['volumeResult'] ?? volume['observation'];
+    const labels = {
+      'volume': '卷',
+      'pvc': 'PVC',
+      'pv': 'PV',
+      'data': '数据',
+      'snapshot': '快照',
+      'finalizers': 'Finalizer',
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SelectableText(
+          '${volume['reference'] ?? volume['id']}',
+          style: monoTextStyle(context),
+        ),
+        SelectableText('执行结果：$status'),
+        if (volume['reason'] case final String reason)
+          SelectableText('原因：$reason'),
+        if (readback case final Map<String, Object?> observed
+            when labels.keys.any(observed.containsKey)) ...[
+          for (final entry in labels.entries)
+            if (observed.containsKey(entry.key))
+              SelectableText(
+                '实际读回 · ${entry.value}：${_volumeDetail(observed[entry.key])}',
+              ),
+        ] else
+          const Text('实际读回：无法检查'),
       ],
     );
   }
@@ -974,6 +1235,8 @@ String? _actionLabel(Object? action) => switch (action) {
   'removeStoppedContainer' => '移除已退出容器',
   'removeNetwork' => '移除网络',
   'deleteImage' => '删除镜像',
+  'removeVolume' => '删除 Docker 数据卷',
+  'deletePersistentVolumeClaim' => '删除 PVC',
   'stopContainer' => '停止此容器',
   'startContainer' => '启动此容器',
   'scaleDeploymentToZero' => '将 Deployment 缩至零副本',

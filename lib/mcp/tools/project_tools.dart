@@ -179,19 +179,20 @@ void registerProjectTools(
     'project_cleanup_plan',
     callback: (args, extra) => guardToolCall(() async {
       final workspaceAction = args['workspaceAction'] as String?;
-      if (workspaceAction != null && args['prepareApproval'] != true) {
+      if (workspaceAction != null &&
+          (args['prepareApproval'] != true || args['mode'] != 'workspace')) {
         throw const GcmException(
           GcmErrorCode.invalidArgument,
           '暂停与恢复必须使用工作区审批计划。',
         );
       }
       if (args.containsKey('prepareApproval') &&
-          (args['mode'] != 'workspace' ||
+          (!const ['workspace', 'deep'].contains(args['mode']) ||
               args['path'] == null ||
               args['project'] != null)) {
         throw const GcmException(
           GcmErrorCode.invalidArgument,
-          'prepareApproval 仅支持指定 path 的 workspace 模式。',
+          'prepareApproval 仅支持指定 path 的 workspace 或 deep 模式。',
         );
       }
       if (args['mode'] case final String mode) {
@@ -203,6 +204,13 @@ void registerProjectTools(
           );
         }
         if (args['prepareApproval'] == true) {
+          if (mode == 'deep') {
+            final plan = await projectService.planDeepCleanup(
+              path: path,
+              kubernetes: kubernetes,
+            );
+            return (data: plan, summary: '逐卷二次确认 ${plan['planId'] ?? '无可批准项'}');
+          }
           final plan = workspaceAction == null
               ? await projectService.planWorkspaceRelease(
                   path: path,
@@ -281,6 +289,7 @@ void registerProjectTools(
         path: args['path'] as String?,
         planId: args['planId'] as String,
         approved: (args['approved'] as List).cast<String>(),
+        confirmedVolume: args['confirmedVolume'] as String?,
         source: RetainedCleanupSource.mcp,
       );
       return (

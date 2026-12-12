@@ -43,6 +43,7 @@ extension _ProjectStartupInventory on ProjectService {
           'image' => 'imageDeletion',
           'network' => 'networkDeletion',
           'kubernetes' => 'kubernetesDeletion',
+          'volume' => 'volumeDeletion',
           _ => 'containerDeletion',
         };
         await collect(kind, () async {

@@ -340,7 +340,7 @@ Map<String, dynamic> kubernetesReleaseDeleteOptions(
   String resourceVersion,
 ) {
   final validPath = RegExp(
-    r'^/(?:apis/apps/v1/namespaces/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/deployments|api/v1/namespaces/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/services)/[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$',
+    r'^/(?:apis/apps/v1/namespaces/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/deployments|api/v1/namespaces/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/(?:services|persistentvolumeclaims))/[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$',
   ).hasMatch(path);
   if (!validPath || uid.isEmpty || resourceVersion.isEmpty) {
     throw const GcmException(

@@ -17,6 +17,7 @@ import 'container_models.dart';
 import 'container_runtime_identity.dart';
 import 'container_service.dart';
 import 'directory_registry.dart';
+import 'docker_volume_identity.dart';
 import 'errors.dart';
 import 'image_deletion_audit.dart';
 import 'image_models.dart';
@@ -24,8 +25,10 @@ import 'image_service.dart';
 import 'kubernetes_service.dart'
     show
         KubernetesImageReferenceInventory,
+        KubernetesDeepCleanup,
         KubernetesImageReferences,
         KubernetesService,
+        KubernetesWorkspaceReleaseReport,
         KubernetesWorkspacePower,
         KubernetesWorkspaceRelease;
 import 'system_parser.dart';
@@ -37,6 +40,8 @@ part 'workspace_release.dart';
 part 'workspace_release_images.dart';
 part 'workspace_release_networks.dart';
 part 'workspace_pause.dart';
+part 'deep_cleanup.dart';
+part 'docker_deep_cleanup.dart';
 
 const _projectLabel = 'com.ghost233.project';
 
@@ -78,11 +83,13 @@ class _CleanupPlan {
     this.originalPlanId,
     this.batchPolicy,
     this.workspaceRelease = false,
+    this.deepCleanup = false,
     this.workspaceAction,
     this.workspaceEngineId,
     this.workspaceKubernetes,
   });
   final bool workspaceRelease;
+  final bool deepCleanup;
   final WorkspacePowerAction? workspaceAction;
   final String? workspaceEngineId;
   final KubernetesService? workspaceKubernetes;
@@ -106,12 +113,16 @@ class ProjectCleanup {
     Future<BridgeCommandResult> Function(List<String>)? runWorkspaceDocker,
     ReadImageHistoryReplacement? readWorkspaceComposeImages,
     ReadWorkspaceNetworkReferences? readWorkspaceNetworkReferences,
+    ReadWorkspaceVolumeReferences? readWorkspaceVolumeReferences,
+    VerifyWorkspaceVolumeSource? verifyWorkspaceVolumeSource,
     DateTime Function()? clock,
   }) : _containers = containers,
        _images = images,
        _runWorkspaceDocker = runWorkspaceDocker,
        _readWorkspaceComposeImages = readWorkspaceComposeImages,
        _readWorkspaceNetworkReferences = readWorkspaceNetworkReferences,
+       _readWorkspaceVolumeReferences = readWorkspaceVolumeReferences,
+       _verifyWorkspaceVolumeSource = verifyWorkspaceVolumeSource,
        _clock = clock ?? DateTime.now {
     _images.bindImageRetention(_imageRetention);
   }
@@ -124,6 +135,8 @@ class ProjectCleanup {
   final Future<BridgeCommandResult> Function(List<String>)? _runWorkspaceDocker;
   final ReadImageHistoryReplacement? _readWorkspaceComposeImages;
   final ReadWorkspaceNetworkReferences? _readWorkspaceNetworkReferences;
+  final ReadWorkspaceVolumeReferences? _readWorkspaceVolumeReferences;
+  final VerifyWorkspaceVolumeSource? _verifyWorkspaceVolumeSource;
   final DateTime Function() _clock;
   final Map<String, _CleanupPlan> _plans = {};
   final Map<String, Map<String, _PausedWorkspaceResource>> _pausedWorkspaces =
@@ -535,6 +548,16 @@ class ProjectCleanup {
     KubernetesService? kubernetes,
   }) async {
     final data = record.toJson();
+    if (record.volumeTarget case final target?) {
+      final outcome = await _observeDeepVolume(target, kubernetes);
+      return {
+        ...data,
+        'observation': outcome['observation'],
+        if (outcome['progress'] case final String progress)
+          'progress': progress,
+        'volumeResult': outcome,
+      };
+    }
     if (!record.outcome.status.needsReadback) return data;
     if (record.kubernetesTarget case final target?) {
       final observed = await kubernetes?.observeKubernetesWorkspaceRelease(
@@ -971,7 +994,9 @@ class ProjectCleanup {
       if (record.workspaceKind != null) {
         records.add({
           ...record.toJson(),
-          'progress': 'requiresWorkspacePreview',
+          'progress': record.volumeTarget == null
+              ? 'requiresWorkspacePreview'
+              : 'requiresDeepPreview',
         });
         continue;
       }
@@ -1079,6 +1104,7 @@ class ProjectCleanup {
     DirectoryRegistry? registry,
     required String planId,
     required List<String> approved,
+    String? confirmedVolume,
     RetainedCleanupSource source = RetainedCleanupSource.manual,
     bool historyBatch = false,
   }) => _serial(() async {
@@ -1099,8 +1125,25 @@ class ProjectCleanup {
       );
     }
     _validateApproved(plan, approved);
+    if (plan.deepCleanup
+        ? approved.length != 1 || confirmedVolume != approved.single
+        : confirmedVolume != null) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        '深度清理须在逐卷二次确认后提交同一卷 ID。其他清理模式不接受卷确认。',
+      );
+    }
     // Consume before side effects: replay cannot broaden or repeat approval.
     _plans.remove(planId);
+    if (plan.deepCleanup) {
+      return _executeDeepCleanup(
+        plan,
+        planId,
+        approved.single,
+        registry!,
+        source,
+      );
+    }
     if (plan.workspaceAction != null) {
       return _executeWorkspacePower(plan, planId, approved, registry!);
     }

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
+import 'package:ghost_container_manager/mcp/mcp_server.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
@@ -10,6 +11,8 @@ import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import 'package:ghost_container_manager/services/project_cleanup.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
+import 'package:ghost_container_manager/services/system_service.dart';
+import 'package:mcp_dart/mcp_dart.dart';
 
 import 'project_service_test.dart' show FakeProjectCli;
 
@@ -77,6 +80,8 @@ void main() {
   group('Kubernetes workspace approval', () {
     late DirectoryRegistry registry;
     late ProjectService projects;
+    late FakeContainerBridge bridge;
+    late ContainerService containers;
     late KubernetesService kube;
     late _ReleaseSession session;
     late String path;
@@ -145,6 +150,12 @@ metadata:
     io.ghost233.gcm.rollout.url: $url
 spec:
   replicas: 1
+  template:
+    spec:
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: data
 ''');
       session.deployment['metadata']['annotations'] = {
         'io.ghost233.gcm.rollout.url': url,
@@ -170,8 +181,8 @@ spec:
         open: () async => session,
         directoryRegistry: registry,
       );
-      final bridge = FakeContainerBridge();
-      final containers = ContainerService(bridge: bridge);
+      bridge = FakeContainerBridge();
+      containers = ContainerService(bridge: bridge);
       addTearDown(containers.dispose);
       final images = ImageService(bridge: bridge);
       projects = ProjectService(
@@ -234,6 +245,14 @@ spec:
       await expectLater(execute(plan), throwsA(isA<GcmException>()));
       final record = (await projects.retainedCleanupRecords(path)).single;
       expect(record.outcome.reason, 'finalizersPending');
+      expect(record.workspaceVolumes, [
+        {
+          'reference': 'data',
+          'identity': 'pvc',
+          'volumeName': 'backing',
+          'volumeIdentity': 'pv',
+        },
+      ]);
       final observed = await projects.observeRetainedCleanupRecord(
         record,
         kubernetes: kube,
@@ -253,6 +272,197 @@ spec:
       expect(session.deleted, hasLength(1));
       expect(session.claim['metadata']['uid'], 'pvc');
       expect(session.volume['metadata']['uid'], 'pv');
+    });
+
+    test('HTTP C approval requires a settled workload receipt and verifies retained PV', () async {
+      session.enableExclusiveVolume();
+      expect(
+        (await kube.assessKubernetesDeepCleanup(path)).candidates,
+        isEmpty,
+      );
+      final release = await approve();
+      expect(release['planId'], isNotNull, reason: '$release');
+      await execute(release);
+      session.deploymentPresent = false;
+      final workload = (await projects.retainedCleanupRecords(path)).single;
+      await projects.recheckRetainedCleanup(
+        path: path,
+        planId: workload.planId,
+        kubernetes: kube,
+      );
+
+      final plan = await kube.assessKubernetesDeepCleanup(path);
+      final candidate = plan.candidates.single;
+      expect(candidate['identity'], 'pvc');
+      expect(candidate['reclaimPolicy'], 'Retain');
+      final claimSpec = session.claim['spec'] as Map<String, dynamic>;
+      final volumeSpec = session.volume['spec'] as Map<String, dynamic>;
+      claimSpec['accessModes'] = ['ReadWriteMany'];
+      expect(
+        (await kube.assessKubernetesDeepCleanup(path)).candidates,
+        isEmpty,
+      );
+      claimSpec['accessModes'] = ['ReadWriteOnce'];
+      volumeSpec['hostPath'] = {'path': '/fixture'};
+      expect(
+        (await kube.assessKubernetesDeepCleanup(path)).candidates,
+        isEmpty,
+      );
+      volumeSpec.remove('hostPath');
+      volumeSpec['persistentVolumeReclaimPolicy'] = 'Delete';
+      expect(
+        (await kube.assessKubernetesDeepCleanup(path)).candidates,
+        isEmpty,
+      );
+      volumeSpec['persistentVolumeReclaimPolicy'] = 'Retain';
+
+      final drift = await kube.executeKubernetesDeepCleanup(
+        path,
+        candidate,
+        () async {
+          session.enableVolumeSnapshot();
+        },
+      );
+      expect(drift, (
+        status: RetainedCleanupStatus.skipped,
+        reason: 'protectionChanged',
+      ));
+      expect(session.deleted.map((call) => call.$2), ['dep']);
+      expect(
+        (await kube.assessKubernetesDeepCleanup(path)).retained,
+        contains(containsPair('snapshots', ['work/VolumeSnapshot/backup'])),
+      );
+      session.discovery.remove('/apis');
+
+      session.claim['metadata']['resourceVersion'] = '3';
+      var journaled = false;
+      final skipped = await kube.executeKubernetesDeepCleanup(
+        path,
+        candidate,
+        () async {
+          journaled = true;
+        },
+      );
+      expect(skipped.status, RetainedCleanupStatus.skipped);
+      expect(journaled, isFalse);
+
+      final server = GcmMcpServer(
+        systemService: SystemService(bridge: bridge),
+        containerService: containers,
+        projectService: projects,
+        kubernetesService: kube,
+        port: 0,
+        enableJsonResponse: true,
+      );
+      await server.start();
+      addTearDown(server.stop);
+      final client = McpClient(
+        const Implementation(name: 'gcm115-kube', version: '1'),
+      );
+      await client.connect(
+        StreamableHttpClientTransport(
+          Uri.parse('http://127.0.0.1:${server.boundPort}/mcp'),
+        ),
+      );
+      addTearDown(client.close);
+      Future<CallToolResult> call(
+        String tool,
+        Map<String, dynamic> arguments,
+      ) => client.callTool(
+        CallToolRequest(
+          name: 'gcm_call',
+          arguments: {
+            'tool': tool,
+            'arguments': {'path': path, ...arguments},
+          },
+        ),
+      );
+      Future<String> approveClaim() async {
+        final approved = await call('project_cleanup_plan', {
+          'mode': 'deep',
+          'prepareApproval': true,
+        });
+        expect(
+          approved.isError,
+          isFalse,
+          reason: '${approved.structuredContent}',
+        );
+        expect(approved.structuredContent?['candidates'], [
+          allOf(
+            containsPair('id', 'kubernetes:pvc'),
+            containsPair('previousMounts', ['Deployment/app · kubernetes:dep']),
+          ),
+        ]);
+        return approved.structuredContent!['planId'] as String;
+      }
+
+      final denied = await call('project_cleanup_execute', {
+        'planId': await approveClaim(),
+        'approved': ['kubernetes:dep'],
+        'confirmedVolume': 'kubernetes:dep',
+      });
+      expect(denied.isError, isTrue);
+      final unconfirmed = await call('project_cleanup_execute', {
+        'planId': await approveClaim(),
+        'approved': ['kubernetes:pvc'],
+      });
+      expect(unconfirmed.isError, isTrue);
+      expect(session.deleted.map((call) => call.$2), ['dep']);
+      final planId = await approveClaim();
+      session.denyReleasedVolumeRead = true;
+      final reply = await call('project_cleanup_execute', {
+        'planId': planId,
+        'approved': ['kubernetes:pvc'],
+        'confirmedVolume': 'kubernetes:pvc',
+      });
+      expect(reply.isError, isFalse, reason: '${reply.structuredContent}');
+      final result = reply.structuredContent!;
+      expect(result['deleted'], isEmpty, reason: '$result');
+      expect(result['pending'], ['kubernetes:pvc']);
+      final pending =
+          ((result['volumes'] as List).single as Map)['observation'] as Map;
+      expect(pending['pvc'], containsPair('observation', 'absent'));
+      expect(pending['pv'], containsPair('observation', 'unavailable'));
+      final claimReceipt = (await projects.retainedCleanupRecords(path))
+          .singleWhere((record) => record.id == 'kubernetes:pvc');
+      expect(claimReceipt.outcome, (
+        status: RetainedCleanupStatus.pending,
+        reason: 'readbackUnavailable',
+      ));
+      expect(session.deleted.last, (
+        '/api/v1/namespaces/work/persistentvolumeclaims/data',
+        'pvc',
+        '3',
+      ));
+      session.denyReleasedVolumeRead = false;
+      final reconciled = await call('project_cleanup_recheck', {
+        'planId': planId,
+      });
+      expect(
+        reconciled.isError,
+        isFalse,
+        reason: '${reconciled.structuredContent}',
+      );
+      expect(
+        reconciled.structuredContent?['records'],
+        contains(containsPair('reconciliation', 'settled')),
+      );
+      expect(session.deleted.map((call) => call.$2), ['dep', 'pvc']);
+      final readback = await call('project_cleanup_records', {
+        'planId': planId,
+      });
+      expect(
+        readback.isError,
+        isFalse,
+        reason: '${readback.structuredContent}',
+      );
+      final observation =
+          (readback.structuredContent!['records'] as List).single as Map;
+      final volumeResult = observation['volumeResult'] as Map;
+      expect(observation['observation'], 'absent');
+      expect(volumeResult['pvc'], containsPair('observation', 'absent'));
+      expect(volumeResult['pv'], containsPair('observation', 'retained'));
+      expect(volumeResult['data'], containsPair('observation', 'unknown'));
     });
 
     test('protects a claim owned by a descendant and rejects resourceVersion drift', () async {
@@ -575,6 +785,7 @@ class _ReadbackSession implements KubernetesReadSession {
     if (path == '/api/v1/namespaces/work') {
       return {
         'metadata': {'name': 'work', 'uid': 'ns'},
+        'status': {'phase': 'Active'},
       };
     }
     if (path.endsWith('/pods/app-pod')) {
@@ -594,6 +805,8 @@ class _ReadbackSession implements KubernetesReadSession {
 class _ReleaseSession extends _ReadbackSession
     implements KubernetesReleaseDeleteSession, KubernetesPreviewSession {
   bool deploymentPresent = true;
+  bool claimPresent = true;
+  bool denyReleasedVolumeRead = false;
   final extraDeployments = <Map<String, dynamic>>[];
   final scales = <int>[];
   int zeroScaleReads = 0;
@@ -649,6 +862,64 @@ class _ReleaseSession extends _ReadbackSession
     },
   );
 
+  void enableExclusiveVolume() {
+    const driver = 'example.csi.invalid';
+    claim['metadata']['finalizers'] = ['kubernetes.io/pvc-protection'];
+    claim['metadata']['annotations'] = {
+      'io.ghost233.gcm.cleanup.exclusive': 'true',
+      'volume.kubernetes.io/storage-provisioner': driver,
+    };
+    claim['spec'] = <String, dynamic>{
+      ...claim['spec'],
+      'storageClassName': 'retained',
+    };
+    claim['spec']['accessModes'] = ['ReadWriteOnce'];
+    claim['status'] = {'phase': 'Bound'};
+    volume['metadata'].remove('namespace');
+    volume['metadata']['annotations'] = {
+      'pv.kubernetes.io/provisioned-by': driver,
+    };
+    volume['spec'] = <String, dynamic>{
+      ...volume['spec'],
+      'persistentVolumeReclaimPolicy': 'Retain',
+      'storageClassName': 'retained',
+      'accessModes': ['ReadWriteOnce'],
+      'csi': {'driver': driver, 'volumeHandle': 'fixture-handle'},
+    };
+    volume['status'] = {'phase': 'Bound'};
+    discovery['/apis/storage.k8s.io/v1/storageclasses/retained'] = {
+      'metadata': {'name': 'retained', 'uid': 'sc'},
+      'provisioner': driver,
+    };
+  }
+
+  void enableVolumeSnapshot() {
+    const group = 'snapshot.storage.k8s.io';
+    discovery['/apis'] = {
+      'groups': [
+        {
+          'name': group,
+          'versions': [
+            {'groupVersion': '$group/v1'},
+          ],
+        },
+      ],
+    };
+    discovery['/apis/$group/v1'] = {'resources': []};
+    discovery['/apis/$group/v1/volumesnapshots'] = {
+      'metadata': <String, dynamic>{},
+      'items': [
+        object(
+          'backup',
+          'snapshot',
+          spec: {
+            'source': {'persistentVolumeClaimName': 'data'},
+          },
+        ),
+      ],
+    };
+  }
+
   Map<String, dynamic> object(
     String name,
     String uid, {
@@ -681,6 +952,14 @@ class _ReleaseSession extends _ReadbackSession
   @override
   Future<Map<String, dynamic>> get(String path) async {
     final uri = Uri.parse(path);
+    if (uri.path == '/api/v1/persistentvolumes/backing' &&
+        !claimPresent &&
+        denyReleasedVolumeRead) {
+      throw const GcmException(
+        GcmErrorCode.permissionDenied,
+        'volume inspection denied',
+      );
+    }
     if (discovery[uri.path] case final reply?) return reply;
     if (uri.path == '/apis') return {'groups': []};
     if (uri.path == '/api/v1') return {'resources': []};
@@ -701,7 +980,7 @@ class _ReleaseSession extends _ReadbackSession
         'replicasets' => [if (deploymentPresent) replicaSet],
         'services' => [if (servicePresent) service],
         'pods' => [if (deploymentPresent && zeroPodReads != 2) pod],
-        'persistentvolumeclaims' => [claim],
+        'persistentvolumeclaims' => [if (claimPresent) claim],
         'persistentvolumes' => [volume],
         _ => <Map<String, dynamic>>[],
       };
@@ -712,6 +991,8 @@ class _ReleaseSession extends _ReadbackSession
       return service;
     }
     final match = switch (uri.pathSegments.last) {
+      'data' when claimPresent => claim,
+      'backing' => volume,
       'app' when deploymentPresent => deployment,
       'app-rs' when deploymentPresent => replicaSet,
       'app-pod' when deploymentPresent => pod,
@@ -765,6 +1046,11 @@ class _ReleaseSession extends _ReadbackSession
     String resourceVersion,
   ) async {
     deleted.add((path, uid, resourceVersion));
+    if (uid == 'pvc') {
+      claimPresent = false;
+      volume['status'] = {'phase': 'Released'};
+      return;
+    }
     if (uid == 'svc') {
       servicePresent = false;
       return;

@@ -127,6 +127,23 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
           _composeService.readStaticImageReferences(transition),
       readComposeNetworkReferences: (path, project, network) =>
           _composeService.readStaticNetworkReferences(path, project, network),
+      readComposeVolumeReferences: (path, project, role, volume) =>
+          _composeService.readStaticVolumeReferences(
+            path,
+            project,
+            role,
+            volume,
+          ),
+      verifyComposeVolumeSource:
+          (path, source, service, role, volume, destination) =>
+              _composeService.verifyWorkspaceVolumeSource(
+                path,
+                source,
+                service,
+                role,
+                volume,
+                destination,
+              ),
     );
     _registryService = RegistryService(
       containers: _containerService,
