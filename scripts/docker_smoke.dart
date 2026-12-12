@@ -20,7 +20,7 @@ void check(bool value, String message) {
 Future<void> main() async {
   final bridge = DockerContainerBridge();
   final containers = ContainerService(bridge: bridge);
-  final images = ImageService(bridge: bridge, containerService: containers);
+  final images = ImageService(bridge: bridge);
   final compose = ComposeService(bridge: bridge, containerService: containers);
   final project = 'gcm-smoke-${DateTime.now().millisecondsSinceEpoch}';
   final directory = await Directory.systemTemp.createTemp('gcm-docker-smoke-');
