@@ -7,6 +7,7 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 
+import 'compose_project_input.dart';
 import 'errors.dart';
 import 'kubernetes_joint_test.dart';
 import 'kubernetes_test_run.dart';
@@ -278,8 +279,9 @@ class _RegistryData {
     this.directoryIdentities,
     this.cleanupPolicies,
     this.retainedCleanup, {
+    Map<String, ComposeProjectInput>? composeSources,
     this.imageHistoryRevision = 0,
-  });
+  }) : composeSources = composeSources ?? {};
   final Map<String, List<String>> entries;
   final Map<String, CreationIntent> intents;
   final Map<String, RetainedContainer> retained;
@@ -291,6 +293,7 @@ class _RegistryData {
   final Map<String, String> directoryIdentities;
   final Map<String, _StoredCleanupPolicy> cleanupPolicies;
   final Map<String, RetainedCleanupRecord> retainedCleanup;
+  final Map<String, ComposeProjectInput> composeSources;
   int imageHistoryRevision;
 
   int get _version {
@@ -323,6 +326,14 @@ class _RegistryData {
         'directoryIdentities': directoryIdentities,
       if (imageHistoryRevision != 0)
         'imageHistoryRevision': imageHistoryRevision,
+      if (composeSources.isNotEmpty)
+        'composeSources': composeSources.map(
+          (id, source) => MapEntry(id, {
+            'project': source.projectName,
+            'files': source.files,
+            'envFiles': source.envFiles,
+          }),
+        ),
       if (cleanupPolicies.isNotEmpty)
         'cleanupPolicies': cleanupPolicies.map(
           (path, policy) => MapEntry(path, policy.toJson()),
@@ -466,8 +477,30 @@ class DirectoryRegistry {
     final directoryIdentities = <String, String>{};
     final cleanupPolicies = <String, _StoredCleanupPolicy>{};
     final retainedCleanup = <String, RetainedCleanupRecord>{};
+    final composeSources = <String, ComposeProjectInput>{};
     var imageHistoryRevision = 0;
     if (data.containsKey('version')) {
+      if (data.containsKey('composeSources')) {
+        final raw = data.remove('composeSources');
+        if (raw is! Map<String, dynamic>) {
+          throw const FormatException('Invalid Compose source records');
+        }
+        for (final entry in raw.entries) {
+          final value = entry.value;
+          if (!_validId(entry.key) ||
+              value is! Map<String, dynamic> ||
+              value['project'] is! String ||
+              value['files'] is! List ||
+              value['envFiles'] is! List) {
+            throw const FormatException('Invalid Compose source');
+          }
+          composeSources[entry.key] = ComposeProjectInput(
+            projectName: value['project'] as String,
+            files: List<String>.from(value['files'] as List),
+            envFiles: List<String>.from(value['envFiles'] as List),
+          );
+        }
+      }
       if (data.containsKey('imageHistoryRevision')) {
         final revision = data.remove('imageHistoryRevision');
         if (revision is! int || revision < 0) {
@@ -652,6 +685,7 @@ class DirectoryRegistry {
       directoryIdentities,
       cleanupPolicies,
       retainedCleanup,
+      composeSources: composeSources,
       imageHistoryRevision: imageHistoryRevision,
     );
   }
@@ -1417,6 +1451,7 @@ class DirectoryRegistry {
     String path,
     List<String> containerIds, {
     String? expectedDirectoryIdentity,
+    Map<String, ComposeProjectInput> composeSources = const {},
   }) async {
     if (containerIds.any((id) => !_validId(id))) {
       throw ArgumentError.value(containerIds, 'containerIds');
@@ -1427,9 +1462,26 @@ class DirectoryRegistry {
       final stamp = await _requireIdentity(identity, expectedDirectoryIdentity);
       for (final id in containerIds) {
         await _register(data, identity, 'container:$id', stamp);
+        if (composeSources[id] case final source?) {
+          data.composeSources[id] = source;
+        }
       }
       await _write(data);
     });
+  }
+
+  /// Original paths for Compose containers created during this directory lifetime.
+  Future<Map<String, ComposeProjectInput>> composeSources(String path) async {
+    final data = await _read();
+    final stamp = await directoryIdentity(path);
+    return {
+      for (final id in _activeResources(
+        data,
+        path,
+        stamp,
+      ).map(_resourceContainerId).whereType<String>())
+        id: ?data.composeSources[id],
+    };
   }
 
   /// Legacy opaque resources remain supported. Only `container:<full-id>`

@@ -118,11 +118,6 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       containerService: _containerService,
       imageService: _imageService,
     );
-    _composeService = ComposeService(
-      bridge: bridge,
-      containerService: _containerService,
-      directoryRegistry: _projectService.directoryRegistry,
-    );
     _registryService = RegistryService(
       containers: _containerService,
       images: _imageService,
@@ -134,6 +129,13 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
           open: const LocalKubernetes().open,
           directoryRegistry: _projectService.directoryRegistry,
         );
+    _composeService = ComposeService(
+      bridge: bridge,
+      containerService: _containerService,
+      directoryRegistry: _projectService.directoryRegistry,
+      projectService: _projectService,
+      kubernetes: _kubernetesService,
+    );
     _mcp = McpSettingsController(
       systemService: _systemService,
       containerService: _containerService,

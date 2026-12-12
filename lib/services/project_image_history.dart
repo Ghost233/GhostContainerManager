@@ -177,14 +177,15 @@ extension ProjectImageHistory on ProjectCleanup {
           references: aliases.toList()..sort(),
         );
       }
-      final staticReferences = await readReplacement((
+      final transition = (
         path: policy.path,
         previousImageId: previous.identity,
         currentImageId: current.identity,
         previousReference: previous.reference,
         currentReference: current.reference,
         previousAliases: Set.unmodifiable(aliases),
-      ));
+      );
+      final staticReferences = await readReplacement(transition);
       if (staticReferences == null) {
         return outcome('replacementUnverified', previous: previous);
       }
@@ -214,6 +215,19 @@ extension ProjectImageHistory on ProjectCleanup {
         reference: oldTag ? previous.reference : previous.identity,
         imageId: previous.identity,
         verifyBeforeSubmit: () async {
+          final references = await readReplacement(transition);
+          if (references == null) {
+            throw const ImageDeletionBlocked(
+              'replacementUnverified',
+              '提交前无法重新核实换版与静态引用。',
+            );
+          }
+          if (references.isNotEmpty) {
+            throw const ImageDeletionBlocked(
+              'staticReference',
+              '提交前检测到新的静态引用。',
+            );
+          }
           final latest = await _images.inspect(current.reference);
           if (_images.requireImageId(latest) != current.identity ||
               latest.labels[_projectLabel] != project) {

@@ -9,6 +9,7 @@ import 'package:ghost_container_manager/bridge/project_cli_adapter.dart';
 import 'package:ghost_container_manager/mcp/mcp_server.dart';
 import 'package:ghost_container_manager/mcp/tool_catalog.dart';
 import 'package:mcp_dart/mcp_dart.dart';
+import 'package:ghost_container_manager/services/compose_service.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
@@ -64,6 +65,11 @@ void main() {
         },
       ),
       projectService: projects,
+      composeService: ComposeService(
+        bridge: bridge,
+        containerService: containers,
+        directoryRegistry: projects.directoryRegistry,
+      ),
       port: 0,
       enableJsonResponse: true,
     );
@@ -138,6 +144,511 @@ void main() {
     );
     expect(notifyStatus, 202);
     return (sessionId, protocolVersion);
+  }
+
+  test(
+    'managed Compose up reports missing takeover evidence over HTTP',
+    () async {
+      final root = await workspace.resolveSymbolicLinks();
+      final file = '$root/compose.yaml';
+      await File(file).writeAsString('services: {api: {image: demo:latest}}');
+      final runtime = bridge as _DockerIdentityBridge;
+      final before = snapshotPayload(
+        id: 'api-old',
+        image: 'demo:latest',
+        labels: {
+          ComposeService.projectLabel: 'demo',
+          ComposeService.serviceLabel: 'api',
+          ComposeService.workingDirectoryLabel: root,
+        },
+      );
+      (before['configuration'] as Map)['docker'] = {
+        'Id': '1' * 64,
+        'Image': 'sha256:${'a' * 64}',
+        'State': {
+          'Health': {'Status': 'healthy'},
+        },
+      };
+      final after = snapshotPayload(
+        id: 'api-new',
+        image: 'demo:latest',
+        labels: {
+          ComposeService.projectLabel: 'demo',
+          ComposeService.serviceLabel: 'api',
+          ComposeService.workingDirectoryLabel: root,
+        },
+      );
+      (after['configuration'] as Map)['docker'] = {
+        'Id': '2' * 64,
+        'Image': 'sha256:${'b' * 64}',
+        'State': {
+          'Health': {'Status': 'healthy'},
+        },
+      };
+      runtime.containers = [before];
+      await projects.directoryRegistry.registerContainer(root, '1' * 64);
+      runtime.onComposeUp = () => runtime.containers = [after];
+      final (session, version) = await initialize();
+      final (status, body, _) = await rpc(
+        {
+          'jsonrpc': '2.0',
+          'id': 149,
+          'method': 'tools/call',
+          'params': {
+            'name': 'gcm_call',
+            'arguments': {
+              'tool': 'compose_up',
+              'arguments': {'file': file, 'path': root},
+            },
+          },
+        },
+        sessionId: session,
+        protocolVersion: version,
+      );
+      expect(status, 200);
+      final data = (body!['result'] as Map)['structuredContent'];
+      expect(data, containsPair('exitCode', 0));
+      expect(jsonEncode(data), contains('replacementUnverified'));
+      expect(runtime.deletedImages, isEmpty);
+    },
+  );
+
+  for (final scenario in [
+    'deleted',
+    'disabled',
+    'staticReference',
+    'missingExternalConfig',
+    'unregisteredExternal',
+    'thirdPartyReplacement',
+    'recover',
+  ]) {
+    test('protected Compose rollout through real MCP: $scenario', () async {
+      final root = await workspace.resolveSymbolicLinks();
+      final runtime = bridge as _DockerIdentityBridge;
+      final cli = FakeProjectCli();
+      final imageService = ImageService(
+        bridge: bridge,
+        deletionAudit: ImageDeletionAudit(File('$root/rollout.sqlite3')),
+      );
+      projects = ProjectService(
+        cli: cli,
+        containerService: containers,
+        imageService: imageService,
+        directoryRegistry: projects.directoryRegistry,
+        buildLogDirectory: '$root/build-logs',
+      );
+      await server.stop();
+      final kubernetes = KubernetesService(open: () async => kube);
+      addTearDown(kubernetes.dispose);
+      kube.rollback = false;
+      kube.oldPod = false;
+      final compose = ComposeService(
+        bridge: bridge,
+        containerService: containers,
+        directoryRegistry: projects.directoryRegistry,
+        projectService: projects,
+        kubernetes: kubernetes,
+      );
+      server = GcmMcpServer(
+        systemService: SystemService(bridge: bridge),
+        containerService: containers,
+        projectService: projects,
+        imageService: imageService,
+        kubernetesService: kubernetes,
+        composeService: compose,
+        port: 0,
+        enableJsonResponse: true,
+      );
+      await server.start();
+      final path = '$root/demo';
+      await projects.initProject(path: path);
+      await File('$path/Dockerfile').writeAsString('FROM scratch');
+      final file = '$path/compose.yaml';
+      const reference = 'demo-api:latest';
+      final oldImage = 'sha256:${'1' * 64}';
+      final newImage = 'sha256:${'2' * 64}';
+      final cacheImage = 'sha256:${'3' * 64}';
+      final oldId = 'a' * 64;
+      final newId = 'b' * 64;
+      final recoveredId = 'c' * 64;
+      final cacheId = 'd' * 64;
+      final hash = 'e' * 64;
+      final gateway = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => gateway.close(force: true));
+      final route = 'http://127.0.0.1:${gateway.port}/probe';
+      var routed = oldId;
+      final drained = <String>{};
+      gateway.listen((request) async {
+        request.response.write(
+          jsonEncode({
+            'containerId': routed,
+            'drainedContainerIds': drained.toList(),
+          }),
+        );
+        await request.response.close();
+      });
+      final config = {
+        'name': 'demo',
+        'services': {
+          'api': {
+            'image': reference,
+            'labels': {
+              'io.ghost233.gcm.rollout.url': route,
+              'io.ghost233.gcm.rollout.rollback-image': 'none',
+            },
+          },
+          'cache': {'image': 'cache:latest'},
+          if (scenario == 'staticReference')
+            'standby': {
+              'image': 'docker.io/library/demo-api',
+              'profiles': ['standby'],
+            },
+        },
+      };
+      await File(file).writeAsString(jsonEncode(config));
+      Future<String> build(
+        String imageId, {
+        String? directory,
+        String project = 'demo',
+        String name = 'api',
+      }) async {
+        final buildReference = '$project-$name:latest';
+        final process = FakeProjectCliProcess();
+        cli.onStart = (_) {
+          runtime.images.removeWhere(
+            (row) => row['reference'] == buildReference,
+          );
+          addImage(runtime, buildReference, imageId: imageId, project: project);
+          runtime.imageInspectResponses[imageId] =
+              runtime.imageInspectResponses[buildReference]!;
+          runtime.images.add({'reference': imageId, 'digest': imageId});
+          unawaited(process.finish(0));
+          return process;
+        };
+        final built = await projects.buildProject(
+          path: directory ?? path,
+          name: name,
+        );
+        expect(built.resourceTracking?['warning'], isNull);
+        return (built.resourceTracking!['resource'] as Map)['id'] as String;
+      }
+
+      final oldResource = await build(oldImage);
+      await build(newImage);
+      if (scenario == 'disabled') {
+        await projects.setImageHistoryGlobalEnabled(false);
+      }
+      Map<String, Object?> container(
+        String service,
+        String id,
+        String image,
+        String ref, {
+        String project = 'demo',
+        String? workingDirectory,
+        String? files,
+      }) {
+        final row = snapshotPayload(
+          id: id,
+          image: ref,
+          labels: {
+            ComposeService.projectLabel: project,
+            ComposeService.serviceLabel: service,
+            ComposeService.workingDirectoryLabel: workingDirectory ?? path,
+            'com.docker.compose.project.config_files': ?files,
+            'com.docker.compose.config-hash': hash,
+            if (service == 'api') 'io.ghost233.gcm.rollout.url': route,
+            if (service != 'cache') 'io.ghost233.gcm.rollout.url': route,
+          },
+        );
+        (row['configuration'] as Map)['docker'] = {
+          'Id': id,
+          'Image': image,
+          'State': {
+            'Health': {'Status': 'healthy'},
+          },
+        };
+        return row;
+      }
+
+      final shared = container(
+        'cache',
+        cacheId,
+        cacheImage,
+        'cache:latest',
+        files: file,
+      );
+      final externalPath = '$root/independent';
+      await Directory(externalPath).create();
+      final externalFile = '$externalPath/compose.yaml';
+      if (scenario != 'missingExternalConfig') {
+        await File(externalFile).writeAsString(
+          jsonEncode({
+            'name': 'independent',
+            'services': {
+              'other': {'image': 'independent:latest'},
+            },
+          }),
+        );
+      }
+      final plain = '$root/plain';
+      await Directory(plain).create();
+      await projects.directoryRegistry.registerContainer(plain, '4' * 64);
+      if (scenario != 'unregisteredExternal') {
+        await projects.directoryRegistry.registerContainer(
+          externalPath,
+          'f' * 64,
+        );
+      }
+      final independent = container(
+        'other',
+        'f' * 64,
+        cacheImage,
+        'independent:latest',
+        project: 'independent',
+        workingDirectory: externalPath,
+        files: externalFile,
+      );
+      final unchanged = [independent, shared];
+      runtime.containers = [
+        container('api', oldId, oldImage, reference),
+        ...unchanged,
+      ];
+      await projects.directoryRegistry.registerContainers(path, [
+        oldId,
+        cacheId,
+      ]);
+      var nativeUps = 0;
+      runtime.onComposeCommand = (arguments) async {
+        final frozenFile = arguments[arguments.indexOf('--file') + 1];
+        if (arguments.contains('config')) {
+          if (!await File(frozenFile).exists()) {
+            return const BridgeCommandResult(
+              exitCode: 1,
+              stdout: '',
+              stderr: 'missing config',
+            );
+          }
+          final output = arguments.contains('--hash')
+              ? '${arguments.last} $hash'
+              : await File(frozenFile).readAsString();
+          return BridgeCommandResult(exitCode: 0, stdout: output, stderr: '');
+        }
+        expect(
+          arguments,
+          containsAll([
+            'up',
+            '--no-deps',
+            '--no-build',
+            '--pull',
+            'never',
+            'api',
+          ]),
+        );
+        nativeUps++;
+        final model = jsonDecode(await File(frozenFile).readAsString()) as Map;
+        final selected = (model['services'] as Map)['api'] as Map;
+        if (selected['image'] == oldImage) {
+          expect(scenario, 'recover');
+          routed = recoveredId;
+          runtime.containers = [
+            container('api', recoveredId, oldImage, oldImage),
+            ...unchanged,
+          ];
+        } else {
+          expect(selected['image'], reference);
+          runtime.containers = [
+            container(
+              'api',
+              newId,
+              newImage,
+              reference,
+              files: scenario == 'thirdPartyReplacement' ? file : frozenFile,
+            ),
+            ...unchanged,
+          ];
+          if (scenario != 'recover' && scenario != 'thirdPartyReplacement') {
+            routed = newId;
+            drained.add(oldId);
+          }
+        }
+        return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+      };
+      final (session, version) = await initialize();
+      var seq = 100;
+      Future<Map<String, Object?>> call(
+        String name,
+        Map<String, Object?> arguments,
+      ) async {
+        final (status, body, _) = await rpc(
+          {
+            'jsonrpc': '2.0',
+            'id': seq++,
+            'method': 'tools/call',
+            'params': {'name': name, 'arguments': arguments},
+          },
+          sessionId: session,
+          protocolVersion: version,
+        );
+        expect(status, 200);
+        return (body!['result'] as Map).cast<String, Object?>();
+      }
+
+      Future<Map<String, Object?>> gcm(
+        String tool,
+        Map<String, Object?> args,
+      ) => call('gcm_call', {'tool': tool, 'arguments': args});
+      final help = await call('gcm_help', {'tool': 'compose_up'});
+      expect(jsonEncode(help), contains('protectRollout'));
+      final args = {
+        'file': file,
+        'path': path,
+        'services': ['api'],
+        'protectRollout': true,
+      };
+      expect(
+        (await gcm('compose_up', {...args, 'drained': true}))['isError'],
+        isTrue,
+      );
+      expect(
+        (await gcm('compose_up', {
+          ...args,
+          'services': ['api', 'cache'],
+        }))['isError'],
+        isTrue,
+      );
+      expect(nativeUps, 0);
+      final result = await gcm('compose_up', args);
+      expect(runtime.containers.last, same(shared));
+      expect(
+        runtime.containers[runtime.containers.length - 2],
+        same(independent),
+      );
+      if (scenario == 'thirdPartyReplacement') {
+        expect(result['isError'], isTrue);
+        expect(jsonEncode(result), contains('Recovery could not be verified'));
+        expect(nativeUps, 1);
+        expect(runtime.deletedImages, isEmpty);
+        return;
+      }
+      if (scenario == 'recover') {
+        expect(result['isError'], isTrue);
+        expect(jsonEncode(result), contains('previous image is serving'));
+        expect(nativeUps, 2);
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+        final response = await (await client.getUrl(Uri.parse(route))).close();
+        expect(
+          jsonDecode(await utf8.decoder.bind(response).join()),
+          containsPair('containerId', recoveredId),
+        );
+        expect(runtime.deletedImages, isEmpty);
+        return;
+      }
+      expect(nativeUps, 1);
+      expect(routed, newId);
+      final history =
+          ((result['structuredContent'] as Map)['imageHistory'] as List).single
+              as Map;
+      expect(history['id'], oldResource);
+      expect(history['identity'], oldImage);
+      if (scenario == 'deleted') {
+        expect(history['result'], 'deleted');
+        expect(runtime.deletedImages, [oldImage]);
+        expect((await imageService.inspect(reference)).digest, newImage);
+        final audit = await gcm('image_delete_audit', {'imageId': oldImage});
+        expect(jsonEncode(audit), contains('verifiedReplacement'));
+
+        // A subsequent independent rollout must work after GCM removes the first snapshot.
+        final firstRolledOut = runtime.containers.first;
+        final firstConfiguration = firstRolledOut['configuration'] as Map;
+        final firstLabels = firstConfiguration['labels'] as Map;
+        final vanished =
+            firstLabels['com.docker.compose.project.config_files'] as String;
+        expect(await File(vanished).exists(), isFalse);
+        await projects.initProject(path: externalPath);
+        await File('$externalPath/Dockerfile').writeAsString('FROM scratch');
+        const otherReference = 'independent-other:latest';
+        final otherOldImage = 'sha256:${'6' * 64}';
+        final otherNewImage = 'sha256:${'4' * 64}';
+        final otherOldId = 'f' * 64;
+        final otherNewId = '5' * 64;
+        await build(
+          otherOldImage,
+          directory: externalPath,
+          project: 'independent',
+          name: 'other',
+        );
+        await build(
+          otherNewImage,
+          directory: externalPath,
+          project: 'independent',
+          name: 'other',
+        );
+        await File(externalFile).writeAsString(
+          jsonEncode({
+            'name': 'independent',
+            'services': {
+              'other': {
+                'image': otherReference,
+                'labels': {
+                  'io.ghost233.gcm.rollout.url': route,
+                  'io.ghost233.gcm.rollout.rollback-image': 'none',
+                },
+              },
+            },
+          }),
+        );
+        runtime.containers[1] = container(
+          'other',
+          otherOldId,
+          otherOldImage,
+          otherReference,
+          project: 'independent',
+          workingDirectory: externalPath,
+          files: externalFile,
+        );
+        routed = otherOldId;
+        final previousHandler = runtime.onComposeCommand!;
+        runtime.onComposeCommand = (arguments) async {
+          if (arguments.contains('config')) return previousHandler(arguments);
+          expect(arguments.last, 'other');
+          final staged = arguments[arguments.indexOf('--file') + 1];
+          runtime.containers[1] = container(
+            'other',
+            otherNewId,
+            otherNewImage,
+            otherReference,
+            project: 'independent',
+            workingDirectory: externalPath,
+            files: staged,
+          );
+          routed = otherNewId;
+          drained.add(otherOldId);
+          return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+        };
+        final subsequent = await gcm('compose_up', {
+          'file': externalFile,
+          'path': externalPath,
+          'services': ['other'],
+          'protectRollout': true,
+        });
+        expect(
+          jsonEncode(subsequent['structuredContent']),
+          contains('verifiedReplacement'),
+        );
+        expect(runtime.deletedImages, [oldImage, otherOldImage]);
+        expect(runtime.containers.first, same(firstRolledOut));
+      } else {
+        expect(history['result'], 'retained');
+        expect(history['reason'], switch (scenario) {
+          'disabled' => 'imageHistoryDisabled',
+          'missingExternalConfig' ||
+          'unregisteredExternal' => 'replacementUnverified',
+          _ => scenario,
+        });
+        expect(runtime.deletedImages, isEmpty);
+      }
+    });
   }
 
   test('verified image history observes deletion and stops an old batch after revoke and reopen', () async {
@@ -1736,6 +2247,28 @@ class _KubernetesImageFixture implements KubernetesReadSession {
 }
 
 class _DockerIdentityBridge extends FakeContainerBridge {
+  void Function()? onComposeUp;
+  Future<BridgeCommandResult> Function(List<String>)? onComposeCommand;
+
+  @override
+  Future<BridgeCommandResult> composeRun(
+    List<String> arguments, {
+    Duration? timeout,
+  }) async {
+    if (onComposeCommand case final command?) return command(arguments);
+    if (onComposeUp != null) {
+      if (arguments.contains('config')) {
+        return const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '{"name":"demo","services":{"api":{"image":"demo:latest"}}}',
+          stderr: '',
+        );
+      }
+      if (arguments.contains('up')) onComposeUp?.call();
+    }
+    return super.composeRun(arguments, timeout: timeout);
+  }
+
   bool keepAfterDelete = false;
   bool unavailableInspect = false;
   final deniedDeletes = <String>{};

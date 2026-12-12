@@ -1334,7 +1334,8 @@ final List<ToolCatalogEntry> kToolCatalog = [
         '指定 path 时核对管理目录与实际 Compose 项目，登记新建的容器。'
         '输出为插件的人类可读文本'
         '原样透传（超长时保留尾部并标记 truncated）。'
-        '可用 dryRun 只打印计划不改动任何资源。项目工程容器以项目内维护的 Compose 及环境配置固定运行参数。',
+        '可用 dryRun 只打印计划不改动任何资源。protectRollout 仅用于已配置本机流量探针的单服务受管换版，返回旧镜像回收结果。'
+        '项目工程容器以项目内维护的 Compose 及环境配置固定运行参数。',
     inputSchema: const JsonObject(
       properties: <String, JsonSchema>{
         ...composeProjectInputProperties,
@@ -1356,6 +1357,10 @@ final List<ToolCatalogEntry> kToolCatalog = [
           description: '强制重建 Compose 选中的容器（--force-recreate）',
           defaultValue: false,
         ),
+        'protectRollout': JsonBoolean(
+          description: '核对旧实例、回退点和实际路由后执行单服务换版，需要 path 和单项 services。',
+          defaultValue: false,
+        ),
         'pull': JsonString(
           description:
               '显式覆盖镜像拉取策略。省略时，有 path 使用 Compose 原生策略，无 path 沿用 missing',
@@ -1364,7 +1369,16 @@ final List<ToolCatalogEntry> kToolCatalog = [
       },
       additionalProperties: false,
     ),
-    outputSchema: _composeRunOutput(),
+    outputSchema: const JsonObject(
+      properties: {
+        'exitCode': JsonInteger(),
+        'output': JsonString(),
+        'truncated': JsonBoolean(),
+        'imageHistory': JsonArray(items: JsonObject()),
+      },
+      required: ['exitCode', 'output', 'truncated'],
+      additionalProperties: false,
+    ),
     annotations: _annotations('Compose Up', idempotent: true),
   ),
   ToolCatalogEntry(

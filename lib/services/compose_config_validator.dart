@@ -34,7 +34,7 @@ class ComposeConfigValidator {
     String path, {
     bool summary = false,
   }) async {
-    final compose = await _readSnapshot(path);
+    final compose = await readLocalSnapshot(path);
     Directory? stage;
     try {
       stage = await Directory.systemTemp.createTemp('gcm-compose-config-');
@@ -97,7 +97,8 @@ class ComposeConfigValidator {
     }
   }
 
-  static Future<String> _readSnapshot(String path) async {
+  /// Reads bounded configuration that has no file-loading directives.
+  static Future<String> readLocalSnapshot(String path) async {
     final file = File(path);
     try {
       if (!path.startsWith('/') ||

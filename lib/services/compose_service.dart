@@ -16,7 +16,12 @@ import 'container_models.dart';
 import 'container_service.dart';
 import 'directory_registry.dart';
 import 'errors.dart';
+import 'image_models.dart' show isFullImageId, splitImageReference;
+import 'kubernetes_service.dart';
+import 'project_cleanup.dart';
+import 'project_service.dart' show ProjectService, ProjectServiceImageHistory;
 
+part 'compose_rollout.dart';
 part 'compose_tasks.dart';
 
 /// Result of the `docker compose --help` plugin-presence probe.
@@ -35,6 +40,7 @@ class ComposeRunResult {
     required this.exitCode,
     required this.output,
     required this.truncated,
+    this.imageHistory = const [],
   });
 
   final int exitCode;
@@ -45,11 +51,13 @@ class ComposeRunResult {
   /// True when [output] was cut to [ComposeService.maxOutputBytes] (tail
   /// kept — errors and final summaries live at the end).
   final bool truncated;
+  final List<Map<String, Object?>> imageHistory;
 
   Map<String, Object?> toWire() => <String, Object?>{
     'exitCode': exitCode,
     'output': output,
     'truncated': truncated,
+    if (imageHistory.isNotEmpty) 'imageHistory': imageHistory,
   };
 }
 
@@ -109,6 +117,8 @@ class ComposeService {
     required ContainerBridge bridge,
     required ContainerService containerService,
     DirectoryRegistry? directoryRegistry,
+    this.projectService,
+    this.kubernetes,
     int maxOutputBytes = defaultMaxOutputBytes,
   }) : _bridge = bridge,
        _containerService = containerService,
@@ -118,6 +128,8 @@ class ComposeService {
   final ContainerBridge _bridge;
   final ContainerService _containerService;
   final DirectoryRegistry? _directoryRegistry;
+  final ProjectService? projectService;
+  final KubernetesService? kubernetes;
   final _tasks = <String, _ComposeTask>{};
 
   /// Same 64 KiB cap as container_exec (#19 shell/pty analogy).
@@ -303,6 +315,7 @@ class ComposeService {
   Future<Map<String, Object?>> _readConfig(
     ComposeProjectInput input, {
     bool nameOnly = false,
+    bool requireComplete = false,
   }) async {
     final result = await _bridge.composeRun([
       ...input.arguments,
@@ -331,7 +344,8 @@ class ComposeService {
         source: 'cli',
       );
     }
-    if (result.outputMayBeIncomplete) {
+    if (result.outputMayBeIncomplete ||
+        (requireComplete && result.stderr.trim().isNotEmpty)) {
       throw const GcmException(
         GcmErrorCode.internal,
         'Compose effective configuration output is incomplete.',
@@ -380,8 +394,11 @@ class ComposeService {
     bool dryRun = false,
     bool forceRecreate = false,
     String? pull,
+    bool protectRollout = false,
   }) {
-    final pullPolicy = pull ?? (path == null ? 'missing' : null);
+    final pullPolicy = protectRollout
+        ? 'never'
+        : pull ?? (path == null ? 'missing' : null);
     const allowedPull = <String>{'missing', 'always', 'never'};
     if (pullPolicy != null && !allowedPull.contains(pullPolicy)) {
       throw GcmException(
@@ -399,20 +416,39 @@ class ComposeService {
     for (final service in services) {
       _validateService(service);
     }
+    if (protectRollout &&
+        (path == null ||
+            dryRun ||
+            services.length != 1 ||
+            build ||
+            (pull != null && pull != 'never') ||
+            forceRecreate)) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Protected Compose rollout requires a management path and one service without dry run, build, pull or forced recreation.',
+      );
+    }
     final command = <String>[
       if (dryRun) '--dry-run',
       'up',
       '--detach',
-      if (noDeps) '--no-deps',
-      if (wait) '--wait',
+      if (noDeps || protectRollout) '--no-deps',
+      if (wait || protectRollout) '--wait',
+      if (protectRollout) ...['--wait-timeout', '20'],
       if (forceRecreate) '--force-recreate',
       if (build) '--build',
-      if (noBuild) '--no-build',
+      if (noBuild || protectRollout) '--no-build',
       if (pullPolicy != null) ...['--pull', pullPolicy],
       ...services,
     ];
     if (path == null) return _run([...input.arguments, ...command], 'up');
-    return _upInDirectory(input, path, command, dryRun: dryRun);
+    return _upInDirectory(
+      input,
+      path,
+      command,
+      dryRun: dryRun,
+      protectedService: protectRollout ? services.single : null,
+    );
   }
 
   /// Runs an attached one-off and verifies its exit before removing it.
@@ -853,28 +889,17 @@ class ComposeService {
     String path,
     List<String> command, {
     required bool dryRun,
+    String? protectedService,
   }) => _withManagedProject(input, path, (scope) async {
+    if (protectedService != null) {
+      return _protectedRollout(input, scope, command, protectedService);
+    }
     final result = await _bridge.composeRun([...scope.arguments, ...command]);
+    var history = const <Map<String, Object?>>[];
     if (!dryRun) {
       try {
-        final project = scope.project;
-        final created = <String>[];
-        for (final entry in (await _projectContainers(project)).entries) {
-          if (!scope.containers.containsKey(entry.key) &&
-              await _matchesWorkingDirectory(
-                entry.value,
-                scope.workingDirectory,
-              )) {
-            created.add(entry.key);
-          }
-        }
-        if (created.isNotEmpty) {
-          await _registry.registerContainers(
-            scope.directory,
-            created,
-            expectedDirectoryIdentity: scope.directoryIdentity,
-          );
-        }
+        final after = await _registerUpContainers(scope, source: input);
+        if (result.ok) history = _unverifiedRollouts(scope.containers, after);
       } catch (error) {
         final hint = _truncate(_combine(result)).value;
         throw GcmException(
@@ -886,8 +911,42 @@ class ComposeService {
         );
       }
     }
-    return _runResult(result, 'up');
+    return _runResult(result, 'up', imageHistory: history);
   });
+
+  Future<Map<String, ContainerSnapshotInfo>> _registerUpContainers(
+    _ManagedComposeProject scope, {
+    ComposeProjectInput? source,
+    String? frozenConfig,
+  }) async {
+    final after = await _projectContainers(scope.project);
+    final created = <String>[];
+    for (final entry in after.entries) {
+      if (!scope.containers.containsKey(entry.key) &&
+          await _matchesWorkingDirectory(entry.value, scope.workingDirectory)) {
+        created.add(entry.key);
+      }
+    }
+    if (created.isNotEmpty) {
+      await _registry.registerContainers(
+        scope.directory,
+        created,
+        expectedDirectoryIdentity: scope.directoryIdentity,
+        composeSources: {
+          for (final id in created)
+            if (source != null &&
+                after[id]?.labels[_configFiles] ==
+                    (frozenConfig ?? source.files.join(',')))
+              id: ComposeProjectInput(
+                files: source.files,
+                envFiles: source.envFiles,
+                projectName: scope.project,
+              ),
+        },
+      );
+    }
+    return after;
+  }
 
   Future<T> _withManagedProject<T>(
     ComposeProjectInput input,
@@ -1024,7 +1083,11 @@ class ComposeService {
     return _runResult(await _bridge.composeRun(arguments), operation);
   }
 
-  ComposeRunResult _runResult(BridgeCommandResult result, String operation) {
+  ComposeRunResult _runResult(
+    BridgeCommandResult result,
+    String operation, {
+    List<Map<String, Object?>> imageHistory = const [],
+  }) {
     final output = _combine(result);
     if (!result.ok) {
       throw GcmException(
@@ -1039,6 +1102,7 @@ class ComposeService {
       exitCode: result.exitCode,
       output: truncated.value,
       truncated: truncated.truncated,
+      imageHistory: imageHistory,
     );
   }
 

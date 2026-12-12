@@ -138,6 +138,7 @@ void registerComposeTools(
         dryRun: args['dryRun'] == true,
         forceRecreate: args['forceRecreate'] == true,
         pull: args['pull'] as String?,
+        protectRollout: args['protectRollout'] == true,
       );
       return (
         data: result.toWire(),

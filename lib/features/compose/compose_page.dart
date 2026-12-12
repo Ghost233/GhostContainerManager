@@ -13,6 +13,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../services/compose_project_input.dart';
 import '../../services/compose_service.dart';
 import '../../services/errors.dart';
 import '../system/readiness_controller.dart';
@@ -58,9 +59,19 @@ class ComposeController extends ChangeNotifier {
     required String file,
     String? projectName,
     bool dryRun = false,
-  }) => _run(
-    () => _service.up(file: file, projectName: projectName, dryRun: dryRun),
-  );
+    String? path,
+    String? protectedService,
+  }) => _run(() {
+    if (path == null || protectedService == null) {
+      return _service.up(file: file, projectName: projectName, dryRun: dryRun);
+    }
+    return _service.upProject(
+      ComposeProjectInput(files: [file], projectName: projectName),
+      path: path,
+      services: [protectedService],
+      protectRollout: true,
+    );
+  });
 
   Future<void> down({String? file, String? projectName}) =>
       _run(() => _service.down(file: file, projectName: projectName));
@@ -106,6 +117,9 @@ class _ComposePageState extends State<ComposePage> {
   late final ComposeController _compose;
   final _fileController = TextEditingController();
   final _projectController = TextEditingController();
+  final _directoryController = TextEditingController();
+  final _serviceController = TextEditingController();
+  bool _protected = false;
   bool _dryRun = false;
 
   @override
@@ -122,6 +136,8 @@ class _ComposePageState extends State<ComposePage> {
     _compose.dispose();
     _fileController.dispose();
     _projectController.dispose();
+    _directoryController.dispose();
+    _serviceController.dispose();
     super.dispose();
   }
 
@@ -203,8 +219,9 @@ class _ComposePageState extends State<ComposePage> {
               children: [
                 Checkbox(
                   value: _dryRun,
-                  onChanged: (value) =>
-                      setState(() => _dryRun = value ?? false),
+                  onChanged: _protected
+                      ? null
+                      : (value) => setState(() => _dryRun = value ?? false),
                 ),
                 Text('dry-run（只打印计划，不改动资源）', style: theme.textTheme.bodySmall),
                 const Spacer(),
@@ -215,10 +232,36 @@ class _ComposePageState extends State<ComposePage> {
                 const SizedBox(width: 8),
                 FilledButton(
                   onPressed: _compose.running ? null : _runUp,
-                  child: Text(_compose.running ? '执行中…' : 'up'),
+                  child: Text(
+                    _compose.running
+                        ? '执行中…'
+                        : _protected
+                        ? '换版'
+                        : 'up',
+                  ),
                 ),
               ],
             ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: _protected,
+              title: const Text('受保护的单服务换版'),
+              onChanged: _dryRun || _compose.running
+                  ? null
+                  : (value) => setState(() => _protected = value),
+            ),
+            if (_protected) ...[
+              TextField(
+                controller: _directoryController,
+                decoration: const InputDecoration(labelText: '管理目录绝对路径'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _serviceController,
+                decoration: const InputDecoration(labelText: 'Compose 服务名'),
+              ),
+            ],
           ],
         ),
       ),
@@ -232,6 +275,8 @@ class _ComposePageState extends State<ComposePage> {
       file: _fileController.text.trim(),
       projectName: _projectOrEmpty.isEmpty ? null : _projectOrEmpty,
       dryRun: _dryRun,
+      path: _protected ? _directoryController.text.trim() : null,
+      protectedService: _protected ? _serviceController.text.trim() : null,
     ),
   );
 
@@ -552,6 +597,16 @@ class _OutputCard extends StatelessWidget {
                 ),
               ),
             ),
+            if (result.imageHistory.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text('旧镜像回收', style: theme.textTheme.titleSmall),
+              for (final row in result.imageHistory)
+                SelectableText(
+                  '${row['identity'] ?? row['id'] ?? ''} · '
+                  '${row['result']}（${row['reason']}）',
+                  style: theme.textTheme.bodySmall,
+                ),
+            ],
           ],
         ),
       ),
