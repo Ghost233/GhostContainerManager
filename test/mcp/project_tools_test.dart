@@ -426,6 +426,20 @@ void main() {
 
 class _FakeProjectService implements ProjectService {
   @override
+  Future<void> setImageHistoryGlobalEnabled(bool enabled) =>
+      throw UnsupportedError('Not used');
+
+  @override
+  Future<DirectoryCleanupPolicy> setDirectoryImageHistoryEnabled(
+    DirectoryCleanupPolicy selection,
+    bool enabled,
+  ) => throw UnsupportedError('Not used');
+
+  @override
+  Future<List<Map<String, Object?>>> imageHistoryRecords(String path) async =>
+      const [];
+
+  @override
   Future<Map<String, Object?>> recheckRetainedCleanup({
     required String path,
     required String planId,

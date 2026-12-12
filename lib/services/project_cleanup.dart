@@ -19,6 +19,7 @@ import 'image_service.dart';
 import 'kubernetes_service.dart' show KubernetesImageReferences;
 
 part 'directory_cleanup_preview.dart';
+part 'project_image_history.dart';
 
 const _projectLabel = 'com.ghost233.project';
 
@@ -118,6 +119,19 @@ class ProjectCleanup {
             (data[key] as List).any((v) => v is! String)) {
           throw const FormatException('Invalid project resource relationships');
         }
+      }
+      if (data.containsKey('buildPath') !=
+              data.containsKey('buildDirectoryIdentity') ||
+          (data.containsKey('buildPath') &&
+              (data['kind'] != 'image' ||
+                  data['buildPath'] is! String ||
+                  !(data['buildPath'] as String).startsWith('/') ||
+                  data['buildDirectoryIdentity'] is! String ||
+                  !isFullImageId(data['identity'] as String))) ||
+          (data.containsKey('buildPredecessor') &&
+              (!data.containsKey('buildPath') ||
+                  data['buildPredecessor'] is! String))) {
+        throw const FormatException('Invalid built image provenance');
       }
       return _Resource(data);
     }).toList();
@@ -245,6 +259,9 @@ class ProjectCleanup {
     bool temporary = false,
     bool resultsCollected = false,
     bool? keep,
+    String? expectedImageId,
+    ({String path, String identity})? buildDirectory,
+    String? buildPredecessor,
   }) => _serial(
     () => _images.serializeImageRetention(() async {
       _project(project);
@@ -281,6 +298,9 @@ class ProjectCleanup {
         final inspection = await _images.inspect(normalized);
         identity = _images.requireImageId(inspection);
         owner = inspection.labels[_projectLabel];
+        if (expectedImageId != null && identity != expectedImageId) {
+          throw const GcmException(GcmErrorCode.conflict, '构建镜像身份已改变。');
+        }
       } else {
         final container = await _containers.inspect(reference);
         if (container.createdAt == null) {
@@ -357,6 +377,12 @@ class ProjectCleanup {
         'temporary': temporary,
         'resultsCollected': resultsCollected,
         'keep': keep ?? existing?.data['keep'] ?? false,
+        'buildPath': ?(existing?.data['buildPath'] ?? buildDirectory?.path),
+        'buildDirectoryIdentity':
+            ?(existing?.data['buildDirectoryIdentity'] ??
+            buildDirectory?.identity),
+        'buildPredecessor':
+            ?(existing?.data['buildPredecessor'] ?? buildPredecessor),
       };
       rows.removeWhere((r) => r.id == id);
       rows.add(_Resource(data));

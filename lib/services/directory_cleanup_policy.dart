@@ -1,5 +1,8 @@
 part of 'directory_registry.dart';
 
+const _imageHistoryKeyPrefix = 'image-history:';
+String _imageHistoryKey(String path) => '$_imageHistoryKeyPrefix$path';
+
 /// Effective policy for one verified canonical management directory.
 class DirectoryCleanupPolicy {
   const DirectoryCleanupPolicy({
@@ -9,6 +12,8 @@ class DirectoryCleanupPolicy {
     required this.treePreauthorization,
     required this.longTermRetention,
     required this.inheritedFrom,
+    this.imageHistoryGlobalRevision = 0,
+    this.imageHistoryRevision,
   });
 
   final String path;
@@ -17,6 +22,15 @@ class DirectoryCleanupPolicy {
   final bool treePreauthorization;
   final bool longTermRetention;
   final String? inheritedFrom;
+  final int imageHistoryGlobalRevision;
+  final int? imageHistoryRevision;
+
+  bool get imageHistoryGlobalEnabled => imageHistoryGlobalRevision.isEven;
+  bool get imageHistorySupported => imageHistoryRevision != null;
+  bool get imageHistoryDirectoryEnabled =>
+      imageHistoryRevision?.isEven ?? false;
+  bool get imageHistoryEnabled =>
+      imageHistoryGlobalEnabled && imageHistoryDirectoryEnabled;
 
   bool get workspaceReleasePreauthorized =>
       !longTermRetention &&
@@ -29,6 +43,10 @@ class DirectoryCleanupPolicy {
     'treePreauthorization': treePreauthorization,
     'longTermRetention': longTermRetention,
     'inheritedFrom': ?inheritedFrom,
+    'imageHistoryGlobalEnabled': imageHistoryGlobalEnabled,
+    'imageHistorySupported': imageHistorySupported,
+    'imageHistoryDirectoryEnabled': imageHistoryDirectoryEnabled,
+    'imageHistoryEnabled': imageHistoryEnabled,
   };
 }
 
@@ -41,6 +59,7 @@ class _StoredCleanupPolicy {
   String? treeGrant;
   String? inheritedFrom;
   String? inheritedGrant;
+  int? imageHistoryRevision;
 
   Map<String, Object?> toJson() => {
     'identity': identity,
@@ -49,6 +68,7 @@ class _StoredCleanupPolicy {
     'treeGrant': ?treeGrant,
     'inheritedFrom': ?inheritedFrom,
     'inheritedGrant': ?inheritedGrant,
+    'imageHistoryRevision': ?imageHistoryRevision,
   };
 
   static _StoredCleanupPolicy fromJson(String path, Object? raw) {
@@ -62,6 +82,7 @@ class _StoredCleanupPolicy {
             'treeGrant',
             'inheritedFrom',
             'inheritedGrant',
+            'imageHistoryRevision',
           }.contains(key),
         ) ||
         raw['identity'] is! String ||
@@ -69,6 +90,9 @@ class _StoredCleanupPolicy {
           raw['identity'] as String,
         ) ||
         raw['longTermRetention'] is! bool ||
+        (raw.containsKey('imageHistoryRevision') &&
+            (raw['imageHistoryRevision'] is! int ||
+                (raw['imageHistoryRevision'] as int) < 0)) ||
         (raw.containsKey('workspacePreauthorization') &&
             raw['workspacePreauthorization'] is! bool) ||
         (raw.containsKey('treeGrant') && raw['treeGrant'] is! String) ||
@@ -83,6 +107,7 @@ class _StoredCleanupPolicy {
     return _StoredCleanupPolicy(raw['identity'] as String)
       ..workspacePreauthorization = raw['workspacePreauthorization'] as bool?
       ..longTermRetention = raw['longTermRetention'] as bool
+      ..imageHistoryRevision = raw['imageHistoryRevision'] as int?
       ..treeGrant = raw['treeGrant'] as String?
       ..inheritedFrom = raw['inheritedFrom'] as String?
       ..inheritedGrant = raw['inheritedGrant'] as String?;
@@ -109,6 +134,7 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
     bool? treePreauthorization,
     bool? longTermRetention,
     bool clearWorkspaceOverride = false,
+    bool? imageHistoryOverride,
     String? expectedIdentity,
   }) => _setCleanupPolicy(
     path,
@@ -116,6 +142,7 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
     treePreauthorization: treePreauthorization,
     longTermRetention: longTermRetention,
     clearWorkspaceOverride: clearWorkspaceOverride,
+    imageHistoryOverride: imageHistoryOverride,
     expectedIdentity: expectedIdentity,
   );
 
@@ -133,6 +160,10 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
         restriction == DirectoryPolicyRestriction.enableLongTermRetention
         ? true
         : null,
+    imageHistoryOverride:
+        restriction == DirectoryPolicyRestriction.disableImageHistory
+        ? false
+        : null,
     requireRegistered: true,
   );
 
@@ -142,6 +173,7 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
     bool? treePreauthorization,
     bool? longTermRetention,
     bool clearWorkspaceOverride = false,
+    bool? imageHistoryOverride,
     String? expectedIdentity,
     bool requireRegistered = false,
   }) async {
@@ -164,7 +196,14 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
         policy.workspacePreauthorization,
         policy.treeGrant,
         policy.longTermRetention,
+        policy.imageHistoryRevision,
       );
+      final revision = policy.imageHistoryRevision;
+      if (revision != null &&
+          imageHistoryOverride != null &&
+          revision.isEven != imageHistoryOverride) {
+        policy.imageHistoryRevision = revision + 1;
+      }
       if (clearWorkspaceOverride || workspacePreauthorization != null) {
         policy.workspacePreauthorization = workspacePreauthorization;
       }
@@ -181,6 +220,7 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
             policy.workspacePreauthorization,
             policy.treeGrant,
             policy.longTermRetention,
+            policy.imageHistoryRevision,
           )) {
         data.cleanupPolicies[canonical] = policy;
         await _write(data);
@@ -210,6 +250,11 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
       treePreauthorization: policy?.treeGrant != null,
       longTermRetention: policy?.longTermRetention ?? false,
       inheritedFrom: inherited ? source : null,
+      imageHistoryGlobalRevision: data.imageHistoryRevision,
+      imageHistoryRevision:
+          data.directoryIdentities[_imageHistoryKey(path)] == identity
+          ? policy?.imageHistoryRevision
+          : null,
     );
   }
 
@@ -220,6 +265,11 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
   ) async {
     final previous = data.cleanupPolicies[path];
     if (previous != null && previous.identity != identity) return;
+    if (DirectoryRegistry._registeredPaths(data).contains(path)) return;
+    final policy = previous ?? _StoredCleanupPolicy(identity);
+    policy.imageHistoryRevision = 0;
+    data.directoryIdentities[_imageHistoryKey(path)] = identity;
+    data.cleanupPolicies[path] = policy;
     final ancestors =
         data.cleanupPolicies.entries
             .where(
@@ -229,23 +279,81 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
             )
             .toList()
           ..sort((a, b) => b.key.length.compareTo(a.key.length));
-    if (ancestors.isEmpty ||
-        DirectoryRegistry._registeredPaths(data).contains(path)) {
-      return;
-    }
     for (final ancestor in ancestors) {
       final parent = ancestor.value;
       if (parent.identity != await directoryIdentity(ancestor.key)) continue;
-      final policy = previous ?? _StoredCleanupPolicy(identity);
       policy.inheritedFrom = ancestor.key;
       policy.inheritedGrant = parent.treeGrant;
-      data.cleanupPolicies[path] = policy;
       return;
+    }
+  }
+
+  Future<void> setImageHistoryGlobalEnabled(bool enabled) =>
+      _locked('.lock', () async {
+        final data = await _read();
+        if (data.imageHistoryRevision.isEven == enabled) return;
+        data.imageHistoryRevision++;
+        await _write(data);
+      });
+
+  Future<void> registerImageHistoryDirectory(String path, String identity) =>
+      _locked('.lock', () async {
+        final data = await _read();
+        await _requireIdentity(path, identity);
+        final policy = data.cleanupPolicies[path];
+        if (DirectoryRegistry._registeredPaths(data).contains(path) ||
+            (policy != null && policy.identity != identity)) {
+          return;
+        }
+        await _recordCleanupRegistration(data, path, identity);
+        await _write(data);
+      });
+
+  /// Only hold the registry lock until the destructive request is submitted.
+  Future<void> submitImageHistoryDeletion(
+    DirectoryCleanupPolicy selection,
+    Future<void> Function() submit,
+  ) async {
+    final request = await _locked('.lock', () async {
+      final data = await _read();
+      final identity = await directoryIdentity(selection.path);
+      final revision =
+          data.cleanupPolicies[selection.path]?.imageHistoryRevision;
+      if (identity != selection.directoryIdentity ||
+          data.directoryIdentities[_imageHistoryKey(selection.path)] !=
+              identity ||
+          !selection.imageHistoryEnabled ||
+          data.imageHistoryRevision != selection.imageHistoryGlobalRevision ||
+          revision != selection.imageHistoryRevision) {
+        return null;
+      }
+      return (response: _submitAndCapture(submit));
+    });
+    if (request == null) {
+      throw const GcmException(
+        GcmErrorCode.permissionDenied,
+        '镜像历史回收策略已变更，请重新预览。',
+      );
+    }
+    if (await request.response case (final error, final stack)) {
+      Error.throwWithStackTrace(error, stack);
+    }
+  }
+
+  static Future<(Object, StackTrace)?> _submitAndCapture(
+    Future<void> Function() submit,
+  ) async {
+    try {
+      await submit();
+      return null;
+    } catch (error, stack) {
+      return (error, stack);
     }
   }
 }
 
 enum DirectoryPolicyRestriction {
+  disableImageHistory,
   disableWorkspacePreauthorization,
   enableLongTermRetention,
 }

@@ -149,15 +149,7 @@ class ImageService {
       // Recheck the mutable reference after reading project policy. Docker
       // has no atomic compare-and-remove for tags.
       await _checkIdentity(auditedReference, imageId, expectedProject);
-      try {
-        await _bridge.imageDelete(auditedReference);
-      } on BridgeCallException catch (error) {
-        throw mapImageFailure(
-          error,
-          operation: 'delete',
-          reference: auditedReference,
-        );
-      }
+      await _deleteReference(auditedReference);
     } catch (error, stack) {
       final status = switch (error) {
         ImageDeletionBlocked(:final reason) => record(
@@ -178,6 +170,174 @@ class ImageService {
     }
     return record(ImageDeletionResult.deleted, 'eligible');
   });
+
+  Future<void> _deleteReference(String reference) async {
+    try {
+      await _bridge.imageDelete(reference);
+    } on BridgeCallException catch (error) {
+      throw mapImageFailure(error, operation: 'delete', reference: reference);
+    }
+  }
+
+  /// The caller holds the image retention gate while reading all protections.
+  Future<({ImageDeletionResult result, String reason})> deleteVerifiedHistory({
+    required String path,
+    required String project,
+    required String reference,
+    required String imageId,
+    required Future<void> Function() verifyBeforeSubmit,
+    required Future<void> Function(Future<void> Function()) authorizeSubmission,
+  }) async {
+    final audit = deletionAudit;
+    if (audit == null) {
+      return (result: ImageDeletionResult.retained, reason: 'auditUnavailable');
+    }
+    var submitted = false;
+    String? failure;
+    try {
+      await _checkDeletion(
+        reference,
+        expectedImageId: imageId,
+        expectedProject: project,
+      );
+      await verifyBeforeSubmit();
+      await _checkIdentity(reference, imageId, project);
+      await authorizeSubmission(() {
+        final auditStatus = _recordHistory(
+          path,
+          reference,
+          imageId,
+          ImageDeletionResult.pending,
+          'verifiedReplacement',
+        );
+        if (auditStatus != ImageDeletionAuditStatus.recorded) {
+          throw const ImageDeletionBlocked('auditUnavailable', '无法登记待核对的镜像删除。');
+        }
+        submitted = true;
+        return _deleteReference(reference);
+      });
+    } on GcmException catch (error) {
+      failure = error is ImageDeletionBlocked
+          ? error.reason
+          : error.code.wireName;
+      if (!submitted) {
+        final result = ImageDeletionResult.retained;
+        _recordHistory(path, reference, imageId, result, failure);
+        return (result: result, reason: failure);
+      }
+    }
+    return _finishHistorySubmission(path, reference, imageId, failure);
+  }
+
+  Future<({ImageDeletionResult result, String reason})?>
+  readPendingHistoryDeletion({
+    required String path,
+    required String tag,
+    required String imageId,
+  }) async {
+    final audit = deletionAudit;
+    if (audit == null) return null;
+    for (final reference in [tag, imageId]) {
+      final last = audit
+          .query(
+            project: path,
+            reference: reference,
+            imageId: imageId,
+            source: ImageDeletionSource.automaticHistory,
+            limit: 1,
+            offset: 0,
+          )
+          .entries
+          .firstOrNull;
+      if (last?['result'] == ImageDeletionResult.pending.name) {
+        return _finishHistorySubmission(path, reference, imageId, null);
+      }
+    }
+    return null;
+  }
+
+  ImageDeletionAuditStatus? _recordHistory(
+    String path,
+    String reference,
+    String imageId,
+    ImageDeletionResult result,
+    String reason,
+  ) => deletionAudit?.record(
+    source: ImageDeletionSource.automaticHistory,
+    project: path,
+    reference: reference,
+    imageId: imageId,
+    result: result,
+    reason: reason,
+  );
+
+  Future<({ImageDeletionResult result, String reason})>
+  _finishHistorySubmission(
+    String path,
+    String reference,
+    String imageId,
+    String? failure,
+  ) async {
+    final ({ImageDeletionResult result, String reason}) observed;
+    try {
+      observed = await _observeHistoryDeletion(reference, imageId, failure);
+    } on Object {
+      return (
+        result: ImageDeletionResult.pending,
+        reason: 'readbackUnavailable',
+      );
+    }
+    if (observed.result != ImageDeletionResult.pending) {
+      final receipt = deletionAudit?.settleHistorySubmission(
+        path: path,
+        reference: reference,
+        imageId: imageId,
+        result: observed.result,
+        reason: observed.reason,
+      );
+      if (receipt != ImageDeletionAuditStatus.recorded) {
+        return (
+          result: ImageDeletionResult.pending,
+          reason: 'auditUnavailable',
+        );
+      }
+    }
+    return observed;
+  }
+
+  Future<({ImageDeletionResult result, String reason})> _observeHistoryDeletion(
+    String reference,
+    String imageId,
+    String? failure,
+  ) async {
+    Future<String?> resolve(String name) async {
+      try {
+        return requireImageId(await inspect(name));
+      } on GcmException catch (error) {
+        if (error.code != GcmErrorCode.notFound) rethrow;
+        return null;
+      }
+    }
+
+    if (await resolve(imageId) == null) {
+      return (
+        result: ImageDeletionResult.deleted,
+        reason: 'verifiedReplacement',
+      );
+    }
+    if (reference != imageId && await resolve(reference) != imageId) {
+      return (
+        result: ImageDeletionResult.tagRemoved,
+        reason: 'verifiedReplacement',
+      );
+    }
+    return failure == GcmErrorCode.conflict.wireName
+        ? (result: ImageDeletionResult.failed, reason: failure!)
+        : (
+            result: ImageDeletionResult.pending,
+            reason: failure ?? 'stillPresent',
+          );
+  }
 
   /// Reads current conditions for a deletion or its read-only preview.
   Future<String> checkDeletion(

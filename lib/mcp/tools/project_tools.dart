@@ -232,7 +232,7 @@ void registerProjectTools(
         args['path'] as String,
         DirectoryPolicyRestriction.values.byName(args['action'] as String),
       );
-      return (data: policy.toJson(), summary: '已限制 ${policy.path} 的工作区收尾策略');
+      return (data: policy.toJson(), summary: '已限制 ${policy.path} 的目录回收策略');
     }),
   );
   registerCatalogTool(

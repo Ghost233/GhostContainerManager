@@ -29,6 +29,10 @@ const _directoryPolicyOutput = JsonObject(
     'treePreauthorization': JsonBoolean(),
     'longTermRetention': JsonBoolean(),
     'inheritedFrom': JsonString(),
+    'imageHistoryGlobalEnabled': JsonBoolean(),
+    'imageHistorySupported': JsonBoolean(),
+    'imageHistoryDirectoryEnabled': JsonBoolean(),
+    'imageHistoryEnabled': JsonBoolean(),
   },
   required: [
     'path',
@@ -931,7 +935,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
     title: 'Query Image Deletion Audit',
     description:
         '查询最近七天的镜像删除、保留与失败记录，含已删除镜像。按时间倒序分页。'
-        '筛选条件同时生效，项目、引用与镜像 ID 精确匹配。',
+        '筛选条件同时生效，项目、引用与镜像 ID 精确匹配。自动历史记录的 project 为管理目录路径。',
     inputSchema: const JsonObject(
       properties: <String, JsonSchema>{
         'since': JsonString(
@@ -945,7 +949,15 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'project': JsonString(),
         'reference': JsonString(),
         'imageId': JsonString(),
-        'result': JsonString(enumValues: ['deleted', 'retained', 'failed']),
+        'result': JsonString(
+          enumValues: [
+            'deleted',
+            'retained',
+            'failed',
+            'tagRemoved',
+            'pending',
+          ],
+        ),
         ..._listPageInputProperties,
       },
       additionalProperties: false,
@@ -962,7 +974,13 @@ final List<ToolCatalogEntry> kToolCatalog = [
               'imageId': JsonUnion([JsonString(), JsonNull()]),
               'reason': JsonString(),
               'result': JsonString(
-                enumValues: ['deleted', 'retained', 'failed'],
+                enumValues: [
+                  'deleted',
+                  'retained',
+                  'failed',
+                  'tagRemoved',
+                  'pending',
+                ],
               ),
             },
             required: [
@@ -1754,7 +1772,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
     domain: 'project',
     title: 'Read Directory Cleanup Policy',
     description:
-        '读取指定管理目录当前的工作区收尾预授权与长期保留状态。'
+        '读取指定管理目录当前的 A 级历史回收、工作区收尾预授权与长期保留状态。'
         '长期保留时跳过释放提醒，仍可主动暂停。预授权仍须逐目录复核独占、使用结束及安全条件。'
         '历史回收和持久数据删除分别适用各自授权。',
     inputSchema: const JsonObject(
@@ -1776,8 +1794,8 @@ final List<ToolCatalogEntry> kToolCatalog = [
     domain: 'project',
     title: 'Restrict Directory Cleanup Policy',
     description:
-        '对已登记的当前目录关闭 B 级预授权，或开启长期保留。每次只更新所选项。'
-        '授予预授权、修改树策略或解除长期保留须在桌面完成。',
+        '对已登记的当前目录关闭 A 级自动回收、关闭 B 级预授权，或开启长期保留。每次只更新所选项。'
+        '开启自动回收、授予预授权、修改树策略或解除长期保留须在桌面完成。',
     inputSchema: JsonObject(
       properties: {
         'path': const JsonString(

@@ -416,9 +416,15 @@ void main() {
   test('successful builds persist identities and same-name replacement without deletion', () async {
     await writeDockerfile(temp);
     addImage(bridge, 'demo-api:latest', project: 'demo');
-    Future<ProjectBuildResult> build(int code) async {
+    Future<ProjectBuildResult> build(int code, {String? buildId}) async {
       final process = FakeProjectCliProcess();
-      cli.onStart = (_) => process;
+      cli.onStart = (_) {
+        if (buildId != null) {
+          bridge.images.single['digest'] = buildId;
+          bridge.imageInspectResponses['demo-api:latest']!['digest'] = buildId;
+        }
+        return process;
+      };
       unawaited(process.finish(code));
       return service.buildProject(
         project: 'demo',
@@ -430,11 +436,16 @@ void main() {
     final first = await build(0);
     final old = (first.resourceTracking!['resource'] as Map)['id'];
     final rebuiltId = 'sha256:${'a' * 64}';
-    bridge.images.single['digest'] = rebuiltId;
-    bridge.imageInspectResponses['demo-api:latest']!['digest'] = rebuiltId;
-    final second = await build(0);
+    final second = await build(0, buildId: rebuiltId);
     expect((second.resourceTracking!['resource'] as Map)['supersedes'], [old]);
     expect(second.resourceTracking!['cleanupPlan'], isA<Map>());
+
+    // An external retag before this build breaks the chain of custody.
+    final externalId = 'sha256:${'b' * 64}';
+    bridge.images.single['digest'] = externalId;
+    bridge.imageInspectResponses['demo-api:latest']!['digest'] = externalId;
+    final third = await build(0, buildId: 'sha256:${'c' * 64}');
+    expect((third.resourceTracking!['resource'] as Map)['supersedes'], isEmpty);
     final failed = await build(1);
     expect(failed.resourceTracking, isNull);
     final restarted = ProjectService(
@@ -445,7 +456,7 @@ void main() {
     );
     expect(
       (await restarted.getProject(project: 'demo')).resources,
-      hasLength(2),
+      hasLength(3),
     );
     expect(bridge.calls.any((c) => c.contains('Delete')), isFalse);
   });

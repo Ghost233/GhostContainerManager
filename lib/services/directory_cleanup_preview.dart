@@ -17,6 +17,7 @@ extension DirectoryCleanupInventory on ProjectCleanup {
     final Map<String, String> protections;
     final List<RetainedContainer> registered;
     final List<_Resource> legacy;
+    var imageHistoryEnabled = false;
     final List<CreationIntent> intents;
     final Set<String> pending;
     try {
@@ -33,6 +34,10 @@ extension DirectoryCleanupInventory on ProjectCleanup {
           if (record.outcome.status.needsReadback) record.id,
       };
       legacy = await _all();
+      if (mode == CleanupPreviewMode.history && directoryIdentity != null) {
+        imageHistoryEnabled = (await registry.cleanupPolicy(path))
+            .imageHistoryEnabled;
+      }
     } on Object {
       unavailable.add(_previewIssue('登记', 'registrationUnavailable'));
       return;
@@ -209,7 +214,16 @@ extension DirectoryCleanupInventory on ProjectCleanup {
         final records = legacy.where(
           (record) => record.kind == 'image' && record.identity == image.digest,
         );
-        final inScope = references.any((id) => owners[id] == path);
+        final ownedHistory =
+            mode == CleanupPreviewMode.history &&
+            directoryIdentity != null &&
+            records.any(
+              (row) =>
+                  row.data['buildPath'] == path &&
+                  row.data['buildDirectoryIdentity'] == directoryIdentity,
+            );
+        final inScope =
+            ownedHistory || references.any((id) => owners[id] == path);
         final imageId = image.digest;
         final identityKnown = imageId != null && isFullImageId(imageId);
         final protection = !identityKnown
@@ -232,7 +246,11 @@ extension DirectoryCleanupInventory on ProjectCleanup {
           ...?protection?.reasons,
           if (kubernetesIncomplete) 'kubernetesImageInventoryIncomplete',
           if (!identityKnown) 'identityUnknown',
-          if (records.isEmpty)
+          if (ownedHistory)
+            imageHistoryEnabled
+                ? 'replacementUnverified'
+                : 'imageHistoryDisabled'
+          else if (records.isEmpty)
             'unassociated'
           else
             'directoryOwnershipUnverified',

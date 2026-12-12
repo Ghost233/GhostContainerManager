@@ -74,6 +74,21 @@ class _DirectoryCleanupPolicyDialogState
     );
   }
 
+  Future<void> _saveImageHistory(
+    DirectoryCleanupPolicy policy,
+    bool enabled, {
+    required bool global,
+  }) async {
+    setState(() => _busy = true);
+    await _update(() async {
+      if (!global) {
+        return widget.service.setDirectoryImageHistoryEnabled(policy, enabled);
+      }
+      await widget.service.setImageHistoryGlobalEnabled(enabled);
+      return widget.service.readDirectoryCleanupPolicy(policy.path);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final policy = _policy;
@@ -102,6 +117,39 @@ class _DirectoryCleanupPolicyDialogState
             ),
             const SizedBox(height: 12),
             if (policy != null) ...[
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('全局 A 级自动回收'),
+                subtitle: const Text('变更立即生效。关闭后，尚未提交的回收停止。'),
+                value: policy.imageHistoryGlobalEnabled,
+                onChanged: _busy || changed
+                    ? null
+                    : (enabled) {
+                        unawaited(
+                          _saveImageHistory(policy, enabled, global: true),
+                        );
+                      },
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('本目录 A 级自动回收'),
+                subtitle: Text(
+                  !policy.imageHistorySupported
+                      ? '该目录沿用既有授权。'
+                      : policy.imageHistoryGlobalEnabled
+                      ? '仅处理已确认替换且通过保护检查的 GCM 新建镜像。'
+                      : '全局已关闭，当前仅预览。',
+                ),
+                value: policy.imageHistoryDirectoryEnabled,
+                onChanged: _busy || changed || !policy.imageHistorySupported
+                    ? null
+                    : (enabled) {
+                        unawaited(
+                          _saveImageHistory(policy, enabled, global: false),
+                        );
+                      },
+              ),
+              const Divider(),
               Text(switch (policy) {
                 DirectoryCleanupPolicy(longTermRetention: true) =>
                   '已长期保留。可以主动暂停，释放前须先解除长期保留。',

@@ -45,6 +45,7 @@ class _DirectoryCleanupPreviewDialogState
   Map<String, Object?>? _execution;
   Map<String, Object?>? _recheckReport;
   List<Map<String, Object?>>? _records;
+  List<Map<String, Object?>>? _imageRecords;
   String? _error;
   bool _selecting = false;
   bool _loading = false;
@@ -75,6 +76,7 @@ class _DirectoryCleanupPreviewDialogState
       _execution = null;
       _recheckReport = null;
       _records = null;
+      _imageRecords = null;
       _error = null;
     });
   }
@@ -162,6 +164,7 @@ class _DirectoryCleanupPreviewDialogState
           _execution = execution;
           _recheckReport = null;
           _records = null;
+          _imageRecords = null;
         });
       }
     } catch (_) {
@@ -189,7 +192,13 @@ class _DirectoryCleanupPreviewDialogState
         for (final record in records.take(50))
           await widget.service.observeRetainedCleanupRecord(record),
       ];
-      if (mounted) setState(() => _records = observed);
+      final imageRecords = await widget.service.imageHistoryRecords(path);
+      if (mounted) {
+        setState(() {
+          _records = observed;
+          _imageRecords = imageRecords;
+        });
+      }
     } catch (_) {
       if (mounted) setState(() => _error = '无法读取回收记录。');
     } finally {
@@ -434,7 +443,30 @@ class _DirectoryCleanupPreviewDialogState
             if (_records case final records?) ...[
               const SizedBox(height: 24),
               Text('最近回收记录', style: theme.textTheme.titleSmall),
-              if (records.isEmpty) const Text('暂无回收记录'),
+              if (records.isEmpty && (_imageRecords?.isEmpty ?? true))
+                const Text('暂无回收记录'),
+              for (final image
+                  in _imageRecords ?? const <Map<String, Object?>>[])
+                _PreviewItem(
+                  item: {
+                    ...image,
+                    'identity': image['imageId'],
+                    'reason': switch (image['result']) {
+                      'deleted' => '镜像 ID 已不存在',
+                      'tagRemoved' => '已移除标签，镜像仍存在',
+                      'pending' => '删除后待核对',
+                      'retained' => '已保留',
+                      _ => '回收失败',
+                    },
+                    'reasons': [
+                      if (image['reason'] == 'verifiedReplacement')
+                        '已核对替代版本与引用'
+                      else
+                        image['reason'],
+                      '${image['time']} · A 级自动回收',
+                    ],
+                  },
+                ),
               for (final record in records) ...[
                 _PreviewItem(
                   item: {

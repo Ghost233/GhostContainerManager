@@ -15,9 +15,10 @@ enum ImageDeletionSource {
   publishDeleteLocal,
   publishRollback,
   service,
+  automaticHistory,
 }
 
-enum ImageDeletionResult { deleted, retained, failed }
+enum ImageDeletionResult { deleted, retained, failed, tagRemoved, pending }
 
 enum ImageDeletionAuditStatus { recorded, failed }
 
@@ -90,6 +91,36 @@ class ImageDeletionAudit {
     }
   }
 
+  ImageDeletionAuditStatus settleHistorySubmission({
+    required String path,
+    required String reference,
+    required String imageId,
+    required ImageDeletionResult result,
+    required String reason,
+  }) {
+    try {
+      _withDatabase((db) {
+        db.execute(
+          'UPDATE image_deletion_audit SET result = ?, reason = ? '
+          'WHERE source = ? AND project = ? AND reference = ? AND image_id = ? AND result = ?',
+          [
+            result.name,
+            reason,
+            ImageDeletionSource.automaticHistory.name,
+            path,
+            reference,
+            imageId,
+            ImageDeletionResult.pending.name,
+          ],
+        );
+      });
+      return ImageDeletionAuditStatus.recorded;
+    } catch (error, stack) {
+      _log('settle', error, stack);
+      return ImageDeletionAuditStatus.failed;
+    }
+  }
+
   ({List<Map<String, Object?>> entries, int total}) query({
     DateTime? since,
     DateTime? until,
@@ -97,6 +128,7 @@ class ImageDeletionAudit {
     String? reference,
     String? imageId,
     String? result,
+    ImageDeletionSource? source,
     required int limit,
     required int offset,
   }) {
@@ -107,6 +139,7 @@ class ImageDeletionAudit {
       'reference = ?': ?reference,
       'image_id = ?': ?imageId,
       'result = ?': ?result,
+      'source = ?': ?source?.name,
     };
     final where = filters.isEmpty ? '' : ' WHERE ${filters.keys.join(' AND ')}';
     final params = filters.values.toList();
@@ -175,9 +208,10 @@ class ImageDeletionAudit {
         [day],
       );
       if (db.updatedRows != 0) {
-        db.execute('DELETE FROM image_deletion_audit WHERE time_us < ?', [
-          cutoff.microsecondsSinceEpoch,
-        ]);
+        db.execute(
+          'DELETE FROM image_deletion_audit WHERE time_us < ? AND result != ?',
+          [cutoff.microsecondsSinceEpoch, ImageDeletionResult.pending.name],
+        );
       }
       db.execute('COMMIT');
     });

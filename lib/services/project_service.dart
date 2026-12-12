@@ -27,6 +27,8 @@ import 'kubernetes_service.dart';
 import 'project_build_log_store.dart';
 import 'project_cleanup.dart';
 
+part 'project_service_image_history.dart';
+
 const projectLabel = 'com.ghost233.project';
 const projectTestRoleLabel = 'com.ghost233.role';
 const localRegistryPrefix = '127.0.0.1:5056';
@@ -633,6 +635,11 @@ class ProjectService {
       var outputLines = <String>[];
       var failureRecorded = false;
       try {
+        final priorImageId = await _imageIdBeforeBuild(image);
+        final directory = await _imageBuildDirectory(path);
+        final preexistingImages = directory == null
+            ? null
+            : await _imageIdsBeforeBuild();
         final built = await _collectProcess(
           _cli.start(args),
           onProgress: onProgress,
@@ -700,7 +707,13 @@ class ProjectService {
           failureLogPath: failureLogPath,
           resourceTracking: testsPassed == false
               ? null
-              : await _trackBuiltImage(resolved.project, image),
+              : await _trackBuiltImage(
+                  resolved.project,
+                  image,
+                  priorImageId,
+                  directory,
+                  preexistingImages,
+                ),
         );
       } catch (error) {
         if (!failureRecorded) {
@@ -854,6 +867,31 @@ class ProjectService {
         if (time != 0) return time;
         return '${a.planId}:${a.id}'.compareTo('${b.planId}:${b.id}');
       });
+  }
+
+  Future<void> setImageHistoryGlobalEnabled(bool enabled) =>
+      directoryRegistry.setImageHistoryGlobalEnabled(enabled);
+
+  Future<DirectoryCleanupPolicy> setDirectoryImageHistoryEnabled(
+    DirectoryCleanupPolicy selection,
+    bool enabled,
+  ) => directoryRegistry.setCleanupPolicy(
+    selection.path,
+    expectedIdentity: selection.directoryIdentity,
+    imageHistoryOverride: enabled,
+  );
+
+  Future<List<Map<String, Object?>>> imageHistoryRecords(String path) async {
+    final audit = _imageService.deletionAudit;
+    if (audit == null) return const [];
+    return audit
+        .query(
+          project: await _cleanupHistoryPath(path),
+          source: ImageDeletionSource.automaticHistory,
+          limit: 50,
+          offset: 0,
+        )
+        .entries;
   }
 
   Future<Map<String, Object?>> observeRetainedCleanupRecord(
@@ -1058,24 +1096,83 @@ class ProjectService {
     return (project: project, path: canonical);
   }
 
+  Future<String?> _imageIdBeforeBuild(String image) async {
+    try {
+      return _imageService.requireImageId(await _imageService.inspect(image));
+    } on GcmException {
+      // An unreadable tag cannot prove replacement. The build may still run.
+      return null;
+    }
+  }
+
+  Future<({String path, String identity})?> _imageBuildDirectory(
+    String? path,
+  ) async {
+    if (path == null) return null;
+    try {
+      final canonical = await directoryRegistry.canonicalPath(path);
+      final identity = await directoryRegistry.directoryIdentity(canonical);
+      return identity == null ? null : (path: canonical, identity: identity);
+    } on Object {
+      return null;
+    }
+  }
+
+  Future<Set<String>?> _imageIdsBeforeBuild() async {
+    try {
+      final ids = (await _imageService.listImages())
+          .map((image) => image.digest)
+          .toSet();
+      if (ids.any((id) => id == null || !isFullImageId(id))) return null;
+      return ids.cast<String>();
+    } on Object {
+      return null;
+    }
+  }
+
   Future<Map<String, Object?>> _trackBuiltImage(
     String project,
     String image,
+    String? priorImageId,
+    ({String path, String identity})? directory,
+    Set<String>? preexistingImages,
   ) async {
     try {
       final rows = await _cleanup.resources(project);
       final live = (await _imageService.listImages())
           .where((i) => i.reference == image)
           .firstOrNull;
-      if (live?.digest == null) {
+      final imageId = live?.digest;
+      if (imageId == null || !isFullImageId(imageId)) {
         return {'warning': '构建完成，但未取得镜像内容摘要；未登记或生成清理候选'};
       }
       final existing = rows.where(
         (r) => r['kind'] == 'image' && r['reference'] == image,
       );
       final current = existing
-          .where((r) => r['identity'] == live!.digest)
+          .where((r) => r['identity'] == imageId)
           .firstOrNull;
+      final created =
+          current == null &&
+          directory != null &&
+          priorImageId != imageId &&
+          preexistingImages?.contains(imageId) == false;
+      if (created && rows.isEmpty) {
+        await directoryRegistry.registerImageHistoryDirectory(
+          directory.path,
+          directory.identity,
+        );
+      }
+      final predecessor = created
+          ? existing
+                .where(
+                  (row) =>
+                      row['identity'] == priorImageId &&
+                      row['buildPath'] == directory.path &&
+                      row['buildDirectoryIdentity'] == directory.identity,
+                )
+                .firstOrNull
+          : null;
       final resource =
           current ??
           await _cleanup.record(
@@ -1083,7 +1180,13 @@ class ProjectService {
             kind: 'image',
             reference: image,
             purpose: 'project_build',
-            supersedes: existing.map((r) => r['id'] as String).toList(),
+            expectedImageId: imageId,
+            buildDirectory: created ? directory : null,
+            buildPredecessor: predecessor?['id'] as String?,
+            supersedes: [
+              for (final row in existing)
+                if (row['identity'] == priorImageId) row['id'] as String,
+            ],
           );
       return {
         'resource': resource,

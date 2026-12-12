@@ -277,8 +277,9 @@ class _RegistryData {
     this.publicNamespaces,
     this.directoryIdentities,
     this.cleanupPolicies,
-    this.retainedCleanup,
-  );
+    this.retainedCleanup, {
+    this.imageHistoryRevision = 0,
+  });
   final Map<String, List<String>> entries;
   final Map<String, CreationIntent> intents;
   final Map<String, RetainedContainer> retained;
@@ -290,6 +291,7 @@ class _RegistryData {
   final Map<String, String> directoryIdentities;
   final Map<String, _StoredCleanupPolicy> cleanupPolicies;
   final Map<String, RetainedCleanupRecord> retainedCleanup;
+  int imageHistoryRevision;
 
   int get _version {
     if (publicNamespaces.isNotEmpty) return 6;
@@ -319,6 +321,8 @@ class _RegistryData {
       if (version >= 6) 'kubernetesPublicNamespaces': publicNamespaces,
       if (directoryIdentities.isNotEmpty)
         'directoryIdentities': directoryIdentities,
+      if (imageHistoryRevision != 0)
+        'imageHistoryRevision': imageHistoryRevision,
       if (cleanupPolicies.isNotEmpty)
         'cleanupPolicies': cleanupPolicies.map(
           (path, policy) => MapEntry(path, policy.toJson()),
@@ -462,7 +466,15 @@ class DirectoryRegistry {
     final directoryIdentities = <String, String>{};
     final cleanupPolicies = <String, _StoredCleanupPolicy>{};
     final retainedCleanup = <String, RetainedCleanupRecord>{};
+    var imageHistoryRevision = 0;
     if (data.containsKey('version')) {
+      if (data.containsKey('imageHistoryRevision')) {
+        final revision = data.remove('imageHistoryRevision');
+        if (revision is! int || revision < 0) {
+          throw const FormatException('Invalid image history revision');
+        }
+        imageHistoryRevision = revision;
+      }
       if (data.containsKey('retainedCleanup')) {
         final raw = data.remove('retainedCleanup');
         if (raw is! Map<String, dynamic>) {
@@ -640,6 +652,7 @@ class DirectoryRegistry {
       directoryIdentities,
       cleanupPolicies,
       retainedCleanup,
+      imageHistoryRevision: imageHistoryRevision,
     );
   }
 
@@ -719,6 +732,8 @@ class DirectoryRegistry {
     _RegistryData data,
     String path,
   ) => [
+    if (data.directoryIdentities.containsKey(_imageHistoryKey(path)))
+      _imageHistoryKey(path),
     for (final resource in data.entries[path] ?? const <String>[])
       _resourceKey(path, resource),
     for (final entry in data.kubernetes.entries)
@@ -783,6 +798,9 @@ class DirectoryRegistry {
 
   static Set<String> _registeredPaths(_RegistryData data) => {
     ...data.entries.keys,
+    for (final key in data.directoryIdentities.keys)
+      if (key.startsWith(_imageHistoryKeyPrefix))
+        key.substring(_imageHistoryKeyPrefix.length),
     for (final namespaces in data.kubernetes.values) ...namespaces.values,
     for (final intent in data.intents.values) intent.directory,
   };

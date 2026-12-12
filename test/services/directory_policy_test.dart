@@ -4,6 +4,54 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 
 void main() {
+  test('A defaults only for new registrations and honors global and local switches', () async {
+    final fixture = await Directory.systemTemp.createTemp(
+      'gcm-history-policy-',
+    );
+    addTearDown(() => fixture.delete(recursive: true));
+    final legacy = await Directory('${fixture.path}/legacy').create();
+    final fresh = await Directory('${fixture.path}/fresh').create();
+    final file = File('${fixture.path}/registry.json');
+    final legacyPath = await legacy.resolveSymbolicLinks();
+    await file.writeAsString('{"$legacyPath":["legacy"]}');
+    final registry = DirectoryRegistry(file);
+    await registry.register(legacy.path, 'next');
+    await registry.register(fresh.path, 'created');
+    expect(
+      (await registry.cleanupPolicy(legacy.path)).imageHistoryEnabled,
+      isFalse,
+    );
+    expect(
+      (await registry.cleanupPolicy(fresh.path)).imageHistoryEnabled,
+      isTrue,
+    );
+    await registry.setImageHistoryGlobalEnabled(false);
+    await registry.setCleanupPolicy(fresh.path, imageHistoryOverride: true);
+    expect(
+      (await registry.cleanupPolicy(fresh.path)).imageHistoryEnabled,
+      isFalse,
+    );
+    await registry.setImageHistoryGlobalEnabled(true);
+    await registry.setCleanupPolicy(legacy.path, imageHistoryOverride: true);
+    expect(
+      (await registry.cleanupPolicy(legacy.path)).imageHistoryEnabled,
+      isFalse,
+    );
+    await registry.tightenCleanupPolicy(
+      fresh.path,
+      DirectoryPolicyRestriction.disableImageHistory,
+    );
+    expect(
+      (await DirectoryRegistry(file).cleanupPolicy(fresh.path))
+          .imageHistoryEnabled,
+      isFalse,
+    );
+    await registry.setCleanupPolicy(fresh.path, imageHistoryOverride: true);
+    expect(
+      (await registry.cleanupPolicy(fresh.path)).imageHistoryEnabled,
+      isTrue,
+    );
+  });
   test(
     'tree preauthorization only applies to newly registered real descendants',
     () async {

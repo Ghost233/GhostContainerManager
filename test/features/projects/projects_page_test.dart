@@ -856,12 +856,46 @@ void main() {
     await tester.tap(find.text('目录策略…'));
     await tester.pumpAndSettle();
     expect(find.text('允许按 B 级预授权检查释放'), findsOneWidget);
-    await tester.tap(find.widgetWithText(SwitchListTile, '长期保留'));
+    final retention = find.widgetWithText(SwitchListTile, '长期保留');
+    await tester.ensureVisible(retention);
+    await tester.tap(retention);
     await tester.pumpAndSettle();
     await tester.tap(find.text('保存策略'));
     await tester.pumpAndSettle();
     expect(find.text('已长期保留。可以主动暂停，释放前须先解除长期保留。'), findsOneWidget);
     expect(service.retained, isTrue);
+  });
+
+  testWidgets('目录 A 级开关立即生效并服从全局停用', (tester) async {
+    final service = _CleanupPreviewProjectService();
+    await _pumpPage(
+      tester,
+      projectService: service,
+      selectCleanupDirectory: () async => '/workspace',
+    );
+    Future<void> tap(Finder control) async {
+      await tester.ensureVisible(control);
+      await tester.tap(control);
+      await tester.pumpAndSettle();
+    }
+
+    await tap(find.text('目录清理预览…'));
+    await tap(find.text('选择目录…'));
+    await tap(find.text('目录策略…'));
+    final global = find.widgetWithText(SwitchListTile, '全局 A 级自动回收');
+    final local = find.widgetWithText(SwitchListTile, '本目录 A 级自动回收');
+    expect(tester.widget<SwitchListTile>(local).value, isTrue);
+    await tap(local);
+    expect(service.historyRevision, 1);
+    expect(tester.widget<SwitchListTile>(local).value, isFalse);
+    await tap(global);
+    expect(service.historyGlobalRevision, 1);
+    await tap(local);
+    expect(service.historyRevision, 2);
+    expect(find.text('全局已关闭，当前仅预览。'), findsOneWidget);
+    await tap(global);
+    expect(service.historyGlobalRevision, 2);
+    expect(tester.widget<SwitchListTile>(local).value, isTrue);
   });
 
   testWidgets('桌面重查原计划并单独批准失败项', (tester) async {
@@ -881,6 +915,7 @@ void main() {
     await tap('目录清理预览…');
     await tap('选择目录…');
     await tap('读取回收记录');
+    expect(find.textContaining('已移除标签，镜像仍存在'), findsOneWidget);
     await tap('重查此计划');
     expect(service.approvals, isEmpty);
     expect(find.textContaining('仍在删除'), findsOneWidget);
@@ -896,9 +931,36 @@ void main() {
 }
 
 class _CleanupPreviewProjectService implements ProjectService {
+  @override
+  Future<List<Map<String, Object?>>> imageHistoryRecords(String path) async => [
+    {
+      'reference': 'fixture:old',
+      'imageId': 'sha256:fixture',
+      'reason': 'verifiedReplacement',
+      'result': 'tagRemoved',
+    },
+  ];
+
   final calls = <({String path, CleanupPreviewMode mode})>[];
   final approvals = <List<String>>[];
   bool retained = false;
+  int historyRevision = 0;
+  int historyGlobalRevision = 0;
+
+  @override
+  Future<void> setImageHistoryGlobalEnabled(bool enabled) async {
+    if (enabled != historyGlobalRevision.isEven) historyGlobalRevision++;
+  }
+
+  @override
+  Future<DirectoryCleanupPolicy> setDirectoryImageHistoryEnabled(
+    DirectoryCleanupPolicy selection,
+    bool enabled,
+  ) async {
+    if (enabled != historyRevision.isEven) historyRevision++;
+    return readDirectoryCleanupPolicy(selection.path);
+  }
+
   bool showRetainedCandidates = false;
 
   Map<String, Object?> candidate(String suffix) => {
@@ -990,6 +1052,8 @@ class _CleanupPreviewProjectService implements ProjectService {
     treePreauthorization: false,
     longTermRetention: retained,
     inheritedFrom: '/tree',
+    imageHistoryGlobalRevision: historyGlobalRevision,
+    imageHistoryRevision: historyRevision,
   );
 
   @override

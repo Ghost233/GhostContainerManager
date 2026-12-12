@@ -12,12 +12,16 @@ import 'package:mcp_dart/mcp_dart.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
+import 'package:ghost_container_manager/services/image_deletion_audit.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
+import 'package:ghost_container_manager/services/project_cleanup.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
 
 import '../services/container_service_test.dart' show snapshotPayload;
+import '../services/project_service_test.dart'
+    show FakeProjectCli, FakeProjectCliProcess, addImage;
 
 /// End-to-end evidence for issue #16 acceptance 3: an MCP client speaking
 /// Streamable HTTP calls the system_* tools and gets structured results;
@@ -135,6 +139,264 @@ void main() {
     expect(notifyStatus, 202);
     return (sessionId, protocolVersion);
   }
+
+  test('verified image history observes deletion and stops an old batch after revoke and reopen', () async {
+    final root = await workspace.resolveSymbolicLinks();
+    final runtime = bridge as _DockerIdentityBridge;
+    final cli = FakeProjectCli();
+    final imageService = ImageService(
+      bridge: bridge,
+      deletionAudit: ImageDeletionAudit(File('$root/image-history.sqlite3')),
+    );
+    projects = ProjectService(
+      cli: cli,
+      containerService: containers,
+      imageService: imageService,
+      directoryRegistry: projects.directoryRegistry,
+      buildLogDirectory: '$root/build-logs',
+    );
+    await server.stop();
+    final kubernetes = KubernetesService(open: () async => kube);
+    server = GcmMcpServer(
+      systemService: SystemService(bridge: runtime),
+      containerService: containers,
+      projectService: projects,
+      imageService: imageService,
+      kubernetesService: kubernetes,
+      port: 0,
+      enableJsonResponse: true,
+    );
+    await server.start();
+    kube.rollback = false;
+    kube.oldPod = false;
+    final (session, version) = await initialize();
+    var sequence = 150;
+    Future<Map> call(String name, Map<String, Object?> arguments) async {
+      final (status, body, _) = await rpc(
+        {
+          'jsonrpc': '2.0',
+          'id': sequence++,
+          'method': 'tools/call',
+          'params': {'name': name, 'arguments': arguments},
+        },
+        sessionId: session,
+        protocolVersion: version,
+      );
+      expect(status, 200);
+      return body!['result'] as Map;
+    }
+
+    Future<Map> gcm(String tool, Map<String, Object?> arguments) =>
+        call('gcm_call', {'tool': tool, 'arguments': arguments});
+    Future<String> directory(String prefix) async {
+      final path = '$root/$prefix';
+      await projects.initProject(path: path);
+      await File('$path/Dockerfile').writeAsString('FROM scratch\n');
+      return path;
+    }
+
+    Future<String> build(
+      String path,
+      String project,
+      String name,
+      String value,
+    ) async {
+      final reference = '$project-$name:latest';
+      final id = 'sha256:${value * 64}';
+      final process = FakeProjectCliProcess();
+      cli.onStart = (_) {
+        runtime.images.removeWhere((image) => image['reference'] == reference);
+        addImage(runtime, reference, imageId: id, project: project);
+        runtime.imageInspectResponses[id] =
+            runtime.imageInspectResponses[reference]!;
+        runtime.images.add({'reference': id, 'digest': id});
+        unawaited(process.finish(0));
+        return process;
+      };
+      final result = await projects.buildProject(path: path, name: name);
+      expect(result.resourceTracking?['warning'], isNull);
+      return (result.resourceTracking!['resource'] as Map)['id'] as String;
+    }
+
+    final first = await directory('first');
+    final second = await directory('second');
+    final oldTag = await build(first, 'first', 'old', '1');
+    final currentTag = await build(first, 'first', 'new', '2');
+    final oldId = await build(first, 'first', 'same', '3');
+    final currentId = await build(first, 'first', 'same', '4');
+    final oldOther = await build(second, 'second', 'same', '5');
+    final currentOther = await build(second, 'second', 'same', '6');
+    addImage(runtime, 'shared:latest', imageId: 'sha256:${'1' * 64}');
+    final a = ImageHistoryReplacement(
+      path: first,
+      previousResourceId: oldTag,
+      currentResourceId: currentTag,
+    );
+    final b = ImageHistoryReplacement(
+      path: first,
+      previousResourceId: oldId,
+      currentResourceId: currentId,
+    );
+    final c = ImageHistoryReplacement(
+      path: second,
+      previousResourceId: oldOther,
+      currentResourceId: currentOther,
+    );
+    Future<List<Map<String, Object?>>> reclaim(
+      Iterable<ImageHistoryReplacement> items, {
+      bool proof = true,
+      void Function()? afterKubeRead,
+    }) => projects.reclaimImageHistory(
+      replacements: items,
+      readReplacement: (_) async => proof ? [] : null,
+      readKubernetesImages: () async {
+        final inventory = await kubernetes.readImageReferences();
+        afterKubeRead?.call();
+        return inventory;
+      },
+    );
+    expect(
+      (await reclaim([a], proof: false)).single['reason'],
+      'replacementUnverified',
+    );
+    expect(runtime.deletedImages, isEmpty);
+    final stopped = snapshotPayload(
+      id: 'stopped',
+      image: 'first-same:latest',
+      status: 'stopped',
+    );
+    (stopped['configuration'] as Map)['docker'] = {
+      'Id': 'e' * 64,
+      'Image': 'sha256:${'3' * 64}',
+    };
+    runtime.containers.add(stopped);
+    expect((await reclaim([b])).single['reason'], 'containerReference');
+    runtime.containers.clear();
+    kube.oldPod = true;
+    kube.podImageId = 'sha256:${'3' * 64}';
+    expect((await reclaim([b])).single['reason'], 'kubernetesPodImageId');
+    kube.oldPod = false;
+    await projects.setImageHistoryGlobalEnabled(false);
+    expect((await reclaim([a])).single['reason'], 'imageHistoryDisabled');
+    expect(runtime.deletedImages, isEmpty);
+    await projects.setImageHistoryGlobalEnabled(true);
+    final drifted = await reclaim(
+      [b],
+      afterKubeRead: () {
+        addImage(runtime, 'new-alias:latest', imageId: 'sha256:${'3' * 64}');
+      },
+    );
+    expect(drifted.single['reason'], 'identityChanged');
+    runtime.images.removeWhere((row) => row['reference'] == 'new-alias:latest');
+    runtime.imageInspectResponses.remove('new-alias:latest');
+    final originalTag = runtime.imageInspectResponses['first-old:latest'];
+    var checks = 0;
+    runtime.onImageInspect = (reference) {
+      if (reference == 'first-new:latest' && ++checks == 2) {
+        runtime.imageInspectResponses['first-old:latest'] =
+            runtime.imageInspectResponses['first-new:latest']!;
+      }
+    };
+    expect((await reclaim([a])).single['reason'], 'identityChanged');
+    runtime.onImageInspect = null;
+    runtime.imageInspectResponses['first-old:latest'] = originalTag!;
+    expect(runtime.deletedImages, isEmpty);
+    final help = await call('gcm_help', {
+      'tool': 'project_cleanup_policy_tighten',
+    });
+    expect(jsonEncode(help), contains('disableImageHistory'));
+    final crossDirectory = await gcm('project_cleanup_execute', {
+      'path': [first, second],
+      'planId': 'unknown',
+      'approved': [oldTag, oldOther],
+    });
+    expect(crossDirectory['isError'], isTrue);
+    final submitted = Completer<void>();
+    final release = Completer<void>();
+    runtime.afterImageDelete = (reference) async {
+      if (reference == 'first-old:latest') {
+        submitted.complete();
+        await release.future;
+        runtime.imageInspectFailures['sha256:${'1' * 64}'] =
+            'connection invalid';
+      }
+    };
+    final inFlight = reclaim([a, b, c]);
+    try {
+      await submitted.future.timeout(const Duration(seconds: 5));
+      final revoked = await gcm('project_cleanup_policy_tighten', {
+        'path': first,
+        'action': 'disableImageHistory',
+      });
+      expect(
+        revoked['structuredContent'],
+        containsPair('imageHistoryEnabled', false),
+      );
+      final preview = await gcm('project_cleanup_plan', {
+        'path': first,
+        'mode': 'history',
+      });
+      expect(
+        jsonEncode(preview['structuredContent']),
+        contains('imageHistoryDisabled'),
+      );
+      final denied = await gcm('project_cleanup_policy_tighten', {
+        'path': first,
+        'action': 'enableImageHistory',
+      });
+      expect(denied['isError'], isTrue);
+      final selection = await projects.readDirectoryCleanupPolicy(first);
+      await projects.setDirectoryImageHistoryEnabled(selection, true);
+    } finally {
+      release.complete();
+    }
+    final results = await inFlight;
+    expect(results.map((result) => result['path']), [first, first, second]);
+    expect(results.map((result) => result['result']), [
+      'pending',
+      'retained',
+      'deleted',
+    ]);
+    expect(results[1]['reason'], GcmErrorCode.permissionDenied.wireName);
+    expect(runtime.deletedImages, ['first-old:latest', 'sha256:${'5' * 64}']);
+    runtime.imageInspectFailures.clear();
+    expect((await reclaim([a], proof: false)).single['result'], 'tagRemoved');
+    runtime.afterImageDelete = (reference) async {
+      runtime.imageInspectFailures[reference] = 'connection invalid';
+    };
+    expect((await reclaim([b])).single['result'], 'pending');
+    runtime.imageInspectFailures.clear();
+    await projects.setImageHistoryGlobalEnabled(false);
+    expect((await reclaim([b], proof: false)).single['result'], 'deleted');
+    expect(runtime.deletedImages, [
+      'first-old:latest',
+      'sha256:${'5' * 64}',
+      'sha256:${'3' * 64}',
+    ]);
+    expect(
+      (await imageService.inspect('first-same:latest')).digest,
+      'sha256:${'4' * 64}',
+    );
+    expect(
+      (await imageService.inspect('shared:latest')).digest,
+      'sha256:${'1' * 64}',
+    );
+    final pendingAudit = await gcm('image_delete_audit', {
+      'project': first,
+      'result': 'pending',
+    });
+    expect((pendingAudit['structuredContent'] as Map)['entries'], isEmpty);
+    final audit = await gcm('image_delete_audit', {
+      'project': first,
+      'result': 'tagRemoved',
+    });
+    expect((audit['structuredContent'] as Map)['entries'], [
+      allOf(
+        containsPair('source', 'automaticHistory'),
+        containsPair('reason', 'verifiedReplacement'),
+      ),
+    ]);
+  });
 
   test('initialize 握手成功并声明 tools 能力', () async {
     final (sessionId, protocolVersion) = await initialize();
@@ -1479,6 +1741,28 @@ class _DockerIdentityBridge extends FakeContainerBridge {
   final deniedDeletes = <String>{};
   final pendingDeletes = <String>{};
   Future<void> Function(String)? afterDelete;
+  Future<void> Function(String)? afterImageDelete;
+  void Function(String)? onImageInspect;
+
+  @override
+  Future<Map<String, Object?>> imageInspect(String reference) {
+    onImageInspect?.call(reference);
+    return super.imageInspect(reference);
+  }
+
+  @override
+  Future<void> imageDelete(String reference) async {
+    await super.imageDelete(reference);
+    if (reference.startsWith('sha256:')) {
+      images.removeWhere((image) => image['digest'] == reference);
+      imageInspectResponses.removeWhere(
+        (_, image) => image['digest'] == reference,
+      );
+    } else {
+      imageInspectResponses.remove(reference);
+    }
+    await afterImageDelete?.call(reference);
+  }
 
   String _nativeName(String id) {
     for (final row in containers) {
