@@ -30,6 +30,7 @@ class RetainedCleanupRecord {
     this.directoryIdentity,
     this.engineId,
     this.workspaceKind,
+    this.kubernetesTarget,
   });
 
   final String planId;
@@ -42,6 +43,7 @@ class RetainedCleanupRecord {
   final String? directoryIdentity;
   final String? engineId;
   final String? workspaceKind;
+  final Map<String, Object?>? kubernetesTarget;
 
   Map<String, Object?> toJson() => {
     'planId': planId,
@@ -53,6 +55,7 @@ class RetainedCleanupRecord {
     'status': outcome.status.name,
     'reason': outcome.reason,
     'workspaceKind': ?workspaceKind,
+    'kubernetes': ?kubernetesTarget,
   };
 
   static RetainedCleanupRecord fromJson(Object? raw) {
@@ -83,6 +86,9 @@ class RetainedCleanupRecord {
         directoryIdentity: (raw as Map)['directoryIdentity'] as String?,
         engineId: raw['engineId'] as String?,
         workspaceKind: raw['workspaceKind'] as String?,
+        kubernetesTarget: raw['kubernetes'] == null
+            ? null
+            : Map<String, Object?>.from(raw['kubernetes'] as Map),
       );
     }
     throw const FormatException('Invalid retained cleanup record');
@@ -96,6 +102,26 @@ class RetainedCleanupRecord {
               RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*$').hasMatch(reference),
         'image' =>
           RegExp(r'^sha256:[0-9a-f]{64}$').hasMatch(id) && reference.isNotEmpty,
+        'kubernetes' => switch (raw['kubernetes']) {
+          {
+            'identity': final String uid,
+            'reference': final String name,
+            'kind': final String kind,
+            'targetId': final String target,
+            'namespace': final String namespace,
+            'namespaceUid': final String namespaceUid,
+            'children': List<Object?> _,
+          } =>
+            kind.isNotEmpty &&
+                uid.isNotEmpty &&
+                id == 'kubernetes:$uid' &&
+                name.isNotEmpty &&
+                name == reference &&
+                target.isNotEmpty &&
+                namespace.isNotEmpty &&
+                namespaceUid.isNotEmpty,
+          _ => false,
+        },
         _ => false,
       };
 }

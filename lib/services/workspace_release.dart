@@ -42,22 +42,35 @@ extension WorkspaceRelease on ProjectCleanup {
     DirectoryRegistry registry,
     String path,
     String? project, {
-    Future<KubernetesImageReferences> Function()? readKubernetesImages,
+    KubernetesService? kubernetes,
   }) => _serial(() async {
     final identity = await registry.directoryIdentity(path);
     final engine = await _containers.readEngineId();
     final assessment = await _assessWorkspace(
       registry,
       path,
-      readKubernetesImages: readKubernetesImages,
+      readKubernetesImages: kubernetes?.readImageReferences,
     );
+    final kube = await kubernetes?.assessKubernetesWorkspaceRelease(path);
+    if (kube != null) {
+      assessment.retained.addAll(kube.retained);
+      assessment.unavailable.addAll(kube.unavailable);
+    }
+    final dockerReady =
+        engine != null && await _containers.readEngineId() == engine;
+    if (!dockerReady) assessment.candidates.clear();
+    if (kube != null) {
+      for (final row in kube.candidates) {
+        final resource = _Resource(row);
+        assessment.candidates[resource.id] = resource;
+      }
+    }
     final expiresAt = _clock().add(const Duration(minutes: 30));
     _plans.removeWhere((_, plan) => !_clock().isBefore(plan.expiresAt));
     final canApprove =
         identity != null &&
-        engine != null &&
-        await registry.directoryIdentity(path) == identity &&
-        await _containers.readEngineId() == engine;
+        (dockerReady || assessment.candidates.isNotEmpty) &&
+        await registry.directoryIdentity(path) == identity;
     final planId = canApprove ? ProjectCleanup._token() : null;
     if (planId != null) {
       _plans[planId] = _CleanupPlan(
@@ -67,8 +80,9 @@ extension WorkspaceRelease on ProjectCleanup {
         assessment.candidates,
         requestedPath: path,
         directoryIdentity: identity,
-        workspaceEngineId: engine,
-        workspaceKubernetesImages: readKubernetesImages,
+        workspaceRelease: true,
+        workspaceEngineId: dockerReady ? engine : null,
+        workspaceKubernetes: kubernetes,
       );
     }
     return {
@@ -80,14 +94,15 @@ extension WorkspaceRelease on ProjectCleanup {
       if (planId != null) 'expiresAt': expiresAt.toUtc().toIso8601String(),
       'candidates': [
         if (canApprove)
-          for (final row in assessment.candidates.values) row.data,
+          for (final row in assessment.candidates.values)
+            _workspaceCandidateForDisplay(row.data),
       ],
       'retained': assessment.retained,
       'unavailable': assessment.unavailable,
     };
   });
 
-  Future<T> withWorkspaceComposeLocks<T>(
+  Future<T> withWorkspaceReleaseLocks<T>(
     DirectoryRegistry registry,
     String planId,
     List<String> approved,
@@ -101,10 +116,35 @@ extension WorkspaceRelease on ProjectCleanup {
               case final String project)
             project,
     }.toList()..sort();
-    // Compose up can record image history while holding this lock.
-    // Acquire Compose locks before entering the cleanup queue.
+    final namespaces =
+        {
+          if (plan?.workspaceRelease == true)
+            for (final id in approved)
+              if (plan!.candidates[id]?.data case {
+                'engine': 'kubernetes',
+                'targetId': final String target,
+                'namespace': final String namespace,
+              })
+                (target, namespace),
+        }.toList()..sort((a, b) {
+          final target = a.$1.compareTo(b.$1);
+          return target == 0 ? a.$2.compareTo(b.$2) : target;
+        });
+    // Both launch paths can record image history while holding their locks.
+    // Acquire runtime locks before entering the cleanup queue.
+    Future<T> acquireNamespaces(int index) {
+      if (index == namespaces.length) return action();
+      final (target, namespace) = namespaces[index];
+      return registry.withKubernetesNamespaceLock(
+        target,
+        namespace,
+        () => acquireNamespaces(index + 1),
+        onlyIfIdle: true,
+      );
+    }
+
     Future<T> acquire(int index) => index == projects.length
-        ? action()
+        ? acquireNamespaces(0)
         : registry.withComposeProjectLock(
             projects[index],
             () => acquire(index + 1),
@@ -331,6 +371,20 @@ extension WorkspaceRelease on ProjectCleanup {
       remaining.remove(id);
       final row = plan.candidates[id]!;
       final running = row.data['action'] == 'stopAndRemoveContainer';
+      final kubernetesTarget = row.data['engine'] == 'kubernetes'
+          ? {
+              for (final key in const [
+                'targetId',
+                'namespace',
+                'namespaceUid',
+                'kind',
+                'reference',
+                'identity',
+                'children',
+              ])
+                key: row.data[key],
+            }
+          : null;
       try {
         Future<RetainedCleanupOutcome>
         execute() => registry.reclaimRetainedContainer(
@@ -341,7 +395,8 @@ extension WorkspaceRelease on ProjectCleanup {
           source: source,
           time: _clock(),
           expectedDirectoryIdentity: plan.directoryIdentity!,
-          workspaceKind: row.kind,
+          workspaceKind: kubernetesTarget == null ? row.kind : 'kubernetes',
+          kubernetesTarget: kubernetesTarget,
           reclaim: (_, _, beforeDelete) async {
             if (row
                 .links('dependsOn')
@@ -350,8 +405,29 @@ extension WorkspaceRelease on ProjectCleanup {
                 )) {
               return (
                 status: RetainedCleanupStatus.skipped,
-                reason: 'dependentContainer',
+                reason: kubernetesTarget == null
+                    ? 'dependentContainer'
+                    : 'dependentKubernetesObject',
               );
+            }
+            if (kubernetesTarget != null) {
+              if (!_clock().isBefore(plan.expiresAt)) {
+                return (
+                  status: RetainedCleanupStatus.skipped,
+                  reason: 'planExpired',
+                );
+              }
+              bool approvalCurrent() => _clock().isBefore(plan.expiresAt);
+              return plan.workspaceKubernetes!
+                  .executeKubernetesWorkspaceRelease(path, row.data, () async {
+                    if (!approvalCurrent()) {
+                      throw const GcmException(
+                        GcmErrorCode.conflict,
+                        '释放计划已过期。',
+                      );
+                    }
+                    await beforeDelete();
+                  }, approvalCurrent: approvalCurrent);
             }
             if (row.kind != 'container') {
               return _executeWorkspaceDependency(
@@ -448,6 +524,7 @@ extension WorkspaceRelease on ProjectCleanup {
                   ? () async => drained = await _readWorkspaceDrain(
                       current,
                       initiate: true,
+                      beforePost: () => _clock().isBefore(plan.expiresAt),
                     )
                   : null,
               verifyEngine: () async =>
@@ -517,11 +594,14 @@ extension WorkspaceRelease on ProjectCleanup {
   }
 
   int _phase(_Resource row) => switch (row.kind) {
-    'container' => 0,
-    'network' => 1,
+    'container' || 'Deployment' || 'StatefulSet' => 0,
+    'network' || 'Service' || 'NetworkPolicy' || 'ConfigMap' => 1,
     _ => 2,
   };
 }
+
+Map<String, Object?> _workspaceCandidateForDisplay(Map<String, Object?> row) =>
+    row.containsKey('drainUrl') ? ({...row}..remove('drainUrl')) : row;
 
 bool _isWorkspaceId(String? value) =>
     value != null && RegExp(r'^[0-9a-f]{64}$').hasMatch(value);
@@ -590,80 +670,21 @@ bool _workspaceHasExec(Object? raw) =>
     (raw['ExecIDs'] != null &&
         (raw['ExecIDs'] is! List || (raw['ExecIDs'] as List).isNotEmpty));
 
-Uri? _workspaceDrainUri(ContainerSnapshotInfo target) {
-  final url = target.labels[_workspaceDrainUrl];
-  final uri = url == null ? null : Uri.tryParse(url);
-  return uri != null &&
-          uri.scheme == 'http' &&
-          uri.host == '127.0.0.1' &&
-          uri.hasPort &&
-          uri.userInfo.isEmpty &&
-          !uri.hasFragment &&
-          !uri.hasQuery
-      ? uri
-      : null;
-}
-
 Future<bool> _readWorkspaceDrain(
   ContainerSnapshotInfo target, {
   bool initiate = false,
   bool requireDrained = false,
+  bool Function()? beforePost,
 }) async {
-  final uri = _workspaceDrainUri(target);
-  if (uri == null) return false;
-  final client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 2)
-    ..findProxy = (_) => 'DIRECT';
-  try {
-    Future<Map?> read([bool post = false]) async {
-      final request = await client.openUrl(post ? 'POST' : 'GET', uri);
-      request.followRedirects = false;
-      request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
-      if (post) {
-        request.headers.contentType = ContentType.json;
-        request.write(
-          jsonEncode({
-            'action': 'drainForRelease',
-            'containerId': target.dockerId,
-          }),
-        );
-      }
-      final response = await request.close();
-      if (response.statusCode != HttpStatus.ok) return null;
-      final data = <int>[];
-      await for (final chunk in response) {
-        if (data.length + chunk.length > 8192) return null;
-        data.addAll(chunk);
-      }
-      final payload = jsonDecode(utf8.decode(data));
-      final proof = payload is Map ? payload['workspaceRelease'] : null;
-      return proof is Map &&
-              proof['containerId'] == target.dockerId &&
-              proof['exclusive'] == true
-          ? proof
-          : null;
-    }
-
-    return await (() async {
-      var proof = await read();
-      if (proof == null) return false;
-      bool drained(Map? proof) =>
-          proof?['admissionClosed'] == true && proof?['inFlight'] == 0;
-      if (drained(proof)) return true;
-      if (requireDrained) return false;
-      if (!initiate) return proof['canDrain'] == true;
-      if (proof['canDrain'] != true || await read(true) == null) return false;
-      for (var attempt = 0; attempt < 20; attempt++) {
-        proof = await read();
-        if (proof == null) return false;
-        if (drained(proof)) return true;
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-      }
-      return false;
-    })().timeout(const Duration(seconds: 6));
-  } on Object {
-    return false;
-  } finally {
-    client.close(force: true);
-  }
+  final uri = workspaceDrainUri(target.labels[_workspaceDrainUrl]);
+  final id = target.dockerId;
+  return uri != null &&
+      id != null &&
+      await readWorkspaceDrain(
+        uri,
+        {'containerId': id},
+        initiate: initiate,
+        requireDrained: requireDrained,
+        beforePost: beforePost,
+      );
 }

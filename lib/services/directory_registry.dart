@@ -271,6 +271,55 @@ class RetainedContainer {
 final _taskNamePattern = RegExp(r'^gcm-task-[0-9a-f]{32}$');
 const composeTaskLabel = 'io.ghostcontainermanager.compose.task';
 
+class KubernetesServiceOwnership {
+  const KubernetesServiceOwnership({
+    required this.targetId,
+    required this.namespaceUid,
+    required this.kind,
+    required this.name,
+    required this.uid,
+    required this.files,
+  });
+  final String targetId, namespaceUid, kind, name, uid;
+  final List<String> files;
+
+  Map<String, Object> toJson() => {
+    'targetId': targetId,
+    'namespaceUid': namespaceUid,
+    'kind': kind,
+    'name': name,
+    'uid': uid,
+    'files': files,
+  };
+  factory KubernetesServiceOwnership.fromJson(Object? value) {
+    if (value is! Map<String, dynamic> ||
+        value.length != 6 ||
+        [
+          'targetId',
+          'namespaceUid',
+          'kind',
+          'name',
+          'uid',
+        ].any((k) => value[k] is! String || (value[k] as String).isEmpty) ||
+        !['Deployment', 'Service'].contains(value['kind']) ||
+        value['files'] is! List ||
+        (value['files'] as List).isEmpty ||
+        (value['files'] as List).any(
+          (v) => v is! String || !v.startsWith('/'),
+        )) {
+      throw const FormatException('Invalid Kubernetes service ownership');
+    }
+    return KubernetesServiceOwnership(
+      targetId: value['targetId'] as String,
+      namespaceUid: value['namespaceUid'] as String,
+      kind: value['kind'] as String,
+      name: value['name'] as String,
+      uid: value['uid'] as String,
+      files: List<String>.unmodifiable(value['files'] as List),
+    );
+  }
+}
+
 class _RegistryData {
   _RegistryData(
     this.entries,
@@ -284,8 +333,10 @@ class _RegistryData {
     this.cleanupPolicies,
     this.retainedCleanup, {
     Map<String, ComposeProjectInput>? composeSources,
+    List<KubernetesServiceOwnership>? kubernetesServices,
     this.imageHistoryRevision = 0,
-  }) : composeSources = composeSources ?? {};
+  }) : composeSources = composeSources ?? {},
+       kubernetesServices = kubernetesServices ?? [];
   final Map<String, List<String>> entries;
   final Map<String, CreationIntent> intents;
   final Map<String, RetainedContainer> retained;
@@ -298,6 +349,7 @@ class _RegistryData {
   final Map<String, _StoredCleanupPolicy> cleanupPolicies;
   final Map<String, RetainedCleanupRecord> retainedCleanup;
   final Map<String, ComposeProjectInput> composeSources;
+  final List<KubernetesServiceOwnership> kubernetesServices;
   int imageHistoryRevision;
 
   int get _version {
@@ -314,6 +366,10 @@ class _RegistryData {
       'version': version,
       'entries': entries,
       'intents': intents.map((key, value) => MapEntry(key, value.toJson())),
+      if (kubernetesServices.isNotEmpty)
+        'kubernetesServices': kubernetesServices
+            .map((v) => v.toJson())
+            .toList(),
       if (version >= 2)
         'retained': retained.map((key, value) => MapEntry(key, value.toJson())),
       if (version >= 3) 'kubernetes': kubernetes,
@@ -483,8 +539,16 @@ class DirectoryRegistry {
     final cleanupPolicies = <String, _StoredCleanupPolicy>{};
     final retainedCleanup = <String, RetainedCleanupRecord>{};
     final composeSources = <String, ComposeProjectInput>{};
+    final kubernetesServices = <KubernetesServiceOwnership>[];
     var imageHistoryRevision = 0;
     if (data.containsKey('version')) {
+      if (data.containsKey('kubernetesServices')) {
+        final raw = data.remove('kubernetesServices');
+        if (raw is! List) {
+          throw const FormatException('Invalid Kubernetes service ownerships');
+        }
+        kubernetesServices.addAll(raw.map(KubernetesServiceOwnership.fromJson));
+      }
       if (data.containsKey('composeSources')) {
         final raw = data.remove('composeSources');
         if (raw is! Map<String, dynamic>) {
@@ -691,6 +755,7 @@ class DirectoryRegistry {
       cleanupPolicies,
       retainedCleanup,
       composeSources: composeSources,
+      kubernetesServices: kubernetesServices,
       imageHistoryRevision: imageHistoryRevision,
     );
   }
@@ -919,11 +984,29 @@ class DirectoryRegistry {
   Future<T> withKubernetesNamespaceLock<T>(
     String targetId,
     String namespace,
-    Future<T> Function() action,
-  ) {
-    final key = sha256.convert(utf8.encode(jsonEncode([targetId, namespace])));
-    return _locked('.kubernetes-$key.lock', action);
+    Future<T> Function() action, {
+    bool onlyIfIdle = false,
+  }) {
+    return _locked(
+      _kubernetesLockSuffix(targetId, namespace),
+      action,
+      onlyIfIdle: onlyIfIdle,
+    );
   }
+
+  static String _kubernetesLockSuffix(String targetId, String namespace) {
+    final key = sha256.convert(utf8.encode(jsonEncode([targetId, namespace])));
+    return '.kubernetes-$key.lock';
+  }
+
+  Future<bool> kubernetesNamespaceBusy(
+    String targetId,
+    String namespace,
+  ) async =>
+      await storage.parent.exists() &&
+      _locks.containsKey(
+        await _lockKey(_kubernetesLockSuffix(targetId, namespace)),
+      );
 
   Future<String?> kubernetesNamespaceOwner(String targetId, String uid) async {
     final data = await _read();
@@ -1222,6 +1305,58 @@ class DirectoryRegistry {
     });
   }
 
+  Future<List<KubernetesServiceOwnership>> kubernetesServiceOwnerships(
+    String directory,
+  ) async {
+    final data = await _read();
+    final canonical = await canonicalPath(directory);
+    final current = await directoryIdentity(canonical);
+    return List.unmodifiable(
+      data.kubernetesServices.where(
+        (record) =>
+            data.kubernetes[record.targetId]?[record.namespaceUid] ==
+                canonical &&
+            _matchesIdentity(
+              data,
+              _namespaceKey(record.targetId, record.namespaceUid),
+              current,
+            ),
+      ),
+    );
+  }
+
+  Future<void> registerKubernetesServiceOwnership(
+    String directory,
+    KubernetesServiceOwnership record,
+  ) async {
+    KubernetesServiceOwnership.fromJson(record.toJson());
+    await _locked('.lock', () async {
+      final data = await _read();
+      final current = await directoryIdentity(directory);
+      if (data.kubernetes[record.targetId]?[record.namespaceUid] != directory ||
+          !_matchesIdentity(
+            data,
+            _namespaceKey(record.targetId, record.namespaceUid),
+            current,
+          )) {
+        throw const GcmException(GcmErrorCode.conflict, 'Kubernetes 归属身份已变更。');
+      }
+      final matches = data.kubernetesServices.where(
+        (v) =>
+            v.targetId == record.targetId &&
+            v.namespaceUid == record.namespaceUid &&
+            v.kind == record.kind &&
+            v.name == record.name &&
+            v.uid == record.uid,
+      );
+      if (matches.isNotEmpty) {
+        return;
+      }
+      data.kubernetesServices.add(record);
+      await _write(data);
+    });
+  }
+
   /// Registers a full Docker container ID using the ownership-aware encoding.
   Future<void> registerContainer(String path, String containerId) {
     return registerContainers(path, [containerId]);
@@ -1363,6 +1498,8 @@ class DirectoryRegistry {
         record.path != original.path ||
         record.reference != original.reference ||
         record.workspaceKind != original.workspaceKind ||
+        jsonEncode(record.kubernetesTarget) !=
+            jsonEncode(original.kubernetesTarget) ||
         record.directoryIdentity != identity ||
         record.engineId != original.engineId ||
         (resourceKey != null &&
@@ -1391,6 +1528,7 @@ class DirectoryRegistry {
       directoryIdentity: identity,
       engineId: record.engineId,
       workspaceKind: record.workspaceKind,
+      kubernetesTarget: record.kubernetesTarget,
       outcome: (
         status: RetainedCleanupStatus.alreadyAbsent,
         reason: 'absenceVerified',
@@ -1420,6 +1558,7 @@ class DirectoryRegistry {
     String? originalPlanId,
     DirectoryCleanupPolicy? batchPolicy,
     String? workspaceKind,
+    Map<String, Object?>? kubernetesTarget,
     required Future<RetainedCleanupOutcome> Function(
       RetainedContainer?,
       Iterable<RetainedContainer>,
@@ -1447,6 +1586,7 @@ class DirectoryRegistry {
           directoryIdentity: expectedDirectoryIdentity,
           engineId: submittedEngineId,
           workspaceKind: workspaceKind,
+          kubernetesTarget: kubernetesTarget,
         );
         return _write(data);
       }
@@ -1511,7 +1651,7 @@ class DirectoryRegistry {
           submittedEngineId = engineId;
           await record((
             status: RetainedCleanupStatus.submitted,
-            reason: 'eligible',
+            reason: kubernetesTarget == null ? 'eligible' : 'releasePrepared',
           ));
         });
       } on Object catch (error) {
@@ -1539,6 +1679,7 @@ class DirectoryRegistry {
   static String? _cleanupRegistration(String id, String? kind) =>
       switch (kind) {
         'image' => null,
+        'kubernetes' => null,
         'network' => 'compose-network:$id',
         _ => 'container:$id',
       };

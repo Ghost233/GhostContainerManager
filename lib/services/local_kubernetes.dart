@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import 'errors.dart';
 import 'kubernetes_service.dart';
 
@@ -330,12 +332,37 @@ class LocalKubernetes {
   }
 }
 
+/// Constructs the constrained native request without performing any I/O.
+@visibleForTesting
+Map<String, dynamic> kubernetesReleaseDeleteOptions(
+  String path,
+  String uid,
+  String resourceVersion,
+) {
+  final validPath = RegExp(
+    r'^/(?:apis/apps/v1/namespaces/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/deployments|api/v1/namespaces/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/services)/[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$',
+  ).hasMatch(path);
+  if (!validPath || uid.isEmpty || resourceVersion.isEmpty) {
+    throw const GcmException(
+      GcmErrorCode.invalidArgument,
+      'Kubernetes 释放目标或前置条件无效。',
+    );
+  }
+  return {
+    'apiVersion': 'v1',
+    'kind': 'DeleteOptions',
+    'propagationPolicy': 'Foreground',
+    'preconditions': {'uid': uid, 'resourceVersion': resourceVersion},
+  };
+}
+
 class _LocalSession
     implements
         KubernetesWriteSession,
         KubernetesPreviewSession,
         KubernetesLogSession,
-        KubernetesTestStopSession {
+        KubernetesTestStopSession,
+        KubernetesReleaseDeleteSession {
   _LocalSession(this._client, this.target, this.defaultNamespace);
   final HttpClient _client;
   @override
@@ -387,6 +414,19 @@ class _LocalSession
       'propagationPolicy': 'Orphan',
       'preconditions': {'uid': uid, 'resourceVersion': ?resourceVersion},
     });
+  }
+
+  @override
+  Future<void> deleteReleaseObject(
+    String path,
+    String uid,
+    String resourceVersion,
+  ) async {
+    await _write(
+      'DELETE',
+      path,
+      kubernetesReleaseDeleteOptions(path, uid, resourceVersion),
+    );
   }
 
   @override

@@ -42,6 +42,7 @@ extension _ProjectStartupInventory on ProjectService {
         final kind = switch (row.workspaceKind) {
           'image' => 'imageDeletion',
           'network' => 'networkDeletion',
+          'kubernetes' => 'kubernetesDeletion',
           _ => 'containerDeletion',
         };
         await collect(kind, () async {
@@ -50,6 +51,7 @@ extension _ProjectStartupInventory on ProjectService {
             row,
             readInventory: readRuntime,
             readEngineId: readEngineId,
+            kubernetes: kubernetes,
           );
           records.add({...observed, 'kind': kind});
         });

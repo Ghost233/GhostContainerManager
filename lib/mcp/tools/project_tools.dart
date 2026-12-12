@@ -337,7 +337,10 @@ void registerProjectTools(
       final page = listPageSlice(records, limit: limit, offset: offset);
       final observed = [
         for (final record in page)
-          await projectService.observeRetainedCleanupRecord(record),
+          await projectService.observeRetainedCleanupRecord(
+            record,
+            kubernetes: kubernetes,
+          ),
       ];
       return (
         data: {
@@ -359,6 +362,7 @@ void registerProjectTools(
       final result = await projectService.recheckRetainedCleanup(
         path: args['path'] as String,
         planId: args['planId'] as String,
+        kubernetes: kubernetes,
       );
       return (
         data: result,

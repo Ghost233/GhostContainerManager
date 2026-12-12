@@ -7,7 +7,9 @@ import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/services/compose_project_input.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
+import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import 'package:ghost_container_manager/services/project_cleanup.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 
@@ -167,6 +169,30 @@ void main() {
     expect(result['skipped'], [containsPair('reason', 'engineChanged')]);
     expect(bridge.stopCalls, 0);
     expect(bridge.deleteCalls, 0);
+  });
+
+  test('workspace approval reports Kubernetes inventory failure and preserves Docker approval', () async {
+    await create();
+    await registry.registerKubernetesNamespace(
+      path,
+      'fixture',
+      'namespace-uid',
+    );
+    final kubernetes = KubernetesService(
+      open: () async => throw const GcmException(
+        GcmErrorCode.runtimeUnavailable,
+        'Kubernetes inventory unavailable',
+      ),
+      directoryRegistry: registry,
+    );
+    final plan = await service.planWorkspaceRelease(
+      path: path,
+      kubernetes: kubernetes,
+    );
+    expect(plan['unavailable'], contains(containsPair('engine', 'kubernetes')));
+    expect(plan['candidates'], contains(containsPair('id', id)));
+    expect(bridge.deleteCalls, 0);
+    expect((await execute(plan))['deleted'], [id]);
   });
 }
 

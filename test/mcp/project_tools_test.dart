@@ -465,6 +465,7 @@ class _FakeProjectService implements ProjectService {
   Future<Map<String, Object?>> recheckRetainedCleanup({
     required String path,
     required String planId,
+    KubernetesService? kubernetes,
   }) => throw UnsupportedError('Not used');
 
   @override
@@ -479,8 +480,9 @@ class _FakeProjectService implements ProjectService {
 
   @override
   Future<Map<String, Object?>> observeRetainedCleanupRecord(
-    RetainedCleanupRecord record,
-  ) => throw UnsupportedError('Not used');
+    RetainedCleanupRecord record, {
+    KubernetesService? kubernetes,
+  }) => throw UnsupportedError('Not used');
 
   @override
   Future<DirectoryCleanupPolicy> readDirectoryCleanupPolicy(String path) =>

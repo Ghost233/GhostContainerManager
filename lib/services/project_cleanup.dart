@@ -19,8 +19,14 @@ import 'errors.dart';
 import 'image_deletion_audit.dart';
 import 'image_models.dart';
 import 'image_service.dart';
-import 'kubernetes_service.dart' show KubernetesImageReferences;
+import 'kubernetes_service.dart'
+    show
+        KubernetesImageReferenceInventory,
+        KubernetesImageReferences,
+        KubernetesService,
+        KubernetesWorkspaceRelease;
 import 'system_parser.dart';
+import 'workspace_drain.dart';
 
 part 'directory_cleanup_preview.dart';
 part 'project_image_history.dart';
@@ -65,11 +71,13 @@ class _CleanupPlan {
     required this.directoryIdentity,
     this.originalPlanId,
     this.batchPolicy,
+    this.workspaceRelease = false,
     this.workspaceEngineId,
-    this.workspaceKubernetesImages,
+    this.workspaceKubernetes,
   });
+  final bool workspaceRelease;
   final String? workspaceEngineId;
-  final Future<KubernetesImageReferences> Function()? workspaceKubernetesImages;
+  final KubernetesService? workspaceKubernetes;
   final String? originalPlanId;
   final DirectoryCleanupPolicy? batchPolicy;
   final String? requestedPath;
@@ -514,9 +522,23 @@ class ProjectCleanup {
     RetainedCleanupRecord record, {
     bool includeProgress = false,
     Future<List<ContainerSnapshotInfo>> Function()? readInventory,
+    KubernetesService? kubernetes,
   }) async {
     final data = record.toJson();
     if (!record.outcome.status.needsReadback) return data;
+    if (record.kubernetesTarget case final target?) {
+      final observed = await kubernetes?.observeKubernetesWorkspaceRelease(
+        target,
+      );
+      return {
+        ...data,
+        ...?observed,
+        if (observed == null) ...{
+          'observation': 'unavailable',
+          'progress': 'unavailable',
+        },
+      };
+    }
     try {
       if (record.workspaceKind != null) {
         final engine = record.engineId;
@@ -573,17 +595,20 @@ class ProjectCleanup {
     RetainedCleanupRecord record, {
     Future<List<ContainerSnapshotInfo>> Function()? readInventory,
     Future<String?> Function()? readEngineId,
+    KubernetesService? kubernetes,
   }) async {
     Future<Map<String, Object?>> observe() => observeRetainedCleanupRecord(
       record,
       includeProgress: true,
       readInventory: readInventory,
+      kubernetes: kubernetes,
     );
     var observation = await observe();
     if (observation['observation'] != 'absent') return observation;
     final engineId = record.engineId;
     String? issue;
-    if (readEngineId != null || engineId != null) {
+    if (record.kubernetesTarget == null &&
+        (readEngineId != null || engineId != null)) {
       issue = dockerEngineIdentityIssue(
         engineId,
         await (readEngineId ?? _containers.readEngineId)(),
@@ -864,7 +889,7 @@ class ProjectCleanup {
       (_, p) =>
           batchPolicy == null &&
           p.batchPolicy == null &&
-          p.workspaceEngineId == null &&
+          !p.workspaceRelease &&
           p.originalPlanId == null &&
           (approvalPath == null
               ? p.project == project && p.path == null
@@ -900,6 +925,7 @@ class ProjectCleanup {
     required String path,
     required DirectoryRegistry registry,
     required String originalPlanId,
+    KubernetesService? kubernetes,
   }) => _serial(() async {
     final history = await registry.retainedCleanupRecords(path);
     final original = history.where((record) => record.planId == originalPlanId);
@@ -919,7 +945,13 @@ class ProjectCleanup {
     final records = <Map<String, Object?>>[];
     for (final record in original) {
       if (record.outcome.status.needsReadback) {
-        records.add(await reconcileRetainedCleanup(registry, record));
+        records.add(
+          await reconcileRetainedCleanup(
+            registry,
+            record,
+            kubernetes: kubernetes,
+          ),
+        );
         continue;
       }
       if (record.outcome.status != RetainedCleanupStatus.failed ||
@@ -1059,7 +1091,7 @@ class ProjectCleanup {
     _validateApproved(plan, approved);
     // Consume before side effects: replay cannot broaden or repeat approval.
     _plans.remove(planId);
-    if (plan.workspaceEngineId != null) {
+    if (plan.workspaceRelease) {
       return _executeWorkspaceRelease(
         plan,
         planId,

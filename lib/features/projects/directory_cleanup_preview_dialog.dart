@@ -215,7 +215,10 @@ class _DirectoryCleanupPreviewDialogState
       final records = await widget.service.retainedCleanupRecords(path);
       final observed = [
         for (final record in records.take(50))
-          await widget.service.observeRetainedCleanupRecord(record),
+          await widget.service.observeRetainedCleanupRecord(
+            record,
+            kubernetes: widget.kubernetes,
+          ),
       ];
       final imageRecords = await widget.service.imageHistoryRecords(path);
       if (mounted) {
@@ -243,6 +246,7 @@ class _DirectoryCleanupPreviewDialogState
       final report = await widget.service.recheckRetainedCleanup(
         path: path,
         planId: planId,
+        kubernetes: widget.kubernetes,
       );
       if (mounted) setState(() => _recheckReport = report);
     } catch (_) {
@@ -507,6 +511,7 @@ class _DirectoryCleanupPreviewDialogState
                         switch (kind) {
                           'network' => 'B 级网络释放',
                           'image' => 'B 级镜像释放',
+                          'kubernetes' => 'B 级 Kubernetes 对象释放',
                           _ => 'B 级容器释放',
                         },
                       '${record['time']} · ${record['source']}',
@@ -516,6 +521,10 @@ class _DirectoryCleanupPreviewDialogState
                           'absent' => '读回：原生 ID 已不存在',
                           _ => '读回不可用',
                         },
+                      if (record['finalizers']
+                          case final List<Object?> finalizers)
+                        if (finalizers.isNotEmpty)
+                          'Finalizer：${finalizers.join(', ')}',
                     ],
                   },
                 ),

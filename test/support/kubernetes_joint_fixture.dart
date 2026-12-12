@@ -99,6 +99,11 @@ class JointTestCluster implements KubernetesWriteSession {
   ) async {
     writes++;
     final name = body['metadata']['name'] as String;
+    if (path != '/api/v1/namespaces') {
+      final ns = body['metadata']['namespace'] as String;
+      service(ns, '$ns-service');
+      return services[ns]!;
+    }
     namespace(name, '$name-uid');
     return namespaces[name]!;
   }

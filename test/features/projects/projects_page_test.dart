@@ -1161,13 +1161,15 @@ class _CleanupPreviewProjectService implements ProjectService {
 
   @override
   Future<Map<String, Object?>> observeRetainedCleanupRecord(
-    RetainedCleanupRecord record,
-  ) async => record.toJson();
+    RetainedCleanupRecord record, {
+    KubernetesService? kubernetes,
+  }) async => record.toJson();
 
   @override
   Future<Map<String, Object?>> recheckRetainedCleanup({
     required String path,
     required String planId,
+    KubernetesService? kubernetes,
   }) async {
     expect(path, '/workspace');
     expect(planId, 'old-plan');

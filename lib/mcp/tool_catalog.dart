@@ -1839,6 +1839,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
         '传绝对管理目录 path 和 mode（history/workspace/deep）读取只读回收预览。'
         '开工先检查以复用已有环境，结束后在移除工作树前检查，并分别报告业务测试与资源收尾结果。'
         '显式模式默认只读；mode=workspace 且 prepareApproval=true 时签发审批计划。'
+        '工作区计划按原生身份逐项列出符合条件的 Docker 与 Kubernetes 对象，并保留数据卷和命名空间。'
         '如帮助未声明 mode，请报告未检查，禁止回退调用旧计划。'
         '省略 mode 沿用旧客户端范围和 30 分钟审批计划；显式同范围旧计划会替换先前计划。',
     inputSchema: _selectorInput(

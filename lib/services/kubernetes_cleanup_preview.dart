@@ -66,13 +66,15 @@ class _KubernetesCleanupPreview {
     this.registry,
     this.retained,
     this.unavailable,
-    this.unassociated,
-  );
+    this.unassociated, {
+    this.release,
+  });
 
   final DirectoryRegistry registry;
   final List<Map<String, Object?>> retained;
   final List<Map<String, Object?>> unavailable;
   final List<Map<String, Object?>> unassociated;
+  final _KubernetesReleaseInspection? release;
   String? targetId;
 
   void failure(
@@ -252,6 +254,7 @@ class _KubernetesCleanupPreview {
     String? directoryProtection,
   ) async {
     final name = namespace.name;
+    final failures = unavailable.length;
     final namespacePath = '/api/v1/namespaces/$name';
     void report(String kind, String reason) =>
         failure(kind, error: reason, namespace: name, uid: namespace.uid);
@@ -395,6 +398,15 @@ class _KubernetesCleanupPreview {
       groups,
       mode,
       serviceReadiness,
+    );
+    await release?.considerNamespace(
+      session,
+      namespace,
+      objects,
+      runs,
+      groups,
+      directoryProtection ??
+          (unavailable.length == failures ? null : 'inventoryIncomplete'),
     );
   }
 

@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/mcp/mcp_server.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
+import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import 'package:ghost_container_manager/services/local_kubernetes.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
@@ -12,6 +13,49 @@ import 'package:mcp_dart/mcp_dart.dart';
 
 void main() {
   final enabled = Platform.environment['GCM_TEST_LOCAL_KUBERNETES'] == '1';
+  test(
+    'release adapter rejects missing deletion preconditions without writing',
+    () async {
+      final session = await const LocalKubernetes().open();
+      addTearDown(session.close);
+      expect(session, isA<KubernetesReleaseDeleteSession>());
+      final release = session as KubernetesReleaseDeleteSession;
+      for (final path in [
+        '/api/v1/namespaces/default',
+        '/api/v1/namespaces/default/persistentvolumeclaims/data',
+        '/api/v1/namespaces/default/services/service?dryRun=All',
+        '/apis/apps/v1/namespaces/default/statefulsets/data',
+      ]) {
+        await expectLater(
+          release.deleteReleaseObject(path, 'uid', '1'),
+          throwsA(
+            isA<GcmException>().having(
+              (error) => error.code,
+              'code',
+              GcmErrorCode.invalidArgument,
+            ),
+          ),
+        );
+      }
+      for (final (uid, version) in [('', '1'), ('uid', '')]) {
+        await expectLater(
+          release.deleteReleaseObject(
+            '/api/v1/namespaces/default/services/no-such-service',
+            uid,
+            version,
+          ),
+          throwsA(
+            isA<GcmException>().having(
+              (error) => error.code,
+              'code',
+              GcmErrorCode.invalidArgument,
+            ),
+          ),
+        );
+      }
+    },
+    skip: enabled ? false : 'Set GCM_TEST_LOCAL_KUBERNETES=1 to query the verified local runtime.',
+  );
   test(
     'MCP lists verified local namespaces, Pod status and owner references',
     () async {

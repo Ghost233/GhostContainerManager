@@ -200,7 +200,7 @@ extension _WorkspaceImages on ProjectCleanup {
       containers,
       current,
       [],
-      readKubernetesImages: plan.workspaceKubernetesImages,
+      readKubernetesImages: plan.workspaceKubernetes?.readImageReferences,
     );
     final fresh = current[row.id];
     if (fresh == null ||

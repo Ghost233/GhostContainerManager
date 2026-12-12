@@ -1001,8 +1001,9 @@ class ProjectService {
   }
 
   Future<Map<String, Object?>> observeRetainedCleanupRecord(
-    RetainedCleanupRecord record,
-  ) => _cleanup.observeRetainedCleanupRecord(record);
+    RetainedCleanupRecord record, {
+    KubernetesService? kubernetes,
+  }) => _cleanup.observeRetainedCleanupRecord(record, kubernetes: kubernetes);
 
   Future<String> _cleanupHistoryPath(String path) async {
     if (!path.startsWith('/') || path.contains('\x00')) {
@@ -1016,6 +1017,7 @@ class ProjectService {
   Future<Map<String, Object?>> recheckRetainedCleanup({
     required String path,
     required String planId,
+    KubernetesService? kubernetes,
   }) async {
     final canonical = await _cleanupHistoryPath(path);
     final config = File(_join(canonical, 'ghostcontainer.toml'));
@@ -1025,6 +1027,7 @@ class ProjectService {
       path: canonical,
       project: project,
       originalPlanId: planId,
+      kubernetes: kubernetes,
     );
     return project == null ? recheck() : _withProjectLock(project, recheck);
   }
@@ -1078,7 +1081,7 @@ class ProjectService {
       directoryRegistry,
       scope.path,
       scope.project,
-      readKubernetesImages: kubernetes?.readImageReferences,
+      kubernetes: kubernetes,
     );
   }
 
@@ -1140,6 +1143,16 @@ class ProjectService {
         'reason': 'capabilityUnavailable',
         'action': 'retain',
       });
+    } else if (mode == CleanupPreviewMode.workspace && status == 'available') {
+      final observed = await kubernetes.assessKubernetesWorkspaceRelease(
+        canonical,
+      );
+      retained.addAll(observed.retained);
+      unavailable.addAll(observed.unavailable);
+      unassociated.addAll(observed.unassociated);
+      confirmationRequired.addAll([
+        for (final row in observed.candidates) {...row}..remove('drainUrl'),
+      ]);
     } else {
       await appendKubernetesCleanupPreview(
         kubernetes,
@@ -1188,7 +1201,7 @@ class ProjectService {
     if (project == null && path != null) {
       final scope = await _cleanupScope(path);
       Future<Map<String, Object?>> execute() =>
-          _cleanup.withWorkspaceComposeLocks(
+          _cleanup.withWorkspaceReleaseLocks(
             directoryRegistry,
             planId,
             approved,

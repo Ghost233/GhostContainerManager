@@ -12,6 +12,7 @@ import 'kubernetes_test_run.dart';
 import 'project_cleanup.dart'
     show CleanupPreviewMode, ReadImageHistoryReplacement;
 import 'project_service.dart';
+import 'workspace_drain.dart';
 export 'kubernetes_joint_test.dart';
 export 'kubernetes_test_run.dart' show KubernetesTestCleanup;
 
@@ -22,6 +23,7 @@ part 'kubernetes_joint_tests.dart';
 part 'kubernetes_cleanup_preview.dart';
 part 'kubernetes_image_references.dart';
 part 'kubernetes_preview_rollout.dart';
+part 'kubernetes_workspace_release.dart';
 
 enum KubernetesOwnershipKind { workspace, system, public, unassociated }
 
@@ -106,6 +108,15 @@ abstract interface class KubernetesTestStopSession
     String uid,
     String resourceVersion,
     String runId,
+  );
+}
+
+abstract interface class KubernetesReleaseDeleteSession
+    implements KubernetesReadSession {
+  Future<void> deleteReleaseObject(
+    String path,
+    String uid,
+    String resourceVersion,
   );
 }
 
@@ -448,11 +459,31 @@ class KubernetesService {
                 selected.uid,
               ),
             );
-            final resource = _resource(item.kind, name, applied);
+            final resource = _resource(item.kind, name, applied.object);
             if (resource.name != item.name ||
                 (metadata.containsKey('uid') &&
                     resource.uid != metadata['uid'])) {
               throw const FormatException();
+            }
+            if (applied.created) {
+              await _assertWorkspaceNamespace(
+                session,
+                path,
+                name,
+                workspace,
+                selected.uid,
+              );
+              await registry.registerKubernetesServiceOwnership(
+                workspace,
+                KubernetesServiceOwnership(
+                  targetId: session.target.id,
+                  namespaceUid: selected.uid,
+                  kind: item.kind.label,
+                  name: resource.name,
+                  uid: resource.uid,
+                  files: List.unmodifiable(files),
+                ),
+              );
             }
             resources.add(resource);
           }
@@ -474,7 +505,7 @@ class KubernetesService {
     });
   }
 
-  static Future<Map<String, dynamic>> _applyService(
+  static Future<({Map<String, dynamic> object, bool created})> _applyService(
     KubernetesWriteSession session,
     String path,
     Map<String, dynamic> body, {
@@ -483,8 +514,11 @@ class KubernetesService {
     final metadata = _object(body['metadata']);
     final existing = await _getIfPresent(session, path);
     await verifyNamespace();
-    // Use the same server-side apply manager for creation and updates.
-    if (existing == null) return session.apply(path, body);
+    // POST is atomic: a competing creation fails instead of being adopted.
+    if (existing == null) {
+      final collection = path.substring(0, path.lastIndexOf('/'));
+      return (object: await session.post(collection, body), created: true);
+    }
     final recorded = _object(existing['metadata']);
     if (recorded['name'] != metadata['name'] ||
         recorded['namespace'] != metadata['namespace']) {
@@ -496,7 +530,7 @@ class KubernetesService {
     for (var attempt = 0; ; attempt++) {
       metadata['resourceVersion'] = version;
       try {
-        return await session.apply(path, body);
+        return (object: await session.apply(path, body), created: false);
       } on GcmException catch (error) {
         if (error.code != GcmErrorCode.conflict || attempt >= 2) rethrow;
         await verifyNamespace();
