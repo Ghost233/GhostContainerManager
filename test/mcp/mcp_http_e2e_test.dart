@@ -2372,9 +2372,14 @@ void main() {
         ]),
         ['container', 'ls', '--all', '--quiet', '--no-trunc'] =>
           runtime.containers.isEmpty ? '' : containerId,
-        ['container', 'inspect', final String id] => jsonEncode([
-          {'Id': id, 'Mounts': mounts},
-        ]),
+        [
+          'container',
+          'inspect',
+          '--format',
+          '{"Id":{{json .Id}},"Mounts":{{json .Mounts}}}',
+          final String id,
+        ] =>
+          jsonEncode({'Id': id, 'Mounts': mounts}),
         _ => null,
       };
       if (output != null) {

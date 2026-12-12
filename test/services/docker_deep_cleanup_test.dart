@@ -85,6 +85,51 @@ void main() {
     expect(fixture.removals, isEmpty);
   });
 
+  test('an unreferenced volume remains eligible with 211 containers', () async {
+    final fixture = await _Fixture.create();
+    fixture.otherContainers.addAll([
+      for (var i = 1; i <= 211; i++) i.toRadixString(16).padLeft(64, '0'),
+    ]);
+    expect((await fixture.candidate())['reference'], _name);
+  });
+
+  group('an incomplete mount projection cannot approve cleanup', () {
+    final other = 'c' * 64;
+    final first = jsonEncode({'Id': _member, 'Mounts': []});
+    final second = jsonEncode({'Id': other, 'Mounts': []});
+    final cases = {
+      'missing row': first,
+      'duplicate identity': '$first\n$first',
+      'unexpected identity':
+          '$first\n${jsonEncode({'Id': 'd' * 64, 'Mounts': []})}',
+      'missing mount array': '$first\n${jsonEncode({'Id': other})}',
+      'malformed JSON': '$first\n${second.substring(0, second.length - 1)}',
+      'bridge flagged truncation': '$first\n$second',
+    };
+    for (final entry in cases.entries) {
+      test(entry.key, () async {
+        final fixture = await _Fixture.create();
+        fixture.otherContainers.addAll([_member, other]);
+        fixture.inspectOverride = BridgeCommandResult(
+          exitCode: 0,
+          stdout: entry.value,
+          stderr: '',
+          outputMayBeIncomplete: entry.key == 'bridge flagged truncation',
+        );
+        final preview = await fixture.cleanup.assessDockerDeepCleanup(
+          fixture.registry,
+          fixture.path,
+        );
+        expect(preview.candidates, isEmpty);
+        expect(
+          preview.unavailable.single['reason'],
+          'dockerVolumeInventoryIncomplete',
+        );
+        expect(fixture.removals, isEmpty);
+      });
+    }
+  });
+
   test(
     'a new stopped container bind under the volume blocks deletion',
     () async {
@@ -153,6 +198,8 @@ class _Fixture {
   late ProjectCleanup cleanup;
   var present = true;
   final mounts = <Map<String, Object?>>[];
+  final otherContainers = <String>[];
+  BridgeCommandResult? inspectOverride;
   final staticReferences = <String>[];
   final removals = <List<String>>[];
   final volume = <String, Object?>{
@@ -241,24 +288,52 @@ class _Fixture {
   ) => cleanup.executeDockerDeepCleanup(registry, path, candidate, journal);
 
   Future<BridgeCommandResult> run(List<String> command) async {
+    if (command case ['container', 'inspect', '--format', ...]
+        when inspectOverride != null) {
+      return inspectOverride!;
+    }
     final output = switch (command) {
       ['volume', 'ls', '--quiet'] => present ? '$_name\n' : '',
       ['volume', 'inspect', _name] => jsonEncode([volume]),
-      ['container', 'ls', '--all', '--quiet', '--no-trunc'] =>
-        mounts.isEmpty ? '' : '$_member\n',
-      ['container', 'inspect', final String id] when id == _member =>
-        jsonEncode([
-          {
-            'Id': _member,
-            'Mounts': mounts,
-            'State': {'Status': 'exited'},
-          },
+      ['container', 'ls', '--all', '--quiet', '--no-trunc'] => [
+        if (mounts.isNotEmpty) _member,
+        ...otherContainers,
+      ].join('\n'),
+      [
+        'container',
+        'inspect',
+        '--format',
+        '{"Id":{{json .Id}},"Mounts":{{json .Mounts}}}',
+        ...final ids,
+      ] =>
+        ids.map((id) => jsonEncode(_mountProjection(id))).join('\n'),
+      ['container', 'inspect', ...final ids] =>
+        const JsonEncoder.withIndent('    ').convert([
+          for (final id in ids)
+            {
+              ..._mountProjection(id),
+              'State': {'Status': 'exited'},
+              'Config': {
+                'Env': [for (var i = 0; i < 230; i++) 'FIXTURE_$i=value'],
+              },
+            },
         ]),
       ['volume', 'rm', _name] => _remove(command),
       _ => throw StateError('Unexpected command $command'),
     };
-    return BridgeCommandResult(exitCode: 0, stdout: output, stderr: '');
+    final lines = const LineSplitter().convert(output);
+    return BridgeCommandResult(
+      exitCode: 0,
+      stdout: lines.length <= 5000 ? output : lines.take(5000).join('\n'),
+      stderr: '',
+      outputMayBeIncomplete: lines.length > 5000,
+    );
   }
+
+  Map<String, Object?> _mountProjection(String id) => {
+    'Id': id,
+    'Mounts': id == _member ? mounts : [],
+  };
 
   String _remove(List<String> command) {
     removals.add(command);

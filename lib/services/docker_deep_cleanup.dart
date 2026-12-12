@@ -512,15 +512,22 @@ Future<_DockerMountReferences> _dockerVolumeReferences(
   final binds = <String, Set<String>>{};
   for (var start = 0; start < ids.length; start += 100) {
     final batch = ids.skip(start).take(100).toSet();
-    final result = await run(['container', 'inspect', ...batch]);
+    final result = await run([
+      'container',
+      'inspect',
+      '--format',
+      '{"Id":{{json .Id}},"Mounts":{{json .Mounts}}}',
+      ...batch,
+    ]);
     if (!result.ok || result.outputMayBeIncomplete) {
       throw const FormatException('Docker container inspect incomplete');
     }
-    final decoded = jsonDecode(result.stdout);
-    if (decoded is! List || decoded.length != batch.length) {
+    final lines = const LineSplitter().convert(result.stdout);
+    if (lines.length != batch.length) {
       throw const FormatException('Docker container inspect shape');
     }
-    for (final item in decoded) {
+    for (final line in lines) {
+      final item = jsonDecode(line);
       if (item is! Map || !batch.remove(item['Id'])) {
         throw const FormatException(
           'Docker container inspect identity mismatch',
