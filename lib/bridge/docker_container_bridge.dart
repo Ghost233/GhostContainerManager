@@ -626,7 +626,7 @@ class DockerContainerBridge
 
   @override
   Future<List<Map<String, Object?>>> imageList() async {
-    final result = await cliRun([
+    final result = await cliRunForIdentity([
       'image',
       'ls',
       '--all',
@@ -634,24 +634,86 @@ class DockerContainerBridge
       '--no-trunc',
     ]);
     if (!result.ok) throw BridgeCallException(result.combinedOutput);
+    const incomplete = BridgeCallException('Incomplete Docker image inventory');
+    if (result.outputMayBeIncomplete) throw incomplete;
     final ids = result.stdout
         .split(RegExp(r'\s+'))
         .where((s) => s.isNotEmpty)
-        .toSet();
+        .toSet()
+        .toList();
+    final fullId = RegExp(r'^sha256:[0-9a-f]{64}$');
+    if (!ids.every(fullId.hasMatch)) throw incomplete;
+
+    const format =
+        '{"Id":{{json .Id}},"RepoTags":{{json (index . "RepoTags")}},'
+        '"RepoDigests":{{json (index . "RepoDigests")}},'
+        '"Size":{{json (index . "Size")}},'
+        '"Created":{{json (index . "Created")}}}';
     final rows = <Map<String, Object?>>[];
-    for (final id in ids) {
-      final raw = (await _json(['image', 'inspect', id]) as List).single as Map;
-      final tags = (raw['RepoTags'] as List? ?? [])
-          .where((t) => t != '<none>:<none>')
-          .toList();
-      for (final tag in tags.isEmpty ? [id] : tags) {
-        rows.add({
-          'reference': tag,
-          'digest': raw['Id'],
-          'repoDigests': raw['RepoDigests'],
-          'sizeBytes': raw['Size'],
-          'createdAt': raw['Created'],
-        });
+    const batchSize = 100;
+    for (var i = 0; i < ids.length; i += batchSize) {
+      final batch = ids.skip(i).take(batchSize).toList();
+      final inspected = await cliRunForIdentity([
+        'image',
+        'inspect',
+        '--format',
+        format,
+        ...batch,
+      ]);
+      if (inspected.outputMayBeIncomplete) throw incomplete;
+      if (!inspected.ok) {
+        throw BridgeCallException(
+          'Docker image inspect failed (${inspected.exitCode}): '
+          '${inspected.stderr.trim()}',
+        );
+      }
+
+      final remaining = batch.toSet();
+      final byId = <String, Map<String, Object?>>{};
+      for (final line in const LineSplitter().convert(
+        inspected.stdout.trim(),
+      )) {
+        final Object? raw;
+        try {
+          raw = jsonDecode(line);
+        } on FormatException {
+          throw incomplete;
+        }
+        if (raw is! Map<String, Object?> || !remaining.remove(raw['Id'])) {
+          throw incomplete;
+        }
+        byId[raw['Id'] as String] = raw;
+      }
+      if (remaining.isNotEmpty) throw incomplete;
+
+      for (final id in batch) {
+        final raw = byId[id]!;
+        final repoTags = raw['RepoTags'];
+        final repoDigests = raw['RepoDigests'];
+        final size = raw['Size'];
+        final created = raw['Created'];
+        if ((repoTags != null &&
+                (repoTags is! List || repoTags.any((tag) => tag is! String))) ||
+            (repoDigests != null &&
+                (repoDigests is! List ||
+                    repoDigests.any((digest) => digest is! String))) ||
+            (size != null && size is! int) ||
+            (created != null && created is! String)) {
+          throw incomplete;
+        }
+        final tags = (repoTags as List? ?? [])
+            .whereType<String>()
+            .where((tag) => tag != '<none>:<none>')
+            .toList();
+        for (final tag in tags.isEmpty ? [id] : tags) {
+          rows.add({
+            'reference': tag,
+            'digest': id,
+            'repoDigests': repoDigests,
+            'sizeBytes': size,
+            'createdAt': created,
+          });
+        }
       }
     }
     return rows;

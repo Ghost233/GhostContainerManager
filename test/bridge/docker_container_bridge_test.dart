@@ -87,6 +87,187 @@ void main() {
       expect(calls.length, 2);
     },
   );
+  test('image inventory batches 278 full IDs without losing references or metadata', () async {
+    final ids = List.generate(
+      278,
+      (i) => 'sha256:${i.toRadixString(16).padLeft(64, '0')}',
+    );
+    final inspectCalls = <List<String>>[];
+    const created = '2026-11-02T01:00:00.123456789Z';
+    const repoDigest = 'example/image@sha256:manifest';
+    final bridge = DockerContainerBridge(
+      runner: (args, _) async {
+        if (args[1] == 'ls') {
+          expect(args, contains('--no-trunc'));
+          return BridgeCommandResult(
+            exitCode: 0,
+            stdout: [...ids, ids.first].join('\n'),
+            stderr: '',
+          );
+        }
+        final batch = args.where((arg) => arg.startsWith('sha256:')).toList();
+        inspectCalls.add(batch);
+        final rows = batch.reversed.map(
+          (id) => {
+            'Id': id,
+            'RepoTags': id == ids.first
+                ? ['example/image:latest', 'example/image:old']
+                : null,
+            'RepoDigests': id == ids.first ? [repoDigest] : null,
+            'Size': 8193,
+            'Created': created,
+          },
+        );
+        final format = args.indexOf('--format');
+        if (format >= 0) expect(args[format + 1], isNot(contains('Config')));
+        return BridgeCommandResult(
+          exitCode: 0,
+          stdout: format >= 0
+              ? rows.map(jsonEncode).join('\n')
+              : jsonEncode(rows.toList()),
+          stderr: '',
+        );
+      },
+    );
+
+    final rows = await bridge.imageList();
+
+    expect(inspectCalls.length, inInclusiveRange(2, 8));
+    expect(inspectCalls.expand((batch) => batch), ids);
+    expect(rows.map((row) => row['reference']), [
+      'example/image:latest',
+      'example/image:old',
+      ...ids.skip(1),
+    ]);
+    expect(rows.first, {
+      'reference': 'example/image:latest',
+      'digest': ids.first,
+      'repoDigests': [repoDigest],
+      'sizeBytes': 8193,
+      'createdAt': created,
+    });
+    expect(rows.last, {
+      'reference': ids.last,
+      'digest': ids.last,
+      'repoDigests': null,
+      'sizeBytes': 8193,
+      'createdAt': created,
+    });
+  });
+
+  test('image inventory preserves missing optional Docker fields', () async {
+    final id = 'sha256:${'a' * 64}';
+    final bridge = DockerContainerBridge(
+      runner: (args, _) async {
+        if (args[1] == 'ls') {
+          return BridgeCommandResult(exitCode: 0, stdout: id, stderr: '');
+        }
+        final format = args[args.indexOf('--format') + 1];
+        for (final field in ['RepoTags', 'RepoDigests', 'Size', 'Created']) {
+          expect(format, contains('index . "$field"'));
+        }
+        return BridgeCommandResult(
+          exitCode: 0,
+          stdout: jsonEncode({
+            'Id': id,
+            'RepoTags': null,
+            'RepoDigests': null,
+            'Size': null,
+            'Created': null,
+          }),
+          stderr: '',
+        );
+      },
+    );
+    expect(await bridge.imageList(), [
+      {
+        'reference': id,
+        'digest': id,
+        'repoDigests': null,
+        'sizeBytes': null,
+        'createdAt': null,
+      },
+    ]);
+  });
+
+  test('image inventory errors exclude partial inspect stdout', () async {
+    final id = 'sha256:${'a' * 64}';
+    final bridge = DockerContainerBridge(
+      runner: (args, _) async => args[1] == 'ls'
+          ? BridgeCommandResult(exitCode: 0, stdout: id, stderr: '')
+          : const BridgeCommandResult(
+              exitCode: 1,
+              stdout: 'private image metadata',
+              stderr: 'inspect failed',
+            ),
+    );
+    await expectLater(
+      bridge.imageList(),
+      throwsA(
+        isA<BridgeCallException>()
+            .having(
+              (error) => error.toString(),
+              'diagnostic',
+              contains('inspect failed'),
+            )
+            .having(
+              (error) => error.toString(),
+              'diagnostic',
+              isNot(contains('private image metadata')),
+            ),
+      ),
+    );
+  });
+
+  group('incomplete Docker image inventory', () {
+    final first = 'sha256:${'a' * 64}';
+    final second = 'sha256:${'b' * 64}';
+    final unrelated = 'sha256:${'c' * 64}';
+    Map<String, Object?> imageRow(String? id) => {
+      'Id': ?id,
+      'RepoTags': ['<none>:<none>'],
+      'RepoDigests': [],
+      'Size': 123,
+      'Created': '2026-11-02T01:00:00Z',
+    };
+
+    for (final scenario in {
+      'truncated list output': [first, second],
+      'truncated inspect output': [first, second],
+      'missing image': [first],
+      'missing ID': [first, null],
+      'mismatched ID': [first, unrelated],
+      'duplicate ID': [first, first],
+    }.entries) {
+      test('rejects ${scenario.key}', () async {
+        final bridge = DockerContainerBridge(
+          runner: (args, _) async => args[1] == 'ls'
+              ? BridgeCommandResult(
+                  exitCode: 0,
+                  stdout: '$first\n$second',
+                  stderr: '',
+                  outputMayBeIncomplete:
+                      scenario.key == 'truncated list output',
+                )
+              : BridgeCommandResult(
+                  exitCode: 0,
+                  stdout: scenario.value
+                      .map(imageRow)
+                      .map(jsonEncode)
+                      .join('\n'),
+                  stderr: '',
+                  outputMayBeIncomplete:
+                      scenario.key == 'truncated inspect output',
+                ),
+        );
+        await expectLater(
+          bridge.imageList(),
+          throwsA(isA<BridgeCallException>()),
+        );
+      });
+    }
+  });
+
   test(
     'create preserves arguments as separate argv and forwards Docker flags',
     () async {

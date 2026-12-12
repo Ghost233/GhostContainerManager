@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/docker_container_bridge.dart';
 import 'package:ghost_container_manager/bridge/project_cli_adapter.dart';
 import 'package:ghost_container_manager/mcp/mcp_server.dart';
@@ -134,7 +135,7 @@ void main() {
         deletionAudit: ImageDeletionAudit(File('$workspace/audit.sqlite3')),
       );
       final projects = ProjectService(
-        cli: BridgeProjectCli(bridge),
+        cli: _LiveDiskUsageCli(bridge),
         containerService: containers,
         imageService: images,
         directoryRegistry: registry,
@@ -641,4 +642,18 @@ Map<String, Object?> _identity(Map<String, dynamic> object) {
     'generation': metadata['generation'],
     'spec': object['spec'],
   };
+}
+
+class _LiveDiskUsageCli extends BridgeProjectCli {
+  _LiveDiskUsageCli(super.bridge);
+
+  @override
+  Future<BridgeCommandResult> run(List<String> args, {Duration? timeout}) =>
+      super.run(
+        args,
+        timeout: switch (args) {
+          ['system', 'df', ...] => const Duration(minutes: 6),
+          _ => timeout,
+        },
+      );
 }
