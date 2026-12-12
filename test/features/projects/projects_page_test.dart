@@ -842,6 +842,49 @@ void main() {
     expect(find.textContaining('已删除（'), findsNothing);
   });
 
+  testWidgets('桌面批量全选后可取消子项，并逐目录显示结果', (tester) async {
+    tester.view.physicalSize = const Size(480, 700);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final service = _CleanupPreviewProjectService();
+    await _pumpPage(tester, projectService: service);
+    Future<void> tap(String label) async {
+      final target = find.text(label);
+      await tester.ensureVisible(target);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    await tap('目录清理预览…');
+    await tap('工作区清理');
+    expect(find.text('跨目录历史清理…'), findsNothing);
+    await tap('历史清理');
+    await tap('跨目录历史清理…');
+    final preview = find.widgetWithText(FilledButton, '预览历史候选');
+    expect(tester.widget<FilledButton>(preview).onPressed, isNull);
+    await tap('/missing-workspace');
+    await tap('/rebuilt-workspace');
+    await tap('预览历史候选');
+    await tap('全选候选');
+    await tap('fixture-task-b');
+    await tap('回收已选（2）');
+    expect(
+      [
+        for (final group in service.batchApprovals.single)
+          [group.path, group.planId, ...group.approved],
+      ],
+      [
+        ['/missing-workspace', 'batch-0', 'fixture-a'],
+        ['/rebuilt-workspace', 'batch-1', 'fixture-c'],
+      ],
+    );
+    expect(find.text('已删除（1）'), findsOneWidget);
+    expect(find.text('已跳过（1）'), findsOneWidget);
+  });
+
   testWidgets('目录设置可开启长期保留并确认有效结果', (tester) async {
     final service = _CleanupPreviewProjectService();
     await _pumpPage(
@@ -959,6 +1002,45 @@ class _CleanupPreviewProjectService implements ProjectService {
   ) async {
     if (enabled != historyRevision.isEven) historyRevision++;
     return readDirectoryCleanupPolicy(selection.path);
+  }
+
+  final batchApprovals = <List<CleanupHistoryApproval>>[];
+
+  @override
+  Future<List<Map<String, Object?>>> planCleanupHistoryBatch(
+    List<String> paths,
+  ) async => [
+    {
+      'path': paths[0],
+      'planId': 'batch-0',
+      'candidates': [candidate('a'), candidate('b')],
+    },
+    {
+      'path': paths[1],
+      'planId': 'batch-1',
+      'candidates': [candidate('c')],
+    },
+  ];
+
+  @override
+  Future<List<Map<String, Object?>>> executeCleanupHistoryBatch(
+    List<CleanupHistoryApproval> approvals, {
+    required RetainedCleanupSource source,
+  }) async {
+    expect(source, RetainedCleanupSource.desktop);
+    batchApprovals.add(approvals);
+    return [
+      {'path': approvals[0].path, 'deleted': approvals[0].approved},
+      {
+        'path': approvals[1].path,
+        'skipped': [
+          {
+            'id': approvals[1].approved.single,
+            'reason': 'historyPolicyChanged',
+          },
+        ],
+      },
+    ];
   }
 
   bool showRetainedCandidates = false;

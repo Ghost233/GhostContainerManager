@@ -426,6 +426,17 @@ void main() {
 
 class _FakeProjectService implements ProjectService {
   @override
+  Future<List<Map<String, Object?>>> planCleanupHistoryBatch(
+    List<String> paths,
+  ) => throw UnsupportedError('Not used');
+
+  @override
+  Future<List<Map<String, Object?>>> executeCleanupHistoryBatch(
+    List<CleanupHistoryApproval> approvals, {
+    required RetainedCleanupSource source,
+  }) => throw UnsupportedError('Not used');
+
+  @override
   Future<void> setImageHistoryGlobalEnabled(bool enabled) =>
       throw UnsupportedError('Not used');
 

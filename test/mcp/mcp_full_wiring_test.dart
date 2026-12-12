@@ -411,6 +411,8 @@ void main() {
         'project_cleanup_policy_tighten',
         'project_cleanup_plan',
         'project_cleanup_execute',
+        'project_cleanup_history_batch_plan',
+        'project_cleanup_history_batch_execute',
         'project_cleanup_records',
         'project_cleanup_recheck',
         'project_resource_release_keep',

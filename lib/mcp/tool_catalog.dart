@@ -1958,6 +1958,59 @@ final List<ToolCatalogEntry> kToolCatalog = [
     annotations: _annotations('Execute Approved Cleanup', destructive: true),
   ),
   ToolCatalogEntry(
+    name: 'project_cleanup_history_batch_plan',
+    domain: 'project',
+    title: 'Plan History Cleanup Across Directories',
+    description: '仅为明确选定的已登记目录预览 A 级留存容器候选。别名归一，父子目录独立。逐目录返回候选、保护项与 30 分钟计划；预览不提交删除。镜像回收仍由验证换版入口处理。',
+    inputSchema: const JsonObject(
+      properties: {
+        'paths': JsonArray(items: JsonString(minLength: 1), minItems: 1),
+      },
+      required: ['paths'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {'directories': JsonArray(items: JsonObject())},
+      required: ['directories'],
+    ),
+    annotations: _annotations('Plan History Cleanup Across Directories'),
+  ),
+  ToolCatalogEntry(
+    name: 'project_cleanup_history_batch_execute',
+    domain: 'project',
+    title: 'Execute Approved History Cleanup Across Directories',
+    description: '一次确认各目录的 A 级候选子集。使用批量预览返回的规范路径与 planId，逐目录提交和读回。忽略未选目录，省略取消的子项。B/C 和旧计划均不可用于此入口。结果可按 path 和 planId 用 project_cleanup_records 读回。',
+    inputSchema: const JsonObject(
+      properties: {
+        'approvals': JsonArray(
+          minItems: 1,
+          items: JsonObject(
+            properties: {
+              'path': JsonString(minLength: 1),
+              'planId': JsonString(minLength: 1),
+              'approved': JsonArray(
+                items: JsonString(minLength: 1),
+                minItems: 1,
+              ),
+            },
+            required: ['path', 'planId', 'approved'],
+            additionalProperties: false,
+          ),
+        ),
+      },
+      required: ['approvals'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: {'directories': JsonArray(items: JsonObject())},
+      required: ['directories'],
+    ),
+    annotations: _annotations(
+      'Execute Approved History Cleanup Across Directories',
+      destructive: true,
+    ),
+  ),
+  ToolCatalogEntry(
     name: 'project_cleanup_records',
     domain: 'project',
     title: 'Read Retained Container Cleanup Records',

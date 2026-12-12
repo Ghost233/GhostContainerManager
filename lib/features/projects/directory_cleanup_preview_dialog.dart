@@ -360,6 +360,21 @@ class _DirectoryCleanupPreviewDialogState
                     onPressed: _busy ? null : _approve,
                     child: const Text('选择要回收的容器…'),
                   ),
+                if (_mode == CleanupPreviewMode.history &&
+                    registeredPaths != null &&
+                    registeredPaths.isNotEmpty)
+                  OutlinedButton(
+                    onPressed: _busy
+                        ? null
+                        : () => showDialog<void>(
+                            context: context,
+                            builder: (_) => _HistoryBatchDialog(
+                              service: widget.service,
+                              paths: registeredPaths,
+                            ),
+                          ),
+                    child: const Text('跨目录历史清理…'),
+                  ),
                 if (path != null)
                   OutlinedButton(
                     onPressed: _busy ? null : _readRecords,
@@ -384,24 +399,7 @@ class _DirectoryCleanupPreviewDialogState
             if (_execution case final execution?) ...[
               const SizedBox(height: 24),
               Text('回收结果', style: theme.textTheme.titleSmall),
-              for (final (key, label) in [
-                ('deleted', '已删除'),
-                ('alreadyAbsent', '已不存在'),
-                ('pending', '待核对'),
-                ('skipped', '已跳过'),
-                ('failed', '失败'),
-              ])
-                if (execution[key] case final List items
-                    when items.isNotEmpty) ...[
-                  Text('$label（${items.length}）'),
-                  for (final item in items)
-                    SelectableText(
-                      item is Map
-                          ? '${item['id']} · ${item['reason'] ?? item['error']}'
-                          : '$item',
-                      style: monoTextStyle(context),
-                    ),
-                ],
+              _CleanupOutcome(execution: execution),
               for (final plan in recheckPlans)
                 OutlinedButton(
                   onPressed: _busy ? null : () => _recheck(plan),
@@ -509,10 +507,177 @@ class _DirectoryCleanupPreviewDialogState
   }
 }
 
+class _HistoryBatchDialog extends StatefulWidget {
+  const _HistoryBatchDialog({required this.service, required this.paths});
+
+  final ProjectService service;
+  final List<String> paths;
+
+  @override
+  State<_HistoryBatchDialog> createState() => _HistoryBatchDialogState();
+}
+
+class _HistoryBatchDialogState extends State<_HistoryBatchDialog> {
+  final _selected = <String>{};
+  List<Map<String, Object?>>? _results;
+  bool _busy = false;
+  bool _showingApproval = false;
+  String? _error;
+
+  Future<void> _preview() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+      _results = null;
+    });
+    try {
+      final groups = await widget.service.planCleanupHistoryBatch(
+        _selected.toList(),
+      );
+      if (!mounted) return;
+      setState(() => _showingApproval = true);
+      final approved = await showDialog<List<String>>(
+        context: context,
+        builder: (_) => _RetainedApprovalDialog(groups: groups),
+      );
+      if (!mounted || approved == null) return;
+      setState(() => _showingApproval = false);
+      final chosen = approved.toSet();
+      final selection = <CleanupHistoryApproval>[];
+      for (final group in groups) {
+        final ids = _batchCandidates(group)
+            .map((item) => item['id'] as String)
+            .where(chosen.contains)
+            .toList();
+        if (ids.isNotEmpty) {
+          selection.add((
+            path: group['path'] as String,
+            planId: group['planId'] as String,
+            approved: ids,
+          ));
+        }
+      }
+      final results = await widget.service.executeCleanupHistoryBatch(
+        selection,
+        source: RetainedCleanupSource.desktop,
+      );
+      if (mounted) setState(() => _results = results);
+    } catch (_) {
+      if (mounted) setState(() => _error = '无法完成历史回收，请核对回收记录并重新预览。');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _showingApproval = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return AlertDialog(
+      title: const Text('跨目录历史清理'),
+      scrollable: true,
+      content: SizedBox(
+        width: 480,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('选择要检查的管理目录。只回收符合条件的 A 级留存容器。'),
+            for (final path in widget.paths)
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(path, style: monoTextStyle(context)),
+                value: _selected.contains(path),
+                onChanged: _busy
+                    ? null
+                    : (selected) => setState(() {
+                        if (selected == true) {
+                          _selected.add(path);
+                        } else {
+                          _selected.remove(path);
+                        }
+                      }),
+              ),
+            if (_busy && !_showingApproval) const LinearProgressIndicator(),
+            if (_error case final error?)
+              Text(error, style: TextStyle(color: theme.colorScheme.error)),
+            if (_results case final results?) ...[
+              Text('逐目录回收结果', style: theme.textTheme.titleSmall),
+              for (final result in results) ...[
+                SelectableText(
+                  result['path'] as String,
+                  style: monoTextStyle(context),
+                ),
+                _CleanupOutcome(execution: result),
+              ],
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _busy ? null : () => Navigator.of(context).pop(),
+          child: const Text('关闭'),
+        ),
+        FilledButton(
+          onPressed: _busy || _selected.isEmpty ? null : _preview,
+          child: const Text('预览历史候选'),
+        ),
+      ],
+    );
+  }
+}
+
+List<Map<String, Object?>> _batchCandidates(Map<String, Object?> group) =>
+    (group['candidates'] as List? ?? const []).cast<Map<String, Object?>>();
+
+String _batchError(String code) => switch (code) {
+  'CONFLICT' => '计划已失效或目录已变化，请重新预览。',
+  'PERMISSION_DENIED' => '目录历史回收当前不可用。',
+  'INVALID_ARGUMENT' || 'NOT_FOUND' => '无法核实已登记目录。',
+  _ => '无法核对此目录，请查看回收记录。',
+};
+
+class _CleanupOutcome extends StatelessWidget {
+  const _CleanupOutcome({required this.execution});
+
+  final Map<String, Object?> execution;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      if (execution['error'] case final String error) Text(_batchError(error)),
+      for (final (key, label) in [
+        ('deleted', '已删除'),
+        ('alreadyAbsent', '已不存在'),
+        ('pending', '待核对'),
+        ('skipped', '已跳过'),
+        ('failed', '失败'),
+      ])
+        if (execution[key] case final List items when items.isNotEmpty) ...[
+          Text('$label（${items.length}）'),
+          for (final item in items)
+            SelectableText(
+              item is Map
+                  ? '${item['id']} · ${item['reason'] ?? item['error']}'
+                  : '$item',
+              style: monoTextStyle(context),
+            ),
+        ],
+    ],
+  );
+}
+
 class _RetainedApprovalDialog extends StatefulWidget {
-  const _RetainedApprovalDialog({required this.candidates});
+  const _RetainedApprovalDialog({this.candidates = const [], this.groups});
 
   final List<Map<String, Object?>> candidates;
+  final List<Map<String, Object?>>? groups;
 
   @override
   State<_RetainedApprovalDialog> createState() =>
@@ -522,35 +687,72 @@ class _RetainedApprovalDialog extends StatefulWidget {
 class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
   final _selected = <String>{};
 
+  Widget _candidate(BuildContext context, Map<String, Object?> item) {
+    final id = item['id'] as String;
+    return CheckboxListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(item['reference'] as String),
+      subtitle: Text(
+        '$id\n${item['dataEffect']}',
+        style: monoTextStyle(context),
+      ),
+      value: _selected.contains(id),
+      onChanged: (selected) => setState(() {
+        if (selected == true) {
+          _selected.add(id);
+        } else {
+          _selected.remove(id);
+        }
+      }),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final groups = widget.groups;
     return AlertDialog(
-      title: const Text('批准回收留存容器'),
+      title: Text(groups == null ? '批准回收留存容器' : '批准跨目录历史清理'),
       scrollable: true,
       content: SizedBox(
         width: 480,
         child: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            for (final item in widget.candidates)
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(item['reference'] as String),
-                subtitle: Text(
-                  '${item['id']}\n${item['dataEffect']}',
+            for (final item in widget.candidates) _candidate(context, item),
+            if (groups != null) ...[
+              if (groups.any((group) => _batchCandidates(group).isNotEmpty))
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton(
+                    onPressed: () => setState(() {
+                      _selected.addAll(
+                        groups
+                            .expand(_batchCandidates)
+                            .map((item) => item['id'] as String),
+                      );
+                    }),
+                    child: const Text('全选候选'),
+                  ),
+                ),
+              for (final group in groups) ...[
+                SelectableText(
+                  group['path'] as String,
                   style: monoTextStyle(context),
                 ),
-                value: _selected.contains(item['id']),
-                onChanged: (selected) => setState(() {
-                  final id = item['id'] as String;
-                  if (selected == true) {
-                    _selected.add(id);
-                  } else {
-                    _selected.remove(id);
-                  }
-                }),
-              ),
+                if (group['error'] case final String error)
+                  Text(_batchError(error))
+                else ...[
+                  if (_batchCandidates(group).isEmpty) const Text('无可批准的历史候选。'),
+                  for (final item in _batchCandidates(group))
+                    _candidate(context, item),
+                  if (group['retained'] case final List retained
+                      when retained.isNotEmpty)
+                    _PreviewResults(report: {'retained': retained}),
+                ],
+              ],
+            ],
           ],
         ),
       ),

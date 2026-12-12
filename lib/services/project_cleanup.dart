@@ -25,6 +25,12 @@ const _projectLabel = 'com.ghost233.project';
 
 enum CleanupPreviewMode { history, workspace, deep }
 
+typedef CleanupHistoryApproval = ({
+  String path,
+  String planId,
+  List<String> approved,
+});
+
 class _Resource {
   _Resource(this.data);
   final Map<String, Object?> data;
@@ -45,8 +51,10 @@ class _CleanupPlan {
     required this.requestedPath,
     required this.directoryIdentity,
     this.originalPlanId,
+    this.batchPolicy,
   });
   final String? originalPlanId;
+  final DirectoryCleanupPolicy? batchPolicy;
   final String? requestedPath;
   final String? directoryIdentity;
   final String? project;
@@ -680,15 +688,17 @@ class ProjectCleanup {
     String? path,
     DirectoryRegistry? registry,
     bool registeredContainersOnly = false,
+    DirectoryCleanupPolicy? batchPolicy,
   }) => _serial(() async {
     if (project != null) _project(project);
     final all = await _all();
     final directoryIdentity = path == null
         ? null
         : await registry!.directoryIdentity(path);
+    final retainedOnly = registeredContainersOnly || batchPolicy != null;
     final directoryRows = path == null
         ? const <RetainedContainer>[]
-        : registeredContainersOnly
+        : retainedOnly
         ? await registry!.retainedContainers(path)
         : await _retainedIn(registry!, path);
     final pending = path == null
@@ -703,9 +713,12 @@ class ProjectCleanup {
           (intent) => intent.directory == path,
         );
     // Preserve the project selector contract when there are no directory records.
-    final approvalPath = project != null && directoryRows.isEmpty ? null : path;
+    final approvalPath =
+        batchPolicy == null && project != null && directoryRows.isEmpty
+        ? null
+        : path;
     final rows = [
-      if (project != null && !registeredContainersOnly)
+      if (project != null && !retainedOnly)
         ...all.where((row) => row.project == project),
       if (path != null)
         for (final row in directoryRows) _directoryResource(path, row),
@@ -740,6 +753,8 @@ class ProjectCleanup {
     _plans.removeWhere((_, p) => !_clock().isBefore(p.expiresAt));
     _plans.removeWhere(
       (_, p) =>
+          batchPolicy == null &&
+          p.batchPolicy == null &&
           p.originalPlanId == null &&
           (approvalPath == null
               ? p.project == project && p.path == null
@@ -757,6 +772,7 @@ class ProjectCleanup {
       },
       requestedPath: path,
       directoryIdentity: directoryIdentity,
+      batchPolicy: batchPolicy,
     );
     return {
       'project': ?project,
@@ -884,6 +900,43 @@ class ProjectCleanup {
     };
   });
 
+  // Validate the whole selection before any directory can submit work.
+  void validateHistoryBatch(List<CleanupHistoryApproval> approvals) {
+    if (approvals.isEmpty ||
+        approvals.map((item) => item.path).toSet().length != approvals.length ||
+        approvals.map((item) => item.planId).toSet().length !=
+            approvals.length) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        '请选择非空且不重复的管理目录与计划。',
+      );
+    }
+    for (final approval in approvals) {
+      final plan = _plans[approval.planId];
+      if (plan == null) {
+        throw const GcmException(GcmErrorCode.conflict, '批量清理计划不存在，请重新预览。');
+      }
+      if (plan.batchPolicy == null || plan.requestedPath != approval.path) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          '仅可批准对应管理目录的历史批量计划。',
+        );
+      }
+      _validateApproved(plan, approval.approved);
+    }
+  }
+
+  static void _validateApproved(_CleanupPlan plan, List<String> approved) {
+    if (approved.isEmpty ||
+        approved.toSet().length != approved.length ||
+        approved.any((id) => !plan.candidates.containsKey(id))) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        '仅可批准计划中非空、不重复的候选 ID',
+      );
+    }
+  }
+
   Future<Map<String, Object?>> execute({
     required String? project,
     String? path,
@@ -891,10 +944,12 @@ class ProjectCleanup {
     required String planId,
     required List<String> approved,
     RetainedCleanupSource source = RetainedCleanupSource.manual,
+    bool historyBatch = false,
   }) => _serial(() async {
     if (project != null) _project(project);
     final plan = _plans[planId];
     if (plan == null ||
+        (plan.batchPolicy != null) != historyBatch ||
         plan.project != project ||
         plan.requestedPath != path ||
         (path != null &&
@@ -907,14 +962,7 @@ class ProjectCleanup {
         '清理计划不存在、已过期或不属于所选范围，请重新获取',
       );
     }
-    if (approved.isEmpty ||
-        approved.toSet().length != approved.length ||
-        approved.any((id) => !plan.candidates.containsKey(id))) {
-      throw const GcmException(
-        GcmErrorCode.invalidArgument,
-        '仅可批准计划中非空、不重复的候选 ID',
-      );
-    }
+    _validateApproved(plan, approved);
     // Consume before side effects: replay cannot broaden or repeat approval.
     _plans.remove(planId);
     final deleted = <String>[];
@@ -962,6 +1010,7 @@ class ProjectCleanup {
             time: _clock(),
             expectedDirectoryIdentity: plan.directoryIdentity!,
             originalPlanId: plan.originalPlanId,
+            batchPolicy: plan.batchPolicy,
             reclaim: (row, retained, beforeDelete) async {
               if (jsonEncode(_directoryResource(path, row).data) !=
                   jsonEncode(candidate.data)) {

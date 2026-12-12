@@ -34,11 +34,13 @@ void main() {
   late ContainerService containers;
   late ProjectService projects;
   late _KubernetesImageFixture kube;
+  var clockOffset = Duration.zero;
   final http = HttpClient();
 
   Uri endpoint() => Uri.parse('http://127.0.0.1:${server.boundPort}/mcp');
 
   setUp(() async {
+    clockOffset = Duration.zero;
     workspace = await Directory.systemTemp.createTemp('gcm-http-preview-');
     bridge = _DockerIdentityBridge();
     containers = ContainerService(bridge: bridge);
@@ -48,6 +50,7 @@ void main() {
       containerService: containers,
       imageService: ImageService(bridge: bridge),
       resourceDirectory: '${workspace.path}/resources',
+      clock: () => DateTime.now().add(clockOffset),
       directoryRegistry: DirectoryRegistry(File('${workspace.path}/registry')),
     );
     server = GcmMcpServer(
@@ -822,6 +825,36 @@ void main() {
       'approved': [oldTag, oldOther],
     });
     expect(crossDirectory['isError'], isTrue);
+    final batchPreview = await gcm('project_cleanup_history_batch_plan', {
+      'paths': [first, second],
+    });
+    expect(batchPreview['isError'], isNot(true), reason: '$batchPreview');
+    final historyGroups =
+        batchPreview['structuredContent']['directories'] as List;
+    expect(historyGroups.map((row) => row['path']), [first, second]);
+    expect(
+      historyGroups.every((row) => (row['candidates'] as List).isEmpty),
+      isTrue,
+    );
+    final batchImageAttempt = await gcm(
+      'project_cleanup_history_batch_execute',
+      {
+        'approvals': [
+          {
+            'path': first,
+            'planId': historyGroups[0]['planId'],
+            'approved': [oldTag],
+          },
+          {
+            'path': second,
+            'planId': historyGroups[1]['planId'],
+            'approved': [oldOther],
+          },
+        ],
+      },
+    );
+    expect(batchImageAttempt['isError'], isTrue);
+    expect(runtime.deletedImages, isEmpty);
     final submitted = Completer<void>();
     final release = Completer<void>();
     runtime.afterImageDelete = (reference) async {
@@ -1044,6 +1077,251 @@ void main() {
         (await query({'path': fresh.path}))['structuredContent'],
         containsPair('workspaceReleasePreauthorized', false),
       );
+    },
+  );
+
+  test(
+    'HTTP history batch only deletes the approved A subset per directory',
+    () async {
+      final (session, version) = await initialize();
+      var requestId = 20;
+      Future<Map> call(String name, Map<String, Object?> arguments) async {
+        final (status, body, _) = await rpc(
+          {
+            'jsonrpc': '2.0',
+            'id': requestId++,
+            'method': 'tools/call',
+            'params': {'name': name, 'arguments': arguments},
+          },
+          sessionId: session,
+          protocolVersion: version,
+        );
+        expect(status, 200);
+        return body!['result'] as Map;
+      }
+
+      Future<Map> invoke(String tool, Map<String, Object?> args) =>
+          call('gcm_call', {'tool': tool, 'arguments': args});
+      const planTool = 'project_cleanup_history_batch_plan';
+      const executeTool = 'project_cleanup_history_batch_execute';
+      final root = await workspace.resolveSymbolicLinks();
+      final first = (await Directory('$root/first').create()).path;
+      final second = (await Directory('$first/child').create()).path;
+      final alias = (await Link('$root/alias').create(first)).path;
+      await File('$second/ghostcontainer.toml')
+          .writeAsString('prefix = "batch"\n');
+      const finishedAt = '2026-10-20T09:00:00Z';
+      final drift = 'a' * 64;
+      final approved = 'b' * 64;
+      final cancelled = 'c' * 64;
+      final kept = 'd' * 64;
+      final unassociated = 'e' * 64;
+      final shared = 'f' * 64;
+      final paused = '1' * 64;
+      final snapshots = <String, Map<String, Object?>>{};
+      for (final (path, id) in [
+        (first, drift),
+        (second, approved),
+        (second, cancelled),
+        (second, kept),
+        (second, unassociated),
+        (second, shared),
+        (second, paused),
+      ]) {
+        final name = 'gcm-task-${id.substring(0, 32)}';
+        final row = snapshotPayload(
+          id: name,
+          status: id == paused ? 'paused' : 'stopped',
+          labels: {composeTaskLabel: name},
+        );
+        (row['configuration'] as Map)['docker'] = {
+          'Id': id,
+          'State': {
+            'Status': id == paused ? 'paused' : 'exited',
+            'Running': id == paused,
+            'FinishedAt': finishedAt,
+          },
+        };
+        bridge.containers.add(row);
+        snapshots[id] = row;
+        if (id == unassociated) continue;
+        final registry = projects.directoryRegistry;
+        await registry.registerRetainedContainer(path, id, name);
+        await registry.updateRetainedContainer(
+          path,
+          id,
+          (row, _) async => RetainedContainer(
+            id: row.id,
+            name: row.name,
+            collectedExit: finishedAt,
+            keep: id == kept,
+          ),
+        );
+      }
+      // A separate legacy project still references this native container.
+      final legacyReference = await invoke('project_resource_record', {
+        'project': 'independent',
+        'kind': 'container',
+        'reference': 'gcm-task-${shared.substring(0, 32)}',
+        'purpose': 'protected fixture reference',
+      });
+      expect(
+        legacyReference['isError'],
+        isNot(true),
+        reason: '$legacyReference',
+      );
+
+      final help = await call('gcm_help', {'tool': planTool});
+      expect(help['isError'], isNot(true), reason: '$help');
+      expect(
+        (await invoke(planTool, {
+          'paths': [first, second],
+          'mode': 'workspace',
+        }))['isError'],
+        true,
+      );
+      final preview = await invoke(planTool, {
+        'paths': [first, alias, second],
+      });
+      expect(preview['isError'], isNot(true), reason: '$preview');
+      final groups = preview['structuredContent']['directories'] as List;
+      expect(groups.map((group) => group['path']), [first, second]);
+      expect(
+        (groups[1]['candidates'] as List).map((row) => row['id']),
+        unorderedEquals([approved, cancelled]),
+      );
+      expect(bridge.deleteCalls, 0);
+      final legacy = await invoke('project_cleanup_plan', {'path': second});
+      expect(legacy['isError'], isNot(true), reason: '$legacy');
+      Map<String, Object?> approval(int i, List<String> ids) => {
+        'path': groups[i]['path'],
+        'planId': groups[i]['planId'],
+        'approved': ids,
+      };
+      final invalid = await invoke(executeTool, {
+        'approvals': [
+          approval(0, [drift]),
+          approval(1, [approved, kept]),
+        ],
+      });
+      expect(invalid['isError'], true);
+      for (final invalidGroup in [
+        {
+          ...approval(1, [approved]),
+          'planId': legacy['structuredContent']['planId'],
+        },
+        {
+          ...approval(1, [approved]),
+          'planId': groups[0]['planId'],
+        },
+        approval(1, [approved, approved]),
+        approval(1, [unassociated]),
+      ]) {
+        expect(
+          (await invoke(executeTool, {
+            'approvals': [
+              approval(0, [drift]),
+              invalidGroup,
+            ],
+          }))['isError'],
+          true,
+        );
+      }
+      expect(
+        (await invoke(
+          'project_cleanup_execute',
+          approval(0, [drift]),
+        ))['isError'],
+        true,
+      );
+      expect(bridge.deleteCalls, 0);
+      ((snapshots[drift]!['configuration'] as Map)['docker'] as Map)['State'] =
+          {'Status': 'running', 'Running': true};
+      final selection = {
+        'approvals': [
+          approval(0, [drift]),
+          approval(1, [approved]),
+        ],
+      };
+      final result = await invoke(executeTool, selection);
+      expect(result['isError'], isNot(true), reason: '$result');
+      final outcomes = result['structuredContent']['directories'] as List;
+      expect(outcomes[0]['skipped'], [containsPair('id', drift)]);
+      expect(outcomes[1]['deleted'], [approved]);
+      expect(bridge.deleteCalls, 1);
+      await invoke(executeTool, selection);
+      expect(bridge.deleteCalls, 1);
+      final receipt = await invoke('project_cleanup_records', {
+        'path': second,
+        'planId': groups[1]['planId'],
+      });
+      expect(receipt['structuredContent']['records'], [
+        allOf(
+          containsPair('id', approved),
+          containsPair('source', 'mcp'),
+          containsPair('status', 'deleted'),
+        ),
+      ]);
+
+      Future<Map> previewRemaining() async {
+        final response = await invoke(planTool, {
+          'paths': [second],
+        });
+        return (response['structuredContent']['directories'] as List).single
+            as Map;
+      }
+
+      Future<Map> executeRemaining(Map group) => invoke(executeTool, {
+        'approvals': [
+          {
+            'path': second,
+            'planId': group['planId'],
+            'approved': [cancelled],
+          },
+        ],
+      });
+      final expires = await previewRemaining();
+      clockOffset = const Duration(minutes: 31);
+      final expired = await executeRemaining(expires);
+      expect(
+        (expired['structuredContent']['directories'] as List).single,
+        containsPair('error', 'CONFLICT'),
+      );
+      expect(bridge.deleteCalls, 1);
+      final revoked = await previewRemaining();
+      await projects.setImageHistoryGlobalEnabled(false);
+      expect((await previewRemaining())['candidates'], [
+        containsPair('id', cancelled),
+      ]);
+      final stale = await executeRemaining(revoked);
+      expect(
+        (stale['structuredContent']['directories'] as List).single['skipped'],
+        [containsPair('reason', 'historyPolicyChanged')],
+      );
+      expect(bridge.deleteCalls, 1);
+
+      final runtime = bridge as _DockerIdentityBridge;
+      runtime.pendingDeletes.add(cancelled);
+      final fresh = await previewRemaining();
+      final inFlight = await executeRemaining(fresh);
+      expect(
+        (inFlight['structuredContent']['directories'] as List)
+            .single['pending'],
+        [cancelled],
+      );
+      await projects.setImageHistoryGlobalEnabled(true);
+      final pending = await invoke('project_cleanup_records', {
+        'path': second,
+        'planId': fresh['planId'],
+      });
+      expect(pending['structuredContent']['records'], [
+        allOf(
+          containsPair('id', cancelled),
+          containsPair('observation', 'present'),
+        ),
+      ]);
+      expect((await previewRemaining())['candidates'], isEmpty);
+      expect(bridge.deleteCalls, 2);
     },
   );
 

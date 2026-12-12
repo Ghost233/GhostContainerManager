@@ -259,6 +259,37 @@ void registerProjectTools(
 
   registerCatalogTool(
     service,
+    'project_cleanup_history_batch_plan',
+    callback: (args, extra) => guardToolCall(() async {
+      final results = await projectService.planCleanupHistoryBatch(
+        (args['paths'] as List).cast<String>(),
+      );
+      return (
+        data: {'directories': results},
+        summary: '${results.length} 个目录的历史回收预览',
+      );
+    }),
+  );
+  registerCatalogTool(
+    service,
+    'project_cleanup_history_batch_execute',
+    callback: (args, extra) => guardToolCall(() async {
+      final results = await projectService.executeCleanupHistoryBatch([
+        for (final group in (args['approvals'] as List).cast<Map>())
+          (
+            path: group['path'] as String,
+            planId: group['planId'] as String,
+            approved: (group['approved'] as List).cast<String>(),
+          ),
+      ], source: RetainedCleanupSource.mcp);
+      return (
+        data: {'directories': results},
+        summary: '${results.length} 个目录的历史回收结果',
+      );
+    }),
+  );
+  registerCatalogTool(
+    service,
     'project_cleanup_records',
     callback: (args, extra) => guardToolCall(() async {
       final records = await projectService.retainedCleanupRecords(

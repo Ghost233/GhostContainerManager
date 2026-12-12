@@ -840,6 +840,89 @@ class ProjectService {
   Future<List<String>> registeredCleanupDirectories() =>
       directoryRegistry.registeredDirectories();
 
+  /// Only visits explicitly selected directories. Aliases share one plan.
+  Future<List<Map<String, Object?>>> planCleanupHistoryBatch(
+    List<String> paths,
+  ) async {
+    if (paths.isEmpty) _invalid('请选择至少一个管理目录。');
+    final selected = {
+      for (final path in paths) await _cleanupHistoryPath(path),
+    };
+    final registered = (await registeredCleanupDirectories()).toSet();
+    return [
+      for (final path in selected)
+        await _historyBatchDirectory(path, () async {
+          if (!registered.contains(path)) {
+            throw const GcmException(GcmErrorCode.notFound, '管理目录没有登记。');
+          }
+          final scope = await _cleanupScope(path);
+          // A policy change cancels unsubmitted work from this plan.
+          // Fresh manual approval can still cover safe retained containers.
+          final policy = await directoryRegistry.cleanupPolicy(path);
+          Future<Map<String, Object?>> plan() => _cleanup.plan(
+            scope.project,
+            path: path,
+            registry: directoryRegistry,
+            batchPolicy: policy,
+          );
+          return scope.project == null
+              ? plan()
+              : _withProjectLock(scope.project!, plan);
+        }),
+    ];
+  }
+
+  Future<List<Map<String, Object?>>> executeCleanupHistoryBatch(
+    List<CleanupHistoryApproval> approvals, {
+    required RetainedCleanupSource source,
+  }) async {
+    final selection = [
+      for (final item in approvals)
+        (
+          path: item.path,
+          planId: item.planId,
+          approved: List<String>.of(item.approved),
+        ),
+    ];
+    _cleanup.validateHistoryBatch(selection);
+    return [
+      for (final item in selection)
+        await _historyBatchDirectory(item.path, () async {
+          final scope = await _cleanupScope(item.path);
+          Future<Map<String, Object?>> execute() => _cleanup.execute(
+            project: scope.project,
+            path: scope.path,
+            registry: directoryRegistry,
+            planId: item.planId,
+            approved: item.approved,
+            source: source,
+            historyBatch: true,
+          );
+          return scope.project == null
+              ? execute()
+              : _withProjectLock(scope.project!, execute);
+        }, planId: item.planId),
+    ];
+  }
+
+  Future<Map<String, Object?>> _historyBatchDirectory(
+    String path,
+    Future<Map<String, Object?>> Function() action, {
+    String? planId,
+  }) async {
+    try {
+      return await action();
+    } on Object catch (error) {
+      return {
+        'path': path,
+        'planId': ?planId,
+        'error': error is GcmException
+            ? error.code.wireName
+            : GcmErrorCode.internal.wireName,
+      };
+    }
+  }
+
   Future<Map<String, Object?>> planRetainedContainerCleanup(String path) async {
     final scope = await _cleanupScope(path);
     Future<Map<String, Object?>> plan() => _cleanup.plan(

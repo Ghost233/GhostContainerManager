@@ -1349,6 +1349,7 @@ class DirectoryRegistry {
     required DateTime time,
     required String expectedDirectoryIdentity,
     String? originalPlanId,
+    DirectoryCleanupPolicy? batchPolicy,
     required Future<RetainedCleanupOutcome> Function(
       RetainedContainer,
       Iterable<RetainedContainer>,
@@ -1383,6 +1384,19 @@ class DirectoryRegistry {
       if (data.directoryIdentities[resourceKey] != expectedDirectoryIdentity ||
           await directoryIdentity(path) != expectedDirectoryIdentity) {
         return skip('ownerChanged');
+      }
+      if (batchPolicy != null) {
+        final current = await _effectivePolicy(
+          data,
+          path,
+          expectedDirectoryIdentity,
+        );
+        if (batchPolicy.directoryIdentity != current.directoryIdentity ||
+            batchPolicy.imageHistoryGlobalRevision !=
+                current.imageHistoryGlobalRevision ||
+            batchPolicy.imageHistoryRevision != current.imageHistoryRevision) {
+          return skip('historyPolicyChanged');
+        }
       }
       if (originalPlanId != null) {
         final latest = data.retainedCleanup.values
