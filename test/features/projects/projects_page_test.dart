@@ -727,6 +727,9 @@ void main() {
     expect(find.text('/workspace'), findsOneWidget);
     expect(find.text('清理候选（1）'), findsOneWidget);
     expect(find.text('保留（1）'), findsOneWidget);
+    expect(find.text('命名空间 UID：fixture-namespace-uid'), findsOneWidget);
+    expect(find.text('rollbackReplicaSet'), findsOneWidget);
+    expect(find.text('相关引用：Image/fixture:v1'), findsOneWidget);
     expect(find.text('需要明确确认（1）'), findsOneWidget);
     expect(find.text('无法检查（1）'), findsOneWidget);
     expect(find.text('未关联（1）'), findsOneWidget);
@@ -832,7 +835,14 @@ class _CleanupPreviewProjectService implements ProjectService {
         {'reference': 'old-container'},
       ],
       'retained': [
-        {'reference': 'active-container', 'reason': '仍在运行'},
+        {
+          'kind': 'ReplicaSet',
+          'reference': 'previous-revision',
+          'namespace': 'fixture',
+          'namespaceUid': 'fixture-namespace-uid',
+          'reason': 'rollbackReplicaSet',
+          'references': ['Image/fixture:v1'],
+        },
       ],
       'confirmationRequired': [
         {'identity': 'test-volume', 'dataEffect': '测试卷中的数据需先确认'},

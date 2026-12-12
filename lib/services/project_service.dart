@@ -860,6 +860,7 @@ class ProjectService {
       directoryRegistry,
       canonical,
       mode,
+      readKubernetesImages: kubernetes?.readImageReferences,
       directoryIdentity: identity,
       directoryMissing: !available,
       retained: retained,

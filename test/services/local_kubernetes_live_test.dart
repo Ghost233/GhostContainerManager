@@ -15,15 +15,17 @@ void main() {
   test(
     'MCP lists verified local namespaces, Pod status and owner references',
     () async {
+      final kubernetes = KubernetesService(open: const LocalKubernetes().open);
+      addTearDown(kubernetes.dispose);
+      final inventory = await kubernetes.readImageReferences();
+      expect(inventory.complete, isTrue);
       final bridge = FakeContainerBridge();
       final containers = ContainerService(bridge: bridge);
       addTearDown(containers.dispose);
       final server = GcmMcpServer(
         systemService: SystemService(bridge: bridge),
         containerService: containers,
-        kubernetesService: KubernetesService(
-          open: const LocalKubernetes().open,
-        ),
+        kubernetesService: kubernetes,
         port: 0,
         enableJsonResponse: true,
       );

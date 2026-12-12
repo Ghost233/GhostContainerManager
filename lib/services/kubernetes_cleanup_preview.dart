@@ -316,6 +316,36 @@ class _KubernetesCleanupPreview {
     for (final (kind, api, plural) in _cleanupCollections) {
       await collect(kind, '$api/namespaces/$name/$plural');
     }
+    final serviceReadiness = <String, String>{};
+    for (final service in objects.where((item) => item.kind == 'Service')) {
+      try {
+        final endpoint = await KubernetesService._getIfPresent(
+          session,
+          '$namespacePath/endpoints/${service.name}',
+        );
+        if (endpoint == null) {
+          serviceReadiness[service.uid] = 'serviceReadinessUnknown';
+          continue;
+        }
+        final metadata = _object(endpoint['metadata']);
+        if (metadata['name'] != service.name || metadata['namespace'] != name) {
+          throw const FormatException();
+        }
+        final subsets = _array(endpoint['subsets'] ?? const []).map(_object);
+        var ready = false;
+        for (final subset in subsets) {
+          for (final address in _array(subset['addresses'] ?? const [])) {
+            _text(_object(address)['ip']);
+            ready = true;
+          }
+        }
+        if (!ready) serviceReadiness[service.uid] = 'serviceUnready';
+      } on GcmException {
+        serviceReadiness[service.uid] = 'serviceReadinessUnknown';
+      } on FormatException {
+        serviceReadiness[service.uid] = 'serviceReadinessUnknown';
+      }
+    }
     if (objects.any((object) => object.kind == 'PersistentVolumeClaim')) {
       await collect('PersistentVolume', '/api/v1/persistentvolumes');
     }
@@ -364,6 +394,7 @@ class _KubernetesCleanupPreview {
       runs,
       groups,
       mode,
+      serviceReadiness,
     );
   }
 
@@ -375,6 +406,7 @@ class _KubernetesCleanupPreview {
     List<KubernetesTestRun> runs,
     List<JointTestGroup> groups,
     CleanupPreviewMode mode,
+    Map<String, String> serviceReadiness,
   ) {
     final workspaceRuns = runs
         .where(
@@ -394,6 +426,10 @@ class _KubernetesCleanupPreview {
         .firstOrNull;
     final linked = <(String, String), Set<String>>{};
     final dependent = <String, Set<String>>{};
+    final deployments = {
+      for (final item in objects)
+        if (item.kind == 'Deployment') item.uid: item,
+    };
     for (final item in objects) {
       try {
         for (final reference in item.references) {
@@ -471,6 +507,25 @@ class _KubernetesCleanupPreview {
           if (run == null) 'objectOwnershipUnverified',
           if (storage) 'persistentData',
           if (stateful) 'statefulStorageCascadeUnverified',
+          if (const {
+                'Deployment',
+                'ReplicaSet',
+                'StatefulSet',
+                'ReplicationController',
+              }.contains(item.kind) &&
+              item.spec['replicas'] == 0)
+            'scaledZero',
+          if (item.kind == 'Job') 'jobProtected',
+          if (_optionalObject(item.podTemplate['spec'])['restartPolicy'] ==
+              'Never')
+            'restartPolicyNever',
+          if (item.podContainers.any(
+            (container) => container['imagePullPolicy'] == 'Never',
+          ))
+            'imagePullNever',
+          if (item.isRollbackReplicaSet((uid) => deployments[uid]))
+            'rollbackReplicaSet',
+          ?serviceReadiness[item.uid],
           if (bindings.isNotEmpty) 'jointTestBinding',
           if (consumers.isNotEmpty) 'referencedByWorkload',
           if (children.isNotEmpty || item.owners.isNotEmpty)
@@ -604,6 +659,35 @@ class _CleanupKubeObject {
     _ => _optionalObject(spec['template']),
   };
 
+  Iterable<Map<String, dynamic>> get podContainers sync* {
+    final podSpec = _optionalObject(podTemplate['spec']);
+    for (final key in ['containers', 'initContainers', 'ephemeralContainers']) {
+      yield* _array(podSpec[key] ?? const []).map(_object);
+    }
+  }
+
+  bool isRollbackReplicaSet(
+    _CleanupKubeObject? Function(String) deploymentByUid,
+  ) =>
+      kind == 'ReplicaSet' &&
+      owners.any((owner) {
+        if (owner['apiVersion'] != 'apps/v1' ||
+            owner['kind'] != 'Deployment' ||
+            owner['controller'] != true) {
+          return false;
+        }
+        final deployment = deploymentByUid(_text(owner['uid']));
+        if (deployment == null || deployment.name != owner['name']) {
+          return false;
+        }
+        const revision = 'deployment.kubernetes.io/revision';
+        final active = _optionalObject(
+          deployment.metadata['annotations'],
+        )[revision];
+        return active == null ||
+            _optionalObject(metadata['annotations'])[revision] != active;
+      });
+
   Set<(String, String)> get references {
     final refs = <(String, String)>{};
     void add(String kind, Object? name) {
@@ -614,25 +698,18 @@ class _CleanupKubeObject {
         add(kind, _optionalObject(raw)[field]);
     final podSpec = _optionalObject(podTemplate['spec']);
     if (podSpec.isNotEmpty) {
-      for (final key in [
-        'containers',
-        'initContainers',
-        'ephemeralContainers',
-      ]) {
-        for (final raw in _array(podSpec[key] ?? const [])) {
-          final container = _object(raw);
-          add('Image', container['image']);
-          for (final input in _array(
-            container['envFrom'] ?? const [],
-          ).map(_object)) {
-            source('ConfigMap', input['configMapRef'], 'name');
-            source('Secret', input['secretRef'], 'name');
-          }
-          for (final env in _array(container['env'] ?? const []).map(_object)) {
-            final from = _optionalObject(env['valueFrom']);
-            source('ConfigMap', from['configMapKeyRef'], 'name');
-            source('Secret', from['secretKeyRef'], 'name');
-          }
+      for (final container in podContainers) {
+        add('Image', container['image']);
+        for (final input in _array(
+          container['envFrom'] ?? const [],
+        ).map(_object)) {
+          source('ConfigMap', input['configMapRef'], 'name');
+          source('Secret', input['secretRef'], 'name');
+        }
+        for (final env in _array(container['env'] ?? const []).map(_object)) {
+          final from = _optionalObject(env['valueFrom']);
+          source('ConfigMap', from['configMapKeyRef'], 'name');
+          source('Secret', from['secretKeyRef'], 'name');
         }
       }
       for (final volume in _array(

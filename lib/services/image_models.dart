@@ -65,6 +65,7 @@ class ImageInfo {
     required this.name,
     required this.tag,
     this.digest,
+    this.repoDigests = const [],
     this.mediaType,
     this.sizeBytes,
     this.createdAt,
@@ -82,6 +83,7 @@ class ImageInfo {
       name: split.name,
       tag: split.tag,
       digest: map['digest'] as String?,
+      repoDigests: (map['repoDigests'] as List? ?? const []).cast<String>(),
       mediaType: map['mediaType'] as String?,
       sizeBytes: (map['sizeBytes'] as num?)?.toInt(),
       createdAt: createdRaw == null ? null : DateTime.tryParse(createdRaw),
@@ -97,6 +99,7 @@ class ImageInfo {
 
   /// Index descriptor digest (sha256:…).
   final String? digest;
+  final List<String> repoDigests;
   final String? mediaType;
 
   final int? sizeBytes;

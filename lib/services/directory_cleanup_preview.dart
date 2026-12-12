@@ -5,6 +5,7 @@ extension DirectoryCleanupInventory on ProjectCleanup {
     DirectoryRegistry registry,
     String path,
     CleanupPreviewMode mode, {
+    Future<KubernetesImageReferences> Function()? readKubernetesImages,
     required String? directoryIdentity,
     required bool directoryMissing,
     required List<Map<String, Object?>> retained,
@@ -147,20 +148,72 @@ extension DirectoryCleanupInventory on ProjectCleanup {
       }
     }
     try {
-      for (final image in await _images.listImages()) {
+      final images = await _images.listImages();
+      KubernetesImageReferences? kubernetes;
+      if (images.isNotEmpty && readKubernetesImages != null) {
+        try {
+          kubernetes = await readKubernetesImages();
+        } on GcmException {
+          // An unavailable Kubernetes target is reported by its own preview.
+        }
+      }
+      final kubernetesIncomplete = kubernetes?.complete != true;
+      if (images.isNotEmpty && kubernetesIncomplete) {
+        unavailable.add(
+          _previewIssue(
+            'Kubernetes 镜像引用',
+            'kubernetesImageInventoryIncomplete',
+          ),
+        );
+      }
+      final aliases = <String, Set<String>>{};
+      final verifiedLocalDigests = <String>{};
+      for (final image in images) {
+        if (image.digest case final String id) {
+          if (isFullImageId(id)) {
+            verifiedLocalDigests.add(id);
+            for (final reference in image.repoDigests) {
+              final digest = reference.split('@').last;
+              if (isFullImageId(digest)) verifiedLocalDigests.add(digest);
+            }
+          }
+          aliases.putIfAbsent(id, () => {}).addAll([
+            image.reference,
+            ...image.repoDigests,
+          ]);
+        }
+      }
+      for (final record in legacy.where((record) => record.kind == 'image')) {
+        aliases.putIfAbsent(record.identity, () => {}).add(record.reference);
+      }
+      for (final image in images) {
         final references = imageReferences[image.digest] ?? const <String>{};
         final records = legacy.where(
           (record) => record.kind == 'image' && record.identity == image.digest,
         );
         final inScope = references.any((id) => owners[id] == path);
+        final imageId = image.digest;
+        final identityKnown = imageId != null && isFullImageId(imageId);
+        final protection = !identityKnown
+            ? null
+            : kubernetes?.protectionFor(
+                imageId,
+                knownReferences: aliases[imageId]!,
+                verifiedLocalDigests: verifiedLocalDigests,
+              );
         if (!inScope &&
+            identityKnown &&
+            !kubernetesIncomplete &&
+            (protection?.reasons.isEmpty ?? true) &&
             (records.isNotEmpty || references.any(owners.containsKey))) {
           continue;
         }
         final reasons = [
           if (records.any((row) => row.data['keep'] == true)) 'keep',
           if (references.isNotEmpty) 'dependency',
-          if (image.digest == null) 'identityUnknown',
+          ...?protection?.reasons,
+          if (kubernetesIncomplete) 'kubernetesImageInventoryIncomplete',
+          if (!identityKnown) 'identityUnknown',
           if (records.isEmpty)
             'unassociated'
           else
@@ -169,9 +222,10 @@ extension DirectoryCleanupInventory on ProjectCleanup {
         (inScope ? retained : unassociated).add({
           ..._previewIssue(image.reference, reasons.first),
           'kind': 'image',
-          'identity': ?image.digest,
+          if (identityKnown) 'identity': imageId,
           'reasons': reasons,
-          'references': references.toList()..sort(),
+          'references': {...references, ...?protection?.references}.toList()
+            ..sort(),
         });
       }
     } on Object {

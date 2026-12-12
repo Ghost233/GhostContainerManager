@@ -297,6 +297,7 @@ class _PreviewItem extends StatelessWidget {
     final details = [
       if (item['kind'] case final Object kind) '类型：$kind',
       if (item['namespace'] case final String namespace) '命名空间：$namespace',
+      if (item['namespaceUid'] case final String uid) '命名空间 UID：$uid',
       if (item['targetId'] case final String target) '目标：$target',
       if (item['action'] case 'delete') '拟议操作：删除',
       if (item['action'] case 'removeStoppedContainer') '拟议操作：移除已退出容器',

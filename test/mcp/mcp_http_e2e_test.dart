@@ -10,7 +10,9 @@ import 'package:ghost_container_manager/mcp/tool_catalog.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
+import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
 
@@ -24,6 +26,7 @@ void main() {
   late GcmMcpServer server;
   late Directory workspace;
   late ContainerService containers;
+  late _KubernetesImageFixture kube;
   final http = HttpClient();
 
   Uri endpoint() => Uri.parse('http://127.0.0.1:${server.boundPort}/mcp');
@@ -32,9 +35,21 @@ void main() {
     workspace = await Directory.systemTemp.createTemp('gcm-http-preview-');
     bridge = _DockerIdentityBridge();
     containers = ContainerService(bridge: bridge);
+    kube = _KubernetesImageFixture();
     server = GcmMcpServer(
       systemService: SystemService(bridge: bridge),
       containerService: containers,
+      kubernetesService: KubernetesService(
+        open: () async {
+          if (kube.targetUnavailable) {
+            throw const GcmException(
+              GcmErrorCode.runtimeUnavailable,
+              'Fixture target unavailable',
+            );
+          }
+          return kube;
+        },
+      ),
       projectService: ProjectService(
         cli: BridgeProjectCli(bridge),
         containerService: containers,
@@ -412,6 +427,159 @@ void main() {
     },
   );
 
+  test(
+    'reads old image protection through HTTP MCP after the tag moves',
+    () async {
+      final directory = await workspace.resolveSymbolicLinks();
+      final registry = DirectoryRegistry(File('$directory/registry'));
+      final child = await Directory('$directory/child').create();
+      final alias = await Link('$directory/alias').create(directory);
+      await registry.registerKubernetesNamespace(
+        directory,
+        'fixture',
+        'work-uid',
+      );
+      await registry.registerKubernetesNamespace(
+        child.path,
+        'fixture',
+        'child-uid',
+      );
+      await registry.registerKubernetesPublicNamespace(
+        'fixture',
+        'public-uid',
+        'shared',
+        verify: () async {},
+      );
+      final before = await registry.storage.readAsString();
+      bridge.images.clear();
+      bridge.images.addAll([
+        {
+          'reference': kube.oldId,
+          'digest': kube.oldId,
+          'repoDigests': [kube.oldManifest],
+        },
+        {'reference': 'fixture:latest', 'digest': kube.newId},
+        {'reference': 'short-id:latest', 'digest': 'abcdefabcdef'},
+      ]);
+      final (sessionId, protocolVersion) = await initialize();
+      Future<Map> call(String name, Map<String, Object?> args) async {
+        final (status, body, _) = await rpc(
+          {
+            'jsonrpc': '2.0',
+            'id': 100,
+            'method': 'tools/call',
+            'params': {'name': name, 'arguments': args},
+          },
+          sessionId: sessionId,
+          protocolVersion: protocolVersion,
+        );
+        expect(status, 200);
+        return body!['result'] as Map;
+      }
+
+      final help = await call('gcm_help', {'tool': 'project_cleanup_plan'});
+      expect(help['isError'], isNot(true));
+      Future<Map> preview([String? path]) async {
+        final result = await call('gcm_call', {
+          'tool': 'project_cleanup_plan',
+          'arguments': {'path': path ?? directory, 'mode': 'history'},
+        });
+        expect(result['isError'], isNot(true));
+        final report = result['structuredContent'] as Map;
+        expect(report['executable'], false);
+        expect(report['candidates'], isEmpty);
+        return report;
+      }
+
+      Map oldImage(Map report) => [
+        ...report['retained'] as List,
+        ...report['unassociated'] as List,
+      ].cast<Map>().singleWhere((row) => row['identity'] == kube.oldId);
+      final parentReport = await preview(alias.path);
+      expect(parentReport['path'], directory);
+      Map namespaceRow(Map report, String uid) => (report['retained'] as List)
+          .cast<Map>()
+          .singleWhere((row) => row['identity'] == uid);
+      expect(
+        namespaceRow(parentReport, 'work-uid')['reason'],
+        'namespaceProtected',
+      );
+      expect(
+        namespaceRow(parentReport, 'child-uid')['reason'],
+        'otherDirectory',
+      );
+      expect(
+        namespaceRow(parentReport, 'public-uid')['reason'],
+        'publicNamespace',
+      );
+      final childReport = await preview(child.path);
+      expect(
+        namespaceRow(childReport, 'child-uid')['reason'],
+        'namespaceProtected',
+      );
+      expect(namespaceRow(childReport, 'work-uid')['reason'], 'otherDirectory');
+      final initial = oldImage(parentReport);
+      expect(initial['reasons'], contains('kubernetesPodImageId'));
+      expect(initial['references'], contains('work/Pod/old-pod'));
+      final short = (parentReport['unassociated'] as List)
+          .cast<Map>()
+          .singleWhere((row) => row['reference'] == 'short-id:latest');
+      expect(short['reasons'], contains('identityUnknown'));
+      expect(short.containsKey('identity'), isFalse);
+      kube.podImageId = kube.oldManifest.split('@').last;
+      final bareManifest = oldImage(await preview());
+      expect(bareManifest['reasons'], contains('kubernetesPodImageId'));
+      kube.podImageId = 'sha256:${'f' * 64}';
+      final unmapped = oldImage(await preview());
+      expect(
+        unmapped['reasons'],
+        contains('kubernetesImageIdentityUnverified'),
+      );
+      expect(unmapped['references'], contains('work/Pod/old-pod'));
+      kube.oldPod = false;
+      final rollback = oldImage(await preview());
+      expect(rollback['reasons'], contains('kubernetesRollbackImage'));
+      expect(rollback['reasons'], isNot(contains('kubernetesPodImageId')));
+      expect(rollback['references'], contains('shared/ReplicaSet/previous'));
+      final denial = await call('gcm_call', {
+        'tool': 'project_cleanup_execute',
+        'arguments': {
+          'path': directory,
+          'planId': 'fixture-preview-cannot-authorize',
+          'approved': [kube.oldId],
+        },
+      });
+      expect(denial['isError'], isTrue);
+      kube.interruptReplicaSetInventory = true;
+      final partial = oldImage(await preview());
+      expect(
+        partial['reasons'],
+        containsAll([
+          'kubernetesRollbackImage',
+          'kubernetesImageInventoryIncomplete',
+        ]),
+      );
+      kube.interruptReplicaSetInventory = false;
+      kube.rollback = false;
+      kube.neverTemplate = true;
+      final cached = oldImage(await preview());
+      expect(cached['reasons'], contains('kubernetesImageIdentityUnverified'));
+      expect(cached['references'], contains('shared/Deployment/app'));
+      kube.neverTemplate = false;
+      final released = oldImage(await preview());
+      expect(released['reasons'], isNot(contains('kubernetesRollbackImage')));
+      expect(released['references'], isEmpty);
+      kube.targetUnavailable = true;
+      final disconnected = oldImage(await preview());
+      expect(
+        disconnected['reasons'],
+        contains('kubernetesImageInventoryIncomplete'),
+      );
+      expect(bridge.deletedImages, isEmpty);
+      expect(await registry.storage.readAsString(), before);
+    },
+  );
+
   test('system_status 返回结构化结果（两级错误模型成功路径）', () async {
     final (sessionId, protocolVersion) = await initialize();
     final (status, body, _) = await rpc(
@@ -590,6 +758,117 @@ void main() {
       isEmpty,
     );
   });
+}
+
+class _KubernetesImageFixture implements KubernetesReadSession {
+  final oldId = 'sha256:${'a' * 64}';
+  final newId = 'sha256:${'b' * 64}';
+  final oldManifest = 'docker.io/library/fixture@sha256:${'c' * 64}';
+  bool oldPod = true;
+  bool rollback = true;
+  bool interruptReplicaSetInventory = false;
+  bool targetUnavailable = false;
+  bool neverTemplate = false;
+  String? podImageId;
+
+  @override
+  final target = KubernetesTarget(
+    id: 'fixture',
+    context: 'fixture',
+    server: Uri.parse('http://127.0.0.1'),
+  );
+
+  @override
+  Future<Map<String, dynamic>> get(String path) async {
+    final uri = Uri.parse(path);
+    final api = uri.path;
+    if (uri.queryParameters['continue'] == 'next') {
+      throw const GcmException(
+        GcmErrorCode.runtimeUnavailable,
+        'Fixture page interrupted',
+      );
+    }
+    Map<String, dynamic> namespace(String name, String uid) => {
+      'metadata': {'name': name, 'uid': uid},
+    };
+    Map<String, dynamic> pods(String image, {bool never = false}) => {
+      'containers': [
+        {'name': 'main', 'image': image, if (never) 'imagePullPolicy': 'Never'},
+      ],
+    };
+    Map<String, dynamic> deployment() => {
+      'metadata': {'namespace': 'shared', 'name': 'app', 'uid': 'deployment'},
+      'spec': {
+        if (neverTemplate) 'replicas': 0,
+        'template': {'spec': pods('fixture:latest', never: neverTemplate)},
+      },
+    };
+    final items = switch (api) {
+      '/api/v1/namespaces' => [
+        namespace('work', 'work-uid'),
+        namespace('shared', 'public-uid'),
+        namespace('child', 'child-uid'),
+      ],
+      '/apis/apps/v1/deployments' => [deployment()],
+      '/apis/apps/v1/replicasets' when rollback => [
+        {
+          'metadata': {
+            'namespace': 'shared',
+            'name': 'previous',
+            'uid': 'rs-old',
+            'ownerReferences': [
+              {
+                'kind': 'Deployment',
+                'apiVersion': 'apps/v1',
+                'name': 'app',
+                'uid': 'deployment',
+                'controller': true,
+              },
+            ],
+          },
+          'spec': {
+            'replicas': 0,
+            'template': {'spec': pods(oldManifest)},
+          },
+        },
+      ],
+      '/api/v1/pods' when oldPod => [
+        {
+          'metadata': {
+            'namespace': 'work',
+            'name': 'old-pod',
+            'uid': 'old-pod',
+          },
+          'spec': pods('fixture:latest'),
+          'status': {
+            'containerStatuses': [
+              {
+                'name': 'main',
+                'imageID': 'containerd://${podImageId ?? oldId}',
+              },
+            ],
+          },
+        },
+      ],
+      _ => <Map<String, dynamic>>[],
+    };
+    if (api == '/api/v1/namespaces/work') return namespace('work', 'work-uid');
+    if (api == '/api/v1/namespaces/child') {
+      return namespace('child', 'child-uid');
+    }
+    return {
+      'metadata': {
+        'continue':
+            api == '/apis/apps/v1/replicasets' && interruptReplicaSetInventory
+            ? 'next'
+            : '',
+      },
+      'items': items,
+    };
+  }
+
+  @override
+  void close() {}
 }
 
 class _DockerIdentityBridge extends FakeContainerBridge {

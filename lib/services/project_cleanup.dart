@@ -16,6 +16,7 @@ import 'errors.dart';
 import 'image_deletion_audit.dart';
 import 'image_models.dart';
 import 'image_service.dart';
+import 'kubernetes_service.dart' show KubernetesImageReferences;
 
 part 'directory_cleanup_preview.dart';
 

@@ -648,6 +648,7 @@ class DockerContainerBridge
         rows.add({
           'reference': tag,
           'digest': raw['Id'],
+          'repoDigests': raw['RepoDigests'],
           'sizeBytes': raw['Size'],
           'createdAt': raw['Created'],
         });
