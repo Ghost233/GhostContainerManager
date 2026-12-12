@@ -97,13 +97,14 @@ Future<void> _appendWorkspaceNetworkCandidates({
   required List<Map<String, Object?>> retained,
   required bool Function(String id, Object? project) isPausedDependency,
   required ReadWorkspaceNetworkReferences? readReferences,
+  Map<String, Map<String, dynamic>>? observedInventory,
 }) async {
   final registered = (await registry.query(path))
       .where((r) => r.startsWith('compose-network:'))
       .map((r) => r.substring(16))
       .toSet();
   if (registered.isEmpty) return;
-  final inventory = await _workspaceNetworkInventory(run);
+  final inventory = observedInventory ?? await _workspaceNetworkInventory(run);
   final owned = await registry.currentContainerIds(path);
   for (final id in registered) {
     final network = inventory[id];

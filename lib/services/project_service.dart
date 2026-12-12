@@ -27,6 +27,7 @@ import 'image_service.dart';
 import 'kubernetes_service.dart';
 import 'project_build_log_store.dart';
 import 'project_cleanup.dart';
+import 'resource_protection.dart';
 
 part 'project_service_image_history.dart';
 part 'project_startup_inventory.dart';
@@ -35,6 +36,13 @@ const projectLabel = 'com.ghost233.project';
 const projectTestRoleLabel = 'com.ghost233.role';
 const localRegistryPrefix = '127.0.0.1:5056';
 const maxProjectOutputBytes = 64 * 1024;
+
+extension ProjectDesktopProtection on ProjectService {
+  Future<Map<ResourceKey, ResourceProtection>> readResourceProtection(
+    String kind, {
+    KubernetesService? kubernetes,
+  }) => _cleanup.readResourceProtection(directoryRegistry, kind, kubernetes);
+}
 
 /// One-shot and streaming CLI operations required by the project workflow.
 /// The production adapter is wired outside this stage; tests use a fake.

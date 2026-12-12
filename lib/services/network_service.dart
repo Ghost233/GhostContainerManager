@@ -5,6 +5,7 @@ library;
 import 'dart:convert';
 
 import '../bridge/container_bridge.dart';
+import 'container_models.dart';
 import 'container_service.dart';
 import 'errors.dart';
 
@@ -12,6 +13,7 @@ import 'errors.dart';
 class NetworkInfo {
   const NetworkInfo({
     required this.id,
+    this.nativeId,
     required this.plugin,
     required this.mode,
     this.subnet,
@@ -22,6 +24,7 @@ class NetworkInfo {
   });
 
   final String id;
+  final String? nativeId;
   final String plugin;
   final String mode;
 
@@ -109,6 +112,7 @@ class NetworkService {
         .map(
           (info) => NetworkInfo(
             id: info.id,
+            nativeId: info.nativeId,
             plugin: info.plugin,
             mode: info.mode,
             subnet: info.subnet,
@@ -118,7 +122,8 @@ class NetworkService {
             containerCount: containers
                 .where(
                   (container) => container.networks.any(
-                    (attachment) => attachment.network == info.id,
+                    (attachment) =>
+                        _matchesNetwork(container, attachment, info),
                   ),
                 )
                 .length,
@@ -128,11 +133,15 @@ class NetworkService {
   }
 
   /// One network plus its member containers ([id] is the network name).
-  Future<NetworkDetail> getNetwork(String id) async {
+  Future<NetworkDetail> getNetwork(
+    String id, {
+    String? expectedNativeId,
+  }) async {
     final networks = await listNetworks();
     NetworkInfo? match;
     for (final network in networks) {
-      if (network.id == id) {
+      if (network.id == id &&
+          (expectedNativeId == null || network.nativeId == expectedNativeId)) {
         match = network;
         break;
       }
@@ -150,7 +159,7 @@ class NetworkService {
     final members = <NetworkMember>[];
     for (final container in containers) {
       for (final attachment in container.networks) {
-        if (attachment.network == id) {
+        if (_matchesNetwork(container, attachment, match)) {
           members.add(
             NetworkMember(
               containerId: container.id,
@@ -162,6 +171,21 @@ class NetworkService {
       }
     }
     return NetworkDetail(info: match, containers: List.unmodifiable(members));
+  }
+
+  static bool _matchesNetwork(
+    ContainerSnapshotInfo container,
+    ContainerNetworkAttachment attachment,
+    NetworkInfo network,
+  ) {
+    if (attachment.network != network.id) return false;
+    final nativeId = network.nativeId;
+    if (nativeId == null) return true;
+    final raw = container.rawConfiguration['docker'];
+    final settings = raw is Map ? raw['NetworkSettings'] : null;
+    final networks = settings is Map ? settings['Networks'] : null;
+    final attached = networks is Map ? networks[network.id] : null;
+    return attached is Map && attached['NetworkID'] == nativeId;
   }
 
   /// Parses the `network ls --format json` array (wire locked against CLI
@@ -203,6 +227,7 @@ class NetworkService {
       result.add(
         NetworkInfo(
           id: id,
+          nativeId: config['Id'] as String?,
           plugin: config['Driver'] as String? ?? '',
           mode: config['Scope'] as String? ?? '',
           subnet: status['Subnet'] as String?,
@@ -217,7 +242,7 @@ class NetworkService {
   }
 
   static void _ensureOk(BridgeCommandResult result, String operation) {
-    if (result.exitCode == 0) return;
+    if (result.ok && !result.outputMayBeIncomplete) return;
     throw GcmException(
       GcmErrorCode.internal,
       'container $operation failed (exit ${result.exitCode}).',

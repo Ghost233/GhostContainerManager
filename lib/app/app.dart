@@ -109,7 +109,10 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       audit.startMaintenance();
       _auditLifecycle = AppLifecycleListener(onResume: audit.startMaintenance);
     }
-    _mountService = MountService(containerService: _containerService);
+    _mountService = MountService(
+      containerService: _containerService,
+      bridge: bridge,
+    );
     _networkService = NetworkService(
       bridge: bridge,
       containerService: _containerService,

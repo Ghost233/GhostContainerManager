@@ -9,6 +9,7 @@ import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/project_cleanup.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
+import 'package:ghost_container_manager/services/resource_protection.dart';
 
 import 'project_service_test.dart' show FakeProjectCli;
 import 'container_service_test.dart' show snapshotPayload;
@@ -230,6 +231,14 @@ void main() {
       final id = bridge.networkId;
       await registry.register(path, 'compose-network:$id');
       final plan = await service.planWorkspaceRelease(path: path);
+      for (var refresh = 0; refresh < 2; refresh++) {
+        final groups = await service.readResourceProtection('network');
+        expect(
+          groups[(kind: 'network', identity: id)]?.group,
+          ResourceProtectionGroup.reclaimable,
+        );
+        expect(bridge.removals, isEmpty);
+      }
       final result = await service.executeProjectCleanup(
         path: path,
         planId: plan['planId'] as String,

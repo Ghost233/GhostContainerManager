@@ -23,6 +23,9 @@ import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart';
+import '../../services/resource_protection.dart';
+import '../../ui/desktop_layout.dart';
+import '../resource_browser.dart';
 import '../system/readiness_controller.dart';
 
 /// 镜像列表页：工具栏（搜索/计数/拉取/刷新）+ 行列表。
@@ -32,9 +35,13 @@ class ImagesPage extends StatefulWidget {
     required this.service,
     required this.controller,
     required this.onOpenRuntime,
+    this.layout,
+    this.readProtection,
   });
 
   final ImageService service;
+  final DesktopLayout? layout;
+  final ReadResourceProtection? readProtection;
   final ReadinessController controller;
 
   /// 「打开引导检查」次按钮（跳到运行时页），与占位页语义一致。
@@ -48,8 +55,8 @@ class _ImagesPageState extends State<ImagesPage> {
   List<ImageInfo> _images = const [];
   bool _loading = true;
   Object? _error;
-  String _search = '';
-  String? _selectedReference;
+  Map<ResourceKey, ResourceProtection> _protection = const {};
+  bool _refreshing = false;
   final Set<String> _deleting = <String>{};
   bool _importing = false;
 
@@ -77,18 +84,17 @@ class _ImagesPageState extends State<ImagesPage> {
   }
 
   Future<void> _refresh() async {
+    if (_refreshing) return;
+    setState(() => _refreshing = true);
     try {
       final images = await widget.service.listImages();
+      final protection = await widget.readProtection?.call('image');
       if (!mounted) return;
       setState(() {
         _images = images;
         _loading = false;
         _error = null;
-        // 选中镜像被删除时退回列表。
-        if (_selectedReference != null &&
-            !images.any((i) => i.reference == _selectedReference)) {
-          _selectedReference = null;
-        }
+        _protection = protection ?? const {};
       });
     } catch (e) {
       if (mounted) {
@@ -97,15 +103,9 @@ class _ImagesPageState extends State<ImagesPage> {
           _error = e;
         });
       }
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
     }
-  }
-
-  List<ImageInfo> get _filtered {
-    final query = _search.trim().toLowerCase();
-    if (query.isEmpty) return _images;
-    return _images
-        .where((i) => i.displayReference.toLowerCase().contains(query))
-        .toList(growable: false);
   }
 
   Future<void> _openPullDialog() async {
@@ -147,6 +147,7 @@ class _ImagesPageState extends State<ImagesPage> {
   }
 
   Future<void> _confirmDelete(ImageInfo image) async {
+    if (!_canDelete(image)) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -161,6 +162,7 @@ class _ImagesPageState extends State<ImagesPage> {
         title: const Text('删除镜像'),
         actions: [
           TextButton(
+            autofocus: true,
             onPressed: () => Navigator.of(context).pop(false),
             child: const Text('取消'),
           ),
@@ -174,9 +176,21 @@ class _ImagesPageState extends State<ImagesPage> {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true || !mounted || !_canDelete(image)) return;
     setState(() => _deleting.add(image.reference));
     try {
+      if (widget.readProtection case final read?) {
+        final evidence = (await read(
+          'image',
+        ))[(kind: 'image', identity: image.digest!)];
+        if (!mounted) return;
+        if (evidence == null || !_deletable(evidence)) {
+          throw const GcmException(
+            GcmErrorCode.conflict,
+            '镜像保护状态已改变，请刷新并查看引用与保护。',
+          );
+        }
+      }
       final audit = await widget.service.delete(
         image.reference,
         expectedImageId: image.digest,
@@ -226,15 +240,6 @@ class _ImagesPageState extends State<ImagesPage> {
         onOpenRuntime: widget.onOpenRuntime,
       );
     }
-    final selected = _selectedReference;
-    if (selected != null) {
-      return _ImageDetailView(
-        key: ValueKey(selected),
-        service: widget.service,
-        reference: selected,
-        onBack: () => setState(() => _selectedReference = null),
-      );
-    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -246,33 +251,19 @@ class _ImagesPageState extends State<ImagesPage> {
 
   Widget _buildToolbar(BuildContext context) {
     final theme = Theme.of(context);
-    final dangling = _images.where((i) => i.isDangling).length;
+    final unique = _images.map(_identity).toSet();
+    final dangling = _images
+        .where((image) => image.isDangling)
+        .map(_identity)
+        .toSet();
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 12, 24, 8),
-      child: Row(
+      child: Wrap(
+        spacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          Flexible(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 280),
-              child: SizedBox(
-                height: 32,
-                child: TextField(
-                  decoration: const InputDecoration(
-                    hintText: '搜索镜像',
-                    prefixIcon: Icon(Icons.search, size: 18),
-                    isDense: true,
-                    contentPadding: EdgeInsets.symmetric(vertical: 8),
-                    border: OutlineInputBorder(),
-                  ),
-                  style: theme.textTheme.bodySmall,
-                  onChanged: (value) => setState(() => _search = value),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 16),
           Text(
-            '共 ${_images.length} 个镜像（悬空 $dangling）',
+            '共 ${unique.length} 个镜像（悬空 ${dangling.length}）',
             style: theme.textTheme.bodySmall?.copyWith(
               color: theme.colorScheme.outline,
             ),
@@ -309,87 +300,129 @@ class _ImagesPageState extends State<ImagesPage> {
     if (_error != null && _images.isEmpty) {
       return _ErrorState(error: _error!, onRetry: _refresh);
     }
-    final rows = _filtered;
-    if (rows.isEmpty) {
-      return _search.isEmpty
-          ? _EmptyState(onPull: _openPullDialog)
-          : Center(child: Text('没有匹配「$_search」的镜像'));
+    final identities = <String, Map<String, ImageInfo>>{};
+    for (final image in _images) {
+      identities.putIfAbsent(_identity(image), () => {})[image.reference] =
+          image;
     }
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
-      itemCount: rows.length,
-      itemBuilder: (context, index) {
-        final image = rows[index];
-        return _ImageRow(
-          image: image,
-          deleting: _deleting.contains(image.reference),
-          onTap: () => setState(() => _selectedReference = image.reference),
-          onDelete: () => _confirmDelete(image),
+    final aliases = <String, List<ImageInfo>>{
+      for (final entry in identities.entries)
+        entry.key: entry.value.values.toList(),
+    };
+    final grouped = [
+      for (final entry in aliases.entries) _row(entry.key, entry.value),
+    ];
+    final raw = <ResourceRow>[];
+    for (final entry in identities.entries) {
+      for (final image in entry.value.values) {
+        final id = '${entry.key}:${image.reference}';
+        aliases[id] = [image];
+        raw.add(_row(id, [image]));
+      }
+    }
+    final browser = ResourceBrowser(
+      page: '镜像',
+      rows: grouped,
+      raw: raw,
+      layout: widget.layout,
+      empty: _EmptyState(onPull: _openPullDialog),
+      detail: (row, back) {
+        final tags = aliases[row.id]!;
+        final image = tags.first;
+        return ResourceDetailTabs(
+          onBack: back,
+          backLabel: '返回镜像列表',
+          tabs: {
+            '信息': _ImageDetailView(
+              key: ValueKey(image.reference),
+              service: widget.service,
+              reference: image.reference,
+              expectedId: image.digest,
+            ),
+            '引用与保护': ResourceProtectionDetail(row: row),
+            '镜像标签': ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                for (final alias in tags)
+                  ListTile(
+                    title: CopyValue(value: alias.reference),
+                    trailing: _deleteButton(alias),
+                  ),
+              ],
+            ),
+          },
         );
       },
     );
-  }
-}
-
-class _ImageRow extends StatelessWidget {
-  const _ImageRow({
-    required this.image,
-    required this.deleting,
-    required this.onTap,
-    required this.onDelete,
-  });
-
-  final ImageInfo image;
-  final bool deleting;
-  final VoidCallback onTap;
-  final VoidCallback onDelete;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      child: ListTile(
-        onTap: onTap,
-        title: Row(
-          children: [
-            Flexible(
-              child: Text(
-                image.displayReference,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-            if (image.isDangling) ...[
-              const SizedBox(width: 8),
-              Tooltip(
-                message: '悬空镜像：未被任何容器引用，可安全删除',
-                child: Chip(
-                  label: const Text('悬空'),
-                  labelStyle: theme.textTheme.labelSmall,
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                ),
-              ),
+    return _error == null
+        ? browser
+        : Column(
+            children: [
+              Text('刷新失败：$_error'),
+              Expanded(child: browser),
             ],
-          ],
-        ),
-        subtitle: Text(
-          [
-            formatImageSize(image.sizeBytes),
-            if (image.createdAt != null) _formatDate(image.createdAt!),
-          ].join(' · '),
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: theme.colorScheme.outline,
-          ),
-        ),
-        trailing: IconButton(
-          tooltip: deleting ? '删除中' : '删除',
-          icon: deleting
-              ? const GcmInlineSpinner()
-              : const Icon(Icons.delete_outline, size: 18),
-          onPressed: deleting ? null : onDelete,
-        ),
+          );
+  }
+
+  String _identity(ImageInfo image) => switch (image.digest) {
+    final String id when isFullImageId(id) => id,
+    _ => 'ref:${image.reference}:${image.digest}:${image.createdAt}',
+  };
+
+  ResourceProtection _evidence(ImageInfo image) =>
+      _protection[(kind: 'image', identity: _identity(image))] ??
+      const ResourceProtection(
+        incomplete: true,
+        directoryKnown: false,
+        reasons: {'inventoryIncomplete'},
+      );
+
+  bool _deletable(ResourceProtection p) =>
+      !p.incomplete && !p.builtin && !p.inUse && !p.retained;
+  bool _canDelete(ImageInfo image) =>
+      !_refreshing &&
+      _error == null &&
+      isFullImageId(image.digest ?? '') &&
+      _deletable(_evidence(image));
+
+  Widget _deleteButton(ImageInfo image) {
+    final deleting = _deleting.contains(image.reference);
+    final allowed = _canDelete(image);
+    return IconButton(
+      tooltip: deleting
+          ? '删除中'
+          : allowed
+          ? '删除'
+          : '不可删除，查看引用与保护',
+      icon: deleting
+          ? const GcmInlineSpinner()
+          : const Icon(Icons.delete_outline, size: 18),
+      onPressed: deleting || !allowed ? null : () => _confirmDelete(image),
+    );
+  }
+
+  ResourceRow _row(String id, List<ImageInfo> aliases) {
+    final image = aliases.first;
+    final evidence = _evidence(image);
+    return ResourceRow(
+      id: id,
+      name: image.displayReference,
+      type: image.isDangling ? '悬空' : '已标记',
+      searchTerms: aliases.expand(
+        (alias) => [alias.displayReference, ...alias.repoDigests],
       ),
+      protection: evidence,
+      subtitle: Wrap(
+        spacing: 8,
+        children: [
+          Text(formatImageSize(image.sizeBytes)),
+          if (image.createdAt != null) Text(_formatDate(image.createdAt!)),
+          if (image.isDangling) const Text('悬空'),
+          if (aliases.length > 1) Text('${aliases.length} 个标签'),
+          if (evidence.incomplete) const Text('待核实'),
+        ],
+      ),
+      trailing: aliases.length == 1 ? _deleteButton(image) : null,
     );
   }
 }
@@ -462,12 +495,12 @@ class _ImageDetailView extends StatefulWidget {
     super.key,
     required this.service,
     required this.reference,
-    required this.onBack,
+    required this.expectedId,
   });
 
   final ImageService service;
   final String reference;
-  final VoidCallback onBack;
+  final String? expectedId;
 
   @override
   State<_ImageDetailView> createState() => _ImageDetailViewState();
@@ -488,6 +521,10 @@ class _ImageDetailViewState extends State<_ImageDetailView> {
       );
       if (file == null || !mounted) return;
       final path = file.path.endsWith('.tar') ? file.path : '${file.path}.tar';
+      final current = await widget.service.inspect(widget.reference);
+      if (current.digest == null || current.digest != widget.expectedId) {
+        throw StateError('镜像标签指向的 ID 已变更，请刷新列表。');
+      }
       final receipt = await widget.service.archives.save(
         widget.reference,
         path,
@@ -535,6 +572,9 @@ class _ImageDetailViewState extends State<_ImageDetailView> {
   Future<void> _load() async {
     try {
       final inspection = await widget.service.inspect(widget.reference);
+      if (widget.expectedId != null && inspection.digest != widget.expectedId) {
+        throw StateError('镜像标签指向的 ID 已变更，请刷新列表。');
+      }
       if (mounted) setState(() => _inspection = inspection);
     } catch (e) {
       if (mounted) setState(() => _error = e);
@@ -549,12 +589,6 @@ class _ImageDetailViewState extends State<_ImageDetailView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          TextButton.icon(
-            onPressed: widget.onBack,
-            icon: const Icon(Icons.arrow_back, size: 18),
-            label: const Text('返回镜像列表'),
-          ),
-          const SizedBox(height: 8),
           Row(
             children: [
               Expanded(

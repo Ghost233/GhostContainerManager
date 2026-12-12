@@ -9,8 +9,32 @@ import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/docker_volume_identity.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/project_cleanup.dart';
+import 'package:ghost_container_manager/services/resource_protection.dart';
 
 void main() {
+  test(
+    'desktop volume grouping observes the outer cleanup retention guard',
+    () async {
+      final fixture = await _Fixture.create();
+      final candidate = await fixture.candidate();
+      final key = (kind: 'volume', identity: candidate['identity']! as String);
+      Future<ResourceProtection?> observe() async => (await fixture.cleanup
+          .readResourceProtection(fixture.registry, 'volume', null))[key];
+      expect((await observe())?.group, ResourceProtectionGroup.reclaimable);
+      await fixture.registry.setCleanupPolicy(
+        fixture.path,
+        expectedIdentity: (await fixture.registry.directoryIdentity(
+          fixture.path,
+        ))!,
+        longTermRetention: true,
+      );
+      final protection = await observe();
+      expect(protection?.group, ResourceProtectionGroup.retained);
+      expect(protection?.reasons, contains('longTermRetention'));
+      expect(fixture.removals, isEmpty);
+    },
+  );
+
   test(
     'Docker readback distinguishes verified absence from unknown data',
     () async {

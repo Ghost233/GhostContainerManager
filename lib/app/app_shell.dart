@@ -378,6 +378,11 @@ class _AppShellState extends State<AppShell> {
       case '镜像':
         return ImagesPage(
           service: widget.images,
+          layout: _layout,
+          readProtection: (kind) => widget.projects.readResourceProtection(
+            kind,
+            kubernetes: widget.kubernetes,
+          ),
           controller: widget.readiness,
           onOpenRuntime: () =>
               setState(() => _selected = kSidebarItems.indexOf('运行时')),
@@ -385,6 +390,11 @@ class _AppShellState extends State<AppShell> {
       case '挂载':
         return MountsPage(
           service: widget.mounts,
+          layout: _layout,
+          readProtection: (kind) => widget.projects.readResourceProtection(
+            kind,
+            kubernetes: widget.kubernetes,
+          ),
           controller: widget.readiness,
           onOpenRuntime: () =>
               setState(() => _selected = kSidebarItems.indexOf('运行时')),
@@ -392,6 +402,11 @@ class _AppShellState extends State<AppShell> {
       case '网络':
         return NetworksPage(
           service: widget.networks,
+          layout: _layout,
+          readProtection: (kind) => widget.projects.readResourceProtection(
+            kind,
+            kubernetes: widget.kubernetes,
+          ),
           controller: widget.readiness,
           onOpenRuntime: () =>
               setState(() => _selected = kSidebarItems.indexOf('运行时')),

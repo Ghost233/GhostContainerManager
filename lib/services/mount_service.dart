@@ -2,7 +2,9 @@ library;
 
 // ignore_for_file: prefer_initializing_formals
 
+import '../bridge/container_bridge.dart';
 import 'container_service.dart';
+import 'docker_volume_identity.dart';
 import 'errors.dart';
 
 /// One container's use of a mount source.
@@ -28,6 +30,8 @@ class MountInfo {
     required this.type,
     this.source,
     required this.usedBy,
+    this.nativeId,
+    this.driver,
   });
 
   /// Stable identifier: host source path, or `tmpfs:<destination>`.
@@ -40,6 +44,8 @@ class MountInfo {
   final String? source;
 
   final List<MountUsage> usedBy;
+  final String? nativeId;
+  final String? driver;
 
   /// True when every referencing container mounts this source read-only.
   bool get fullyReadOnly => usedBy.every((usage) => usage.readOnly);
@@ -67,10 +73,47 @@ class MountInfo {
 /// Mount reads cover every container regardless of state (default
 /// [ContainerQuery] includes stopped containers).
 class MountService {
-  MountService({required ContainerService containerService})
-    : _containerService = containerService;
+  MountService({
+    required ContainerService containerService,
+    ContainerBridge? bridge,
+  }) : _containerService = containerService,
+       _bridge = bridge;
 
   final ContainerService _containerService;
+  final ContainerBridge? _bridge;
+
+  /// Desktop volume inventory includes volumes with no current mounts.
+  Future<List<MountInfo>> listVolumes(List<MountInfo> mounts) async {
+    final bridge = _bridge;
+    if (bridge == null) {
+      return mounts.where((row) => row.type == 'volume').toList();
+    }
+    final engine = await _containerService.readEngineId();
+    final names = await readDockerVolumeNames(bridge.cliRun);
+    final volumeMounts = {
+      for (final mount in mounts)
+        if (mount.type == 'volume') mount.name: mount,
+    };
+    final volumes = <MountInfo>[];
+    for (final name in names) {
+      final row = await inspectDockerVolume(bridge.cliRun, name);
+      volumes.add(
+        MountInfo(
+          name: name,
+          type: 'volume',
+          source: row['Mountpoint'] as String?,
+          driver: row['Driver'] as String?,
+          nativeId: engine == null ? null : dockerVolumeIdentity(row, engine),
+          usedBy: volumeMounts[name]?.usedBy ?? const [],
+        ),
+      );
+    }
+    if (engine != await _containerService.readEngineId() ||
+        !names.containsAll(volumeMounts.keys)) {
+      throw const GcmException(GcmErrorCode.conflict, 'Docker 卷清单已改变，请刷新。');
+    }
+    return volumes;
+  }
 
   /// All mounts aggregated by source, including stopped containers (mount
   /// config exists independently of run state).
@@ -78,13 +121,13 @@ class MountService {
     final containers = await _containerService.listContainers(
       const ContainerQuery(),
     );
-    final byName = <String, _MutableMount>{};
+    final byName = <(String, String), _MutableMount>{};
     for (final container in containers) {
       for (final parsed in _parseMounts(container.rawConfiguration['mounts'])) {
         final name = parsed.name;
         byName
             .putIfAbsent(
-              name,
+              (parsed.type, name),
               () => _MutableMount(
                 name: name,
                 type: parsed.type,

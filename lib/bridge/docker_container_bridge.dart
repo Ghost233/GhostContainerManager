@@ -588,7 +588,7 @@ class DockerContainerBridge
   @override
   Future<BridgeCommandResult> networkList() async {
     final result = await cliRun(['network', 'ls', '--quiet']);
-    if (!result.ok) return result;
+    if (!result.ok || result.outputMayBeIncomplete) return result;
     final ids = result.stdout
         .split(RegExp(r'\s+'))
         .where((s) => s.isNotEmpty)

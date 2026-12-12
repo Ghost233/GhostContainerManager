@@ -20,6 +20,7 @@ import 'package:ghost_container_manager/services/project_cleanup.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import 'package:ghost_container_manager/services/kubernetes_test_run.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
+import 'package:ghost_container_manager/services/resource_protection.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
 
 import '../services/container_service_test.dart' show snapshotPayload;
@@ -2061,6 +2062,8 @@ void main() {
       stderr: '',
     );
     final paused = ['a' * 64, 'b' * 64, 'c' * 64];
+    final pausedImage = 'sha256:${'7' * 64}';
+    bridge.images.add({'reference': 'fixture:paused', 'digest': pausedImage});
     final stopped = 'd' * 64;
     final failed = 'e' * 64;
     final shared = 'f' * 64;
@@ -2083,6 +2086,7 @@ void main() {
       (row['configuration'] as Map)['docker'] = <String, Object?>{
         'Id': id,
         'ExecIDs': null,
+        if (paused.contains(id)) 'Image': pausedImage,
         'State': <String, Object?>{
           'Status': id == stopped ? 'exited' : 'running',
           'Running': id != stopped,
@@ -2158,6 +2162,11 @@ void main() {
     );
     expect(ids(pauseResult['failed']), [failed]);
     expect(bridge.stopCalls, 4);
+    final protected = (await projects.readResourceProtection(
+      'image',
+    ))[(kind: 'image', identity: pausedImage)];
+    expect(protected?.group, ResourceProtectionGroup.inUse);
+    expect(protected?.reasons, contains('pausedThisRun'));
     await registry.setCleanupPolicy(path, longTermRetention: false);
     final blockedRelease =
         (await execute(oldRelease, [paused.first]))['structuredContent'] as Map;

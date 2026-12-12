@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/features/mounts/mounts_page.dart';
@@ -11,6 +14,28 @@ import 'package:ghost_container_manager/ui/components.dart';
 
 import '../../services/mount_service_test.dart'
     show payloadWithMounts, virtiofsMount;
+
+class _VolumeBridge extends FakeContainerBridge {
+  @override
+  Future<BridgeCommandResult> cliRun(
+    List<String> arguments, {
+    Duration? timeout,
+  }) async {
+    final String? output = switch (arguments) {
+      ['volume', 'ls', '--quiet'] => 'detached_cache\n',
+      ['volume', 'inspect', 'detached_cache'] => jsonEncode([
+        {
+          'Name': 'detached_cache',
+          'Mountpoint': '/volumes/cache',
+          'Driver': 'local',
+        },
+      ]),
+      _ => null,
+    };
+    if (output == null) return super.cliRun(arguments, timeout: timeout);
+    return BridgeCommandResult(exitCode: 0, stdout: output, stderr: '');
+  }
+}
 
 Future<ReadinessController> _readyReadiness(FakeContainerBridge fake) async {
   final controller = ReadinessController(
@@ -28,7 +53,7 @@ void main() {
     fake = FakeContainerBridge();
   });
 
-  Future<void> pump(WidgetTester tester) async {
+  Future<void> pump(WidgetTester tester, {bool listVolumes = false}) async {
     final readiness = await _readyReadiness(fake);
     await tester.pumpWidget(
       MaterialApp(
@@ -36,6 +61,7 @@ void main() {
           body: MountsPage(
             service: MountService(
               containerService: ContainerService(bridge: fake),
+              bridge: listVolumes ? fake : null,
             ),
             controller: readiness,
             onOpenRuntime: () {},
@@ -79,6 +105,9 @@ void main() {
     await pump(tester);
 
     expect(find.text('挂载'), findsOneWidget);
+    expect(find.text('使用中'), findsOneWidget);
+    await tester.tap(find.text('/Users/x/site'));
+    await tester.pumpAndSettle();
     expect(find.byType(SectionCard), findsOneWidget);
     // 卡片化后标题与「主机路径」CopyValue 均显示来源路径。
     expect(find.text('/Users/x/site'), findsNWidgets(2));
@@ -95,6 +124,22 @@ void main() {
     expect(find.byIcon(Icons.add), findsNothing);
     expect(find.byIcon(Icons.delete), findsNothing);
     expect(find.byIcon(Icons.edit), findsNothing);
+  });
+
+  testWidgets('无容器引用的命名卷仍可查，原始视图保留容器挂载', (tester) async {
+    fake = _VolumeBridge()
+      ..containers = [
+        payloadWithMounts('web', [
+          virtiofsMount('/Users/x/site', '/usr/share'),
+        ]),
+      ];
+    await pump(tester, listVolumes: true);
+    expect(find.text('detached_cache'), findsOneWidget);
+    expect(find.text('待确认'), findsOneWidget);
+    await tester.tap(find.text('原始视图'));
+    await tester.pumpAndSettle();
+    expect(find.text('detached_cache'), findsNothing);
+    expect(find.text('/Users/x/site'), findsOneWidget);
   });
 
   testWidgets('ready 且无挂载：空态文案', (tester) async {

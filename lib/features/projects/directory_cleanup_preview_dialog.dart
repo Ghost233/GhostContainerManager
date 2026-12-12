@@ -1301,6 +1301,23 @@ String cleanupReasonLabel(Object reason) {
     'persistentData' => '持久数据受保护',
     'identityChanged' => '原生身份已变化',
     'inventoryIncomplete' => '资源盘点不完整',
+    'builtin' => 'Docker 内置网络',
+    'keep' => '资源已显式保留',
+    'containerReference' || 'attachedContainer' => '仍有容器引用',
+    'pausedThisRun' => '本次运行已暂停，保留恢复所需资源',
+    'longTermRetention' => '管理目录已设置长期保留',
+    'deletePending' => '删除操作尚待核实',
+    'operationPending' => '仍有操作待处理',
+    'attachmentsUnverified' => '网络关联尚未核实',
+    'identityUnverified' || 'ownershipUnverified' => '资源身份或归属尚未核实',
+    'replacementUnverified' => '尚未核实替代版本',
+    'composeImageReference' ||
+    'composeNetworkReference' ||
+    'composeVolumeReference' => '仍有 Compose 配置引用',
+    'kubernetesTemplateImage' => 'Kubernetes 工作负载模板引用',
+    'kubernetesNeverImage' => 'Kubernetes 使用禁止拉取策略的镜像',
+    'kubernetesPodImageId' => 'Kubernetes 实例正在引用镜像',
+    'kubernetesRollbackImage' => 'Kubernetes 回滚版本引用',
     _ => null,
   };
   return label == null ? reason.toString() : '$label（$reason）';

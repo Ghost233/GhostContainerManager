@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
@@ -8,6 +9,7 @@ import 'package:ghost_container_manager/features/images/images_page.dart';
 import 'package:ghost_container_manager/features/system/readiness_controller.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
+import 'package:ghost_container_manager/services/resource_protection.dart';
 import 'package:ghost_container_manager/ui/components.dart';
 
 class _GatedDeleteBridge extends FakeContainerBridge {
@@ -25,11 +27,12 @@ class _GatedDeleteBridge extends FakeContainerBridge {
 Map<String, Object?> imagePayload({
   required String reference,
   int sizeBytes = 4096,
+  String digestCharacter = 'a',
   String? createdAt = '2026-10-20T08:00:00Z',
 }) {
   return <String, Object?>{
     'reference': reference,
-    'digest': 'sha256:${'a' * 64}',
+    'digest': 'sha256:${digestCharacter * 64}',
     'mediaType': 'application/vnd.oci.image.index.v1+json',
     'sizeBytes': sizeBytes,
     'createdAt': ?createdAt,
@@ -61,6 +64,11 @@ Future<(FakeContainerBridge, ImageService)> _pumpPage(
           service: service,
           controller: readiness,
           onOpenRuntime: () {},
+          readProtection: (_) async => {
+            for (final row in fake.images)
+              (kind: 'image', identity: row['digest']! as String):
+                  const ResourceProtection(),
+          },
         ),
       ),
     ),
@@ -71,11 +79,37 @@ Future<(FakeContainerBridge, ImageService)> _pumpPage(
 
 void main() {
   group('ImagesPage 列表', () {
+    testWidgets('同一镜像 ID 的多个标签在保护视图只出现一次', (tester) async {
+      final fake = FakeContainerBridge()
+        ..images = [
+          imagePayload(reference: 'demo:one'),
+          imagePayload(reference: 'demo:two'),
+        ];
+      await _pumpPage(tester, fake);
+
+      expect(find.text('待确认'), findsOneWidget);
+      expect(find.text('demo:one'), findsOneWidget);
+      expect(find.text('demo:two'), findsNothing);
+
+      await tester.enterText(find.byType(TextField).first, 'demo:two');
+      await tester.pumpAndSettle();
+      expect(find.text('待确认'), findsOneWidget);
+      await tester.tap(find.text('demo:one'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('镜像标签'));
+      await tester.pumpAndSettle();
+      expect(find.text('demo:two'), findsOneWidget);
+    });
+
     testWidgets('展示镜像行、悬空标记与计数', (tester) async {
       final fake = FakeContainerBridge()
         ..images = <Map<String, Object?>>[
           imagePayload(reference: 'docker.io/library/alpine:3.19'),
-          imagePayload(reference: 'docker.io/library/oldbase', sizeBytes: 2048),
+          imagePayload(
+            reference: 'docker.io/library/oldbase',
+            sizeBytes: 2048,
+            digestCharacter: 'b',
+          ),
         ];
       await _pumpPage(tester, fake);
 
@@ -89,7 +123,10 @@ void main() {
       final fake = FakeContainerBridge()
         ..images = <Map<String, Object?>>[
           imagePayload(reference: 'docker.io/library/alpine:3.19'),
-          imagePayload(reference: 'docker.io/library/nginx:latest'),
+          imagePayload(
+            reference: 'docker.io/library/nginx:latest',
+            digestCharacter: 'b',
+          ),
         ];
       await _pumpPage(tester, fake);
 
@@ -198,7 +235,7 @@ void main() {
 
       final row = find.ancestor(
         of: find.text(reference),
-        matching: find.byType(Card),
+        matching: find.byType(ListTile),
       );
       final spinner = find.descendant(
         of: row,
@@ -225,9 +262,10 @@ void main() {
 
       await tester.tap(find.byTooltip('删除'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('取消'));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
 
+      expect(find.text('删除镜像'), findsNothing);
       expect(fake.deletedImages, isEmpty);
       expect(find.text(reference), findsOneWidget);
     });

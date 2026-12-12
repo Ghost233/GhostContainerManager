@@ -96,6 +96,13 @@ extension DockerDeepCleanup on ProjectCleanup {
     DirectoryRegistry registry,
     String path, {
     String? executingPlan,
+  }) => _assessDockerDeepCleanup(registry, path, executingPlan: executingPlan);
+
+  Future<KubernetesWorkspaceReleaseReport> _assessDockerDeepCleanup(
+    DirectoryRegistry registry,
+    String path, {
+    String? executingPlan,
+    _ObservedDockerVolumes? observed,
   }) async {
     final candidates = <Map<String, Object?>>[];
     final retained = <Map<String, Object?>>[];
@@ -119,7 +126,7 @@ extension DockerDeepCleanup on ProjectCleanup {
         registrations[parts[1]] = parts[2];
       }
       final run = _runWorkspaceDocker;
-      final engine = await _containers.readEngineId();
+      final engine = observed?.engine ?? await _containers.readEngineId();
       final directoryIdentity = await registry.directoryIdentity(path);
       final records = await registry.retainedCleanupRecords(path);
       final historicalMounts = <String, Set<String>>{};
@@ -149,8 +156,10 @@ extension DockerDeepCleanup on ProjectCleanup {
       if (run == null || engine == null || directoryIdentity == null) {
         throw const FormatException('Docker volume scope unverified');
       }
-      final names = await readDockerVolumeNames(run);
-      final references = await _dockerVolumeReferences(run);
+      final names =
+          observed?.rows.keys.toSet() ?? await readDockerVolumeNames(run);
+      final references =
+          observed?.references ?? await _dockerVolumeReferences(run);
       for (final entry in historicalMounts.entries) {
         if (registrations.containsValue(entry.key)) continue;
         retained.add({
@@ -171,7 +180,12 @@ extension DockerDeepCleanup on ProjectCleanup {
         final identity = entry.key;
         final name = entry.value;
         if (!names.contains(name)) continue;
-        final row = await inspectDockerVolume(run, name);
+        final row = observed == null
+            ? await inspectDockerVolume(run, name)
+            : observed.rows[name];
+        if (row == null) {
+          throw const FormatException('Docker volume inspect incomplete');
+        }
         final labels = row['Labels'];
         final project = labels is Map ? labels[_workspaceComposeProject] : null;
         final role = labels is Map ? labels[composeVolumeRole] : null;
@@ -263,7 +277,7 @@ extension DockerDeepCleanup on ProjectCleanup {
         };
         (reasons.isEmpty ? candidates : retained).add(item);
       }
-      if (await _containers.readEngineId() != engine ||
+      if ((observed == null && await _containers.readEngineId() != engine) ||
           await registry.directoryIdentity(path) != directoryIdentity) {
         throw const FormatException('Docker volume scope changed');
       }
@@ -453,6 +467,12 @@ extension DockerDeepCleanup on ProjectCleanup {
 typedef _DockerMountReferences = ({
   Map<String, Set<String>> volumes,
   Map<String, Set<String>> binds,
+});
+
+typedef _ObservedDockerVolumes = ({
+  String engine,
+  Map<String, Map<String, dynamic>?> rows,
+  _DockerMountReferences references,
 });
 
 Set<String> _volumeUsers(

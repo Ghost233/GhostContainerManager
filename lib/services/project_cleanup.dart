@@ -31,6 +31,7 @@ import 'kubernetes_service.dart'
         KubernetesWorkspaceReleaseReport,
         KubernetesWorkspacePower,
         KubernetesWorkspaceRelease;
+import 'resource_protection.dart';
 import 'system_parser.dart';
 import 'workspace_drain.dart';
 
@@ -42,6 +43,7 @@ part 'workspace_release_networks.dart';
 part 'workspace_pause.dart';
 part 'deep_cleanup.dart';
 part 'docker_deep_cleanup.dart';
+part 'resource_protection_inventory.dart';
 
 const _projectLabel = 'com.ghost233.project';
 
