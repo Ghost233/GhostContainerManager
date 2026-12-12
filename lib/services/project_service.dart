@@ -1008,6 +1008,39 @@ class ProjectService {
         .entries;
   }
 
+  /// Presents existing audit receipts without performing a fresh resource
+  /// operation. A failure in one store does not hide the other store’s rows.
+  Future<({List<Map<String, Object?>> records, bool incomplete})>
+  reclamationRecords() async {
+    const limit = 100;
+    final records = <Map<String, Object?>>[];
+    var incomplete = false;
+    try {
+      final audit = _imageService.deletionAudit;
+      if (audit == null) {
+        incomplete = true;
+      } else {
+        records.addAll(audit.query(limit: limit, offset: 0).entries);
+      }
+    } on Object {
+      incomplete = true;
+    }
+    try {
+      records.addAll([
+        for (final row in await directoryRegistry.retainedCleanupRecords())
+          row.toJson()..remove('kubernetes'),
+      ]);
+    } on Object {
+      incomplete = true;
+    }
+    records.sort(
+      (a, b) =>
+          DateTime.parse(b['time'] as String)
+              .compareTo(DateTime.parse(a['time'] as String)),
+    );
+    return (records: records.take(limit).toList(), incomplete: incomplete);
+  }
+
   Future<Map<String, Object?>> observeRetainedCleanupRecord(
     RetainedCleanupRecord record, {
     KubernetesService? kubernetes,
@@ -1883,20 +1916,8 @@ class ProjectService {
   }
 
   Future<int> _diskUsageBytes() async {
-    final result = await _runCli(<String>[
-      'system',
-      'df',
-      '--format',
-      '{{json .}}',
-    ]);
     try {
-      Object? decoded;
-      try {
-        decoded = jsonDecode(result.stdout);
-      } on FormatException {
-        decoded = result.stdout.trim().split('\n').map(jsonDecode).toList();
-      }
-      final bytes = _readDfSizes(decoded);
+      final bytes = _readDfSizes(await _readDiskUsage());
       if (bytes == null) throw const FormatException('missing size');
       return bytes;
     } on FormatException catch (error) {
@@ -1906,6 +1927,47 @@ class ProjectService {
         source: 'cli',
         cause: error,
       );
+    }
+  }
+
+  /// Uses Docker’s aggregate size for each resource type.
+  Future<({int? images, int? volumes})> reclamationDiskUsage() async {
+    try {
+      final decoded = await _readDiskUsage();
+      final rows = decoded is List ? decoded : [decoded];
+      int? sizeFor(String type) {
+        final matches = rows.whereType<Map>().where(
+          (row) => row['Type'] == type,
+        );
+        if (matches.length != 1) return null;
+        final raw = matches.single['Size'];
+        if (raw is int) return raw >= 0 ? raw : null;
+        if (raw is! String || !_diskSizePattern.hasMatch(raw)) return null;
+        return DockerContainerBridge.parseSize(raw);
+      }
+
+      return (images: sizeFor('Images'), volumes: sizeFor('Local Volumes'));
+    } on Object {
+      return (images: null, volumes: null);
+    }
+  }
+
+  static final _diskSizePattern = RegExp(
+    r'^\s*\d+(?:\.\d+)?\s*(?:[KMGT]i?)?B\s*$',
+    caseSensitive: false,
+  );
+
+  Future<Object?> _readDiskUsage() async {
+    final result = await _runCli(<String>[
+      'system',
+      'df',
+      '--format',
+      '{{json .}}',
+    ]);
+    try {
+      return jsonDecode(result.stdout);
+    } on FormatException {
+      return result.stdout.trim().split('\n').map(jsonDecode).toList();
     }
   }
 

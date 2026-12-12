@@ -229,6 +229,7 @@ class _ProjectsPageState extends State<ProjectsPage> {
         service: widget.service,
         containerService: widget.containerService,
         imageService: widget.imageService,
+        kubernetes: widget.kubernetes,
         footprintService: _footprintService,
         appRoot: widget.controller.statusData?.appRoot,
         project: selected,

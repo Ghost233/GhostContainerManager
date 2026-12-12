@@ -44,11 +44,12 @@ void main() {
 
   Future<void> startServer() async {
     containers = ContainerService(bridge: bridge);
+    final images = ImageService(bridge: bridge, deletionAudit: audit);
     late final ComposeService compose;
     projects = ProjectService(
       cli: BridgeProjectCli(bridge),
       containerService: containers,
-      imageService: ImageService(bridge: bridge, deletionAudit: audit),
+      imageService: images,
       resourceDirectory: '${workspace.path}/resources',
       clock: () => DateTime.now().add(clockOffset),
       directoryRegistry: DirectoryRegistry(File('${workspace.path}/registry')),
@@ -73,6 +74,7 @@ void main() {
     server = GcmMcpServer(
       systemService: SystemService(bridge: bridge),
       containerService: containers,
+      imageService: images,
       kubernetesService: KubernetesService(
         open: () async {
           if (kube.targetUnavailable) {
@@ -1893,6 +1895,40 @@ void main() {
       expect(
         (await registry.retainedContainers(managed.path)).map((row) => row.id),
         [secondTask],
+      );
+      final imageId = 'sha256:${'8' * 64}';
+      expect(
+        audit.record(
+          source: ImageDeletionSource.automaticHistory,
+          project: managed.path,
+          reference: 'demo:older',
+          imageId: imageId,
+          reason: 'verifiedReplacement',
+          result: ImageDeletionResult.tagRemoved,
+        ),
+        ImageDeletionAuditStatus.recorded,
+      );
+      final imageHelp = await call('gcm_help', {'tool': 'image_delete_audit'});
+      expect(
+        imageHelp['structuredContent']['tool']['annotations']['readOnlyHint'],
+        true,
+      );
+      final invalidAudit = await call('gcm_call', {
+        'tool': 'image_delete_audit',
+        'arguments': {'limit': -1},
+      });
+      expect(invalidAudit['isError'], true);
+      final imageReceipts = await business('image_delete_audit', {
+        'imageId': imageId,
+      });
+      final global = await projects.reclamationRecords();
+      expect(global.incomplete, false);
+      expect(
+        global.records,
+        containsAll([
+          (receipts['records'] as List).single,
+          (imageReceipts['entries'] as List).single,
+        ]),
       );
       expect(
         bridge.containers.map((row) => (row['configuration'] as Map)['id']),

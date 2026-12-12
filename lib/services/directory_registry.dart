@@ -1470,13 +1470,13 @@ class DirectoryRegistry {
     });
   }
 
-  Future<List<RetainedCleanupRecord>> retainedCleanupRecords(
-    String path,
-  ) async {
+  Future<List<RetainedCleanupRecord>> retainedCleanupRecords([
+    String? path,
+  ]) async {
     final data = await _read();
     return [
       for (final row in data.retainedCleanup.values)
-        if (row.path == path) row,
+        if (path == null || row.path == path) row,
     ];
   }
 

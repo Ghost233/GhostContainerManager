@@ -786,9 +786,13 @@ void main() {
       );
     }
     expect(find.text('Kubernetes'), findsOneWidget);
-    expect(kSidebarItems.length, 10);
+    expect(kSidebarItems.length, 11);
     expect(find.text('暂无容器'), findsOneWidget); // 容器页空态（#17）
     expect(find.text('Docker 端点不可达，请检查 context 或引擎状态'), findsNothing);
+    await tester.tap(find.widgetWithText(ListTile, '资源回收'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('回收记录'), findsOneWidget);
   });
 
   testWidgets('serviceNotRunning：降级壳横幅 + 一键启动 + 可导航到运行时页', (tester) async {

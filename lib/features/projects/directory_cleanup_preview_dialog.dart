@@ -616,7 +616,7 @@ class _DirectoryCleanupPreviewDialogState
                 const Text('没有可重新批准的失败项。'),
               for (final row
                   in (recheck['records'] as List).cast<Map<String, Object?>>())
-                _PreviewItem(
+                CleanupPreviewItem(
                   item: {
                     ...row,
                     'identity': row['id'],
@@ -643,7 +643,7 @@ class _DirectoryCleanupPreviewDialogState
                 const Text('暂无回收记录'),
               for (final image
                   in _imageRecords ?? const <Map<String, Object?>>[])
-                _PreviewItem(
+                CleanupPreviewItem(
                   item: {
                     ...image,
                     'identity': image['imageId'],
@@ -654,13 +654,7 @@ class _DirectoryCleanupPreviewDialogState
                       'retained' => '已保留',
                       _ => '回收失败',
                     },
-                    'reasons': [
-                      if (image['reason'] == 'verifiedReplacement')
-                        '已核对替代版本与引用'
-                      else
-                        image['reason'],
-                      '${image['time']} · A 级自动回收',
-                    ],
+                    'reasons': [image['reason'], '${image['time']} · A 级自动回收'],
                   },
                 ),
               for (final record in records) ...[
@@ -668,7 +662,7 @@ class _DirectoryCleanupPreviewDialogState
                   _VolumeOutcome(volume: record),
                   SelectableText('${record['time']} · ${record['source']}'),
                 ] else
-                  _PreviewItem(
+                  CleanupPreviewItem(
                     item: {
                       ...record,
                       'identity': record['id'],
@@ -738,7 +732,7 @@ class _VolumeConfirmationDialog extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _PreviewItem(
+          CleanupPreviewItem(
             item: {...volume}
               ..remove('references')
               ..remove('dataEffect'),
@@ -1020,7 +1014,7 @@ class _CleanupOutcome extends StatelessWidget {
           Text('$label（${items.length}）'),
           for (final item in items)
             if (key == 'changed' && item is Map<String, Object?>)
-              _PreviewItem(
+              CleanupPreviewItem(
                 item: {...item}
                   ..remove('action')
                   ..remove('reason')
@@ -1215,7 +1209,7 @@ class _PreviewResults extends StatelessWidget {
               children: [
                 for (final row in rows)
                   if (row case final Map<String, Object?> item)
-                    _PreviewItem(item: item),
+                    CleanupPreviewItem(item: item),
                 if (rows.isEmpty) const Text('无'),
               ],
             ),
@@ -1244,8 +1238,8 @@ String? _actionLabel(Object? action) => switch (action) {
   _ => null,
 };
 
-class _PreviewItem extends StatelessWidget {
-  const _PreviewItem({required this.item});
+class CleanupPreviewItem extends StatelessWidget {
+  const CleanupPreviewItem({super.key, required this.item});
 
   final Map<String, Object?> item;
 
@@ -1275,7 +1269,7 @@ class _PreviewItem extends StatelessWidget {
           when dependencies.isNotEmpty)
         '依赖：${dependencies.join("、")}',
       if (item['dataEffect'] case final Object effect) '数据影响：$effect',
-      ...reasons.map((reason) => reason.toString()),
+      ...reasons.map(cleanupReasonLabel),
       if (item['references'] case final List<Object?> references
           when references.isNotEmpty)
         '相关引用：${references.join('、')}',
@@ -1285,15 +1279,29 @@ class _PreviewItem extends StatelessWidget {
     ];
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          for (final id in identifiers)
-            SelectableText(id.toString(), style: monoTextStyle(context)),
-          for (final detail in details)
-            SelectableText(detail, style: theme.textTheme.bodySmall),
-        ],
+      child: SelectionArea(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final id in identifiers)
+              Text(id.toString(), style: monoTextStyle(context)),
+            for (final detail in details)
+              Text(detail, style: theme.textTheme.bodySmall),
+          ],
+        ),
       ),
     );
   }
+}
+
+String cleanupReasonLabel(Object reason) {
+  final label = switch (reason) {
+    'verifiedReplacement' => '已核对替代版本与引用',
+    'dependency' => '仍有依赖引用',
+    'persistentData' => '持久数据受保护',
+    'identityChanged' => '原生身份已变化',
+    'inventoryIncomplete' => '资源盘点不完整',
+    _ => null,
+  };
+  return label == null ? reason.toString() : '$label（$reason）';
 }

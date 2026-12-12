@@ -13,11 +13,13 @@ import '../../services/errors.dart';
 import '../../services/image_deletion_audit.dart';
 import '../../services/image_footprint_service.dart';
 import '../../services/image_service.dart';
+import '../../services/kubernetes_service.dart';
 import '../../services/project_service.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart';
 import '../containers/container_detail.dart' show ContainerLogTab;
 import '../containers/containers_page.dart' show ContainerStateDot;
+import 'directory_cleanup_preview_dialog.dart';
 import 'project_dialogs.dart';
 
 /// 构建日志面板状态。
@@ -44,6 +46,7 @@ class ProjectDetailView extends StatefulWidget {
     required this.imageService,
     required this.footprintService,
     required this.project,
+    this.kubernetes,
     this.appRoot,
     required this.onBack,
   });
@@ -52,6 +55,7 @@ class ProjectDetailView extends StatefulWidget {
   final ContainerService containerService;
   final ImageService imageService;
   final ImageFootprintService footprintService;
+  final KubernetesService? kubernetes;
   final String? appRoot;
   final String project;
   final VoidCallback onBack;
@@ -567,6 +571,22 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
       children: [
+        if (details.path case final path?)
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: OutlinedButton.icon(
+              onPressed: () => showDialog<void>(
+                context: context,
+                builder: (_) => DirectoryCleanupPreviewDialog(
+                  service: widget.service,
+                  kubernetes: widget.kubernetes,
+                  initialDirectory: path,
+                ),
+              ),
+              icon: const Icon(Icons.fact_check_outlined, size: 16),
+              label: const Text('目录清理预览…'),
+            ),
+          ),
         _buildImagesCard(theme, details),
         const SizedBox(height: 16),
         _buildContainersCard(theme, details),

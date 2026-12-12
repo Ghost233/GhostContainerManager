@@ -175,6 +175,46 @@ void main() {
     if (await temp.exists()) await temp.delete(recursive: true);
   });
 
+  test(
+    'reclamation usage reads category totals and preserves unknowns',
+    () async {
+      const command = 'system df --format {{json .}}';
+      cli.runResults[command] = [
+        const BridgeCommandResult(
+          exitCode: 0,
+          stdout:
+              '{"Type":"Images","Size":"1.5kB","Reclaimable":"0B"}\n'
+              '{"Type":"Containers","Size":"2MB"}\n'
+              '{"Type":"Local Volumes","Size":"0B"}',
+          stderr: '',
+        ),
+        const BridgeCommandResult(
+          exitCode: 0,
+          stdout:
+              '[{"Type":"Images","Size":"8 B pending"},'
+              '{"Type":"Local Volumes","Size":"2 KiB"}]',
+          stderr: '',
+        ),
+        const BridgeCommandResult(
+          exitCode: -1,
+          timedOut: true,
+          stdout: '{"Type":"Images","Size":"0B"}',
+          stderr: '',
+        ),
+      ];
+
+      expect(await service.reclamationDiskUsage(), (images: 1500, volumes: 0));
+      expect(await service.reclamationDiskUsage(), (
+        images: null,
+        volumes: 2048,
+      ));
+      expect(await service.reclamationDiskUsage(), (
+        images: null,
+        volumes: null,
+      ));
+    },
+  );
+
   test('init writes prefix-only toml and rejects an existing file', () async {
     final path = '${temp.path}/myapp';
     final result = await service.initProject(path: path);

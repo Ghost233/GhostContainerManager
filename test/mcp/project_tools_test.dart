@@ -426,6 +426,14 @@ void main() {
 
 class _FakeProjectService implements ProjectService {
   @override
+  Future<({int? images, int? volumes})> reclamationDiskUsage() =>
+      throw UnsupportedError('Not used');
+
+  @override
+  Future<({List<Map<String, Object?>> records, bool incomplete})>
+  reclamationRecords() => throw UnsupportedError('Not used');
+
+  @override
   ProjectStartupInventory get startupInventory =>
       (status: 'notStarted', records: const []);
 

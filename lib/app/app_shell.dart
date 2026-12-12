@@ -12,6 +12,7 @@ import '../features/mounts/mounts_page.dart';
 import '../features/networks/networks_page.dart';
 import '../features/projects/directory_cleanup_preview_dialog.dart';
 import '../features/projects/projects_page.dart';
+import '../features/projects/reclamation_page.dart';
 import '../features/settings/mcp_settings_controller.dart';
 import '../features/settings/settings_page.dart';
 import '../features/system/readiness_controller.dart';
@@ -44,6 +45,7 @@ const List<String> kSidebarItems = [
   '设置',
   'MCP',
   'Kubernetes',
+  '资源回收',
 ];
 
 class AppShell extends StatefulWidget {
@@ -115,7 +117,7 @@ class _AppShellState extends State<AppShell> {
     '工作区': [1],
     'Docker': [0, 2, 3, 4, 5],
     'Kubernetes 工作区': [9],
-    '系统': [6, 8, 7],
+    '系统': [6, 8, 7, 10],
   };
   static const _icons = [
     Icons.inventory_2_outlined,
@@ -128,6 +130,7 @@ class _AppShellState extends State<AppShell> {
     Icons.settings_outlined,
     Icons.cable_outlined,
     Icons.account_tree_outlined,
+    Icons.delete_sweep_outlined,
   ];
 
   Widget _sidebarItem(
@@ -331,6 +334,11 @@ class _AppShellState extends State<AppShell> {
   Widget _page(BuildContext context) {
     final title = kSidebarItems[_selected];
     switch (title) {
+      case '资源回收':
+        return ReclamationPage(
+          service: widget.projects,
+          kubernetes: widget.kubernetes,
+        );
       case '容器':
         return ContainersPage(
           service: widget.containers,
