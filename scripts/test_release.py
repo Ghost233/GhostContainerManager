@@ -59,7 +59,6 @@ if a[:1] in (['ls-remote'],['push'],['fetch']):
 sys.exit(subprocess.call([os.environ['FIXTURE_REAL_GIT']]+a))
 ''')
         self.wrapper("gh", '''import os,sys
-if sys.argv[1:3]==['auth','switch']:sys.exit(0)
 if sys.argv[1:2]==['api']:
  print('OtherAccount' if os.environ.get('GH_TOKEN')=='fixture-other' else 'Ghost233');sys.exit(0)
 print('unexpected gh operation',file=sys.stderr);sys.exit(2)

@@ -37,11 +37,6 @@ class Release:
         return self.run(self.git_command + list(args))
 
     def check_account(self, env):
-        switch_env = env.copy()
-        switch_env.pop("GH_TOKEN", None)
-        switch_env.pop("GITHUB_TOKEN", None)
-        self.run(["gh", "auth", "switch", "--hostname", "github.com",
-                  "--user", "Ghost233"], env=switch_env)
         login = self.run(["gh", "api", "--hostname", "github.com", "user",
                           "--jq", ".login"], env=env)
         if login != "Ghost233":

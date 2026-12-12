@@ -7,6 +7,14 @@ description: 发布 GhostContainerManager 正式版，核验手动版本和 Ghos
 
 发布 GhostContainerManager 正式版。执行前读取 `docs/agents/release.md` 与 `docs/release-versioning.md`。唯一执行入口是 `scripts/release.sh`；版本选择、失败恢复和完成条件以这两份文档为准。
 
+## 本机 GitHub 身份
+
+仅在需要访问 GitHub 时核验。按仓库约定显式设置项目 `GH_CONFIG_DIR`，仅在本次命令环境清除 `GH_TOKEN` 和 `GITHUB_TOKEN`。先在普通沙箱执行 `gh api --hostname github.com user --jq .login`。返回 `Ghost233` 就沿用当前身份，同一认证环境下连续只读查询可复用结果。发布写操作前重新核验，Git 推送另核实实际凭据归属。
+
+仅当查询成功且明确返回其他账号时，检查 `GH_TOKEN` 和 `GITHUB_TOKEN` 是否覆盖身份，不输出值。无令牌覆盖且已确认 `GH_CONFIG_DIR` 是本项目独立目录时，才可执行一次 `gh auth switch --hostname github.com --user Ghost233` 并重新核验。否则停止并报告冲突，不切换全局账号。
+
+网络超时、TLS 或临时服务错误只在原权限下有限重试同一查询。身份未知或复核不符时停止，不切号、不重放写操作。
+
 ## 步骤
 
 1. 确认工作区是 Ghost233/GhostContainerManager，且用户明确要求正式发布。沿用已有授权；编辑 skill 或脚本只完成编辑与验证。
