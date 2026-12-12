@@ -11,6 +11,8 @@ library;
 import 'dart:async';
 
 import '../bridge/container_bridge.dart';
+import 'directory_registry.dart'
+    show RetainedCleanupOutcome, RetainedCleanupStatus;
 import 'errors.dart';
 import 'image_archive.dart';
 import 'image_deletion_audit.dart';
@@ -177,6 +179,38 @@ class ImageService {
       await _bridge.imageDelete(reference);
     } on BridgeCallException catch (error) {
       throw mapImageFailure(error, operation: 'delete', reference: reference);
+    }
+  }
+
+  Future<bool> workspaceImagePresent(String id) async =>
+      (await _observeHistoryDeletion(id, id, null)).result !=
+      ImageDeletionResult.deleted;
+
+  /// Caller holds the image retention gate and journals before submitting.
+  Future<RetainedCleanupOutcome> deleteWorkspaceImage(
+    String id, {
+    required String project,
+    required Future<void> Function() beforeDelete,
+  }) async {
+    await _checkDeletion(id, expectedImageId: id, expectedProject: project);
+    await beforeDelete();
+    try {
+      await _deleteReference(id);
+    } on GcmException {
+      return (
+        status: RetainedCleanupStatus.pending,
+        reason: 'submissionUnverified',
+      );
+    }
+    try {
+      return await workspaceImagePresent(id)
+          ? (status: RetainedCleanupStatus.pending, reason: 'stillPresent')
+          : (status: RetainedCleanupStatus.deleted, reason: 'absenceVerified');
+    } on Object {
+      return (
+        status: RetainedCleanupStatus.pending,
+        reason: 'readbackUnavailable',
+      );
     }
   }
 

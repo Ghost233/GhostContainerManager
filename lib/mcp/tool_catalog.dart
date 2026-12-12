@@ -1838,12 +1838,16 @@ final List<ToolCatalogEntry> kToolCatalog = [
     description:
         '传绝对管理目录 path 和 mode（history/workspace/deep）读取只读回收预览。'
         '开工先检查以复用已有环境，结束后在移除工作树前检查，并分别报告业务测试与资源收尾结果。'
-        '显式模式不发放执行计划。如帮助未声明 mode，请报告未检查，禁止回退调用旧计划。'
+        '显式模式默认只读；mode=workspace 且 prepareApproval=true 时签发审批计划。'
+        '如帮助未声明 mode，请报告未检查，禁止回退调用旧计划。'
         '省略 mode 沿用旧客户端范围和 30 分钟审批计划；显式同范围旧计划会替换先前计划。',
     inputSchema: _selectorInput(
       properties: {
         'mode': JsonString(
           enumValues: CleanupPreviewMode.values.map((m) => m.name).toList(),
+        ),
+        'prepareApproval': const JsonBoolean(
+          description: '仅配合 path 和 mode=workspace 使用；true 签发审批计划',
         ),
       },
     ),
@@ -1874,7 +1878,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
       additionalProperties: false,
       extra: {
         'if': {
-          'required': ['mode'],
+          'required': ['confirmationRequired'],
         },
         'then': {
           'required': [
@@ -1900,7 +1904,18 @@ final List<ToolCatalogEntry> kToolCatalog = [
           },
         },
         'else': {
-          'required': ['planId', 'expiresAt'],
+          'if': {
+            'required': ['mode'],
+          },
+          'then': {
+            'required': ['path', 'executable', 'unavailable'],
+            'properties': {
+              'mode': {'const': 'workspace'},
+            },
+          },
+          'else': {
+            'required': ['planId', 'expiresAt'],
+          },
         },
       },
     ),

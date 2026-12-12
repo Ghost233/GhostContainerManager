@@ -842,6 +842,49 @@ void main() {
     expect(find.textContaining('已删除（'), findsNothing);
   });
 
+  testWidgets('工作区预览后可取消或仅批准选中的资源', (tester) async {
+    final service = _CleanupPreviewProjectService()..workspaceFixture = true;
+    await _pumpPage(
+      tester,
+      projectService: service,
+      selectCleanupDirectory: () async => '/workspace',
+    );
+    Future<void> tap(String text) async {
+      final target = find.text(text);
+      await tester.ensureVisible(target);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    await tap('目录清理预览…');
+    await tap('选择目录…');
+    await tap('工作区清理');
+    await tap('生成预览');
+    expect(service.approvals, isEmpty);
+    await tap('选择要释放的资源…');
+    expect(find.textContaining('停止并移除容器'), findsWidgets);
+    expect(find.textContaining('依赖：fixture-a'), findsWidgets);
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '暂时保留'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(CheckboxListTile, 'fixture-task-a'));
+    await tap('暂时保留');
+    expect(service.approvals, isEmpty);
+    await tap('选择要释放的资源…');
+    await tap('全选候选');
+    expect(find.text('回收已选（2）'), findsOneWidget);
+    expect(find.widgetWithText(CheckboxListTile, 'test-volume'), findsNothing);
+    await tester.tap(find.widgetWithText(CheckboxListTile, 'fixture-task-b'));
+    await tester.pumpAndSettle();
+    await tap('回收已选（1）');
+    expect(service.approvals, [
+      ['fixture-a'],
+    ]);
+  });
+
   testWidgets('桌面批量全选后可取消子项，并逐目录显示结果', (tester) async {
     tester.view.physicalSize = const Size(480, 700);
     tester.view.devicePixelRatio = 1;
@@ -1044,6 +1087,24 @@ class _CleanupPreviewProjectService implements ProjectService {
   }
 
   bool showRetainedCandidates = false;
+  bool workspaceFixture = false;
+
+  @override
+  Future<Map<String, Object?>> planWorkspaceRelease({
+    required String path,
+    KubernetesService? kubernetes,
+  }) async => {
+    'planId': 'fixture-plan',
+    'candidates': [workspaceCandidate(), candidate('b')],
+    'retained': [],
+    'unavailable': [],
+  };
+
+  Map<String, Object?> workspaceCandidate() => {
+    ...candidate('a'),
+    'action': 'stopAndRemoveContainer',
+    'dependsOn': ['fixture-a'],
+  };
 
   Map<String, Object?> candidate(String suffix) => {
     'id': 'fixture-$suffix',
@@ -1168,7 +1229,7 @@ class _CleanupPreviewProjectService implements ProjectService {
     KubernetesService? kubernetes,
   }) async {
     calls.add((path: path, mode: mode));
-    if (mode == CleanupPreviewMode.workspace) {
+    if (mode == CleanupPreviewMode.workspace && !workspaceFixture) {
       throw StateError('运行时不可用');
     }
     return {
@@ -1194,6 +1255,10 @@ class _CleanupPreviewProjectService implements ProjectService {
       ],
       'confirmationRequired': [
         {'identity': 'test-volume', 'dataEffect': '测试卷中的数据需先确认'},
+        if (mode == CleanupPreviewMode.workspace && workspaceFixture) ...[
+          workspaceCandidate(),
+          candidate('b'),
+        ],
         if (showRetainedCandidates) ...[candidate('a'), candidate('b')],
       ],
       'unavailable': [

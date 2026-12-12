@@ -178,6 +178,15 @@ void registerProjectTools(
     service,
     'project_cleanup_plan',
     callback: (args, extra) => guardToolCall(() async {
+      if (args.containsKey('prepareApproval') &&
+          (args['mode'] != 'workspace' ||
+              args['path'] == null ||
+              args['project'] != null)) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          'prepareApproval 仅支持指定 path 的 workspace 模式。',
+        );
+      }
       if (args['mode'] case final String mode) {
         final path = args['path'] as String?;
         if (path == null || args['project'] != null) {
@@ -185,6 +194,13 @@ void registerProjectTools(
             GcmErrorCode.invalidArgument,
             '显式回收预览模式需要 path，不能同时指定 project。',
           );
+        }
+        if (args['prepareApproval'] == true) {
+          final plan = await projectService.planWorkspaceRelease(
+            path: path,
+            kubernetes: kubernetes,
+          );
+          return (data: plan, summary: '工作区释放计划 ${plan['planId']} 待确认');
         }
         final preview = await projectService.previewDirectoryCleanup(
           path: path,

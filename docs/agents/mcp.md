@@ -61,6 +61,25 @@ const status = gcm(["call", "system_status"]);
 `project_cleanup_plan` 返回的 `planId`、`expiresAt`、`requiresApproval`、候选及保留条目
 也通过原结果返回。需要执行清理时，调用方先取得明确审批，再按目录定义用该计划 ID
 和获批资源 ID 发起单独的 `project_cleanup_execute` 请求。
+显式 `mode: "workspace"` 默认只读；需要审批计划时同时传入管理目录 `path`
+和 `prepareApproval: true`。其他显式模式不接受该参数，省略 `mode` 保持旧行为。
+
+运行中工作负载要成为工作区释放候选，创建时需配置标签
+`io.ghost233.gcm.rollout.url`，指向本机 `http://127.0.0.1:<port>/<path>` 排空接口。
+GET 必须返回 JSON：
+
+```json
+{"workspaceRelease":{"containerId":"<完整容器 ID>","exclusive":true,"canDrain":true,"admissionClosed":false,"inFlight":0}}
+```
+
+旧的仅路由状态响应不能证明工作负载可释放。获批后，GCM 向同一地址 POST
+`{"action":"drainForRelease","containerId":"<完整容器 ID>"}`，并通过 GET
+确认 `admissionClosed: true` 且 `inFlight: 0`，再停止容器；若已满足排空状态，
+可直接继续。排空或身份核验失败时保留容器。
+
+执行结果的 `deleted` 表示删除后已核实不存在；`alreadyAbsent` 表示此前已不存在；
+`pending` 表示提交或删除结果仍待核对；`skipped` 表示条件变化或保护规则阻止执行；
+`failed` 表示执行失败。释放不会删除 Compose 配置、数据卷或宿主文件。
 
 ## 项目容器运行规则
 

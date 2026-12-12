@@ -9,7 +9,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import '../bridge/container_bridge.dart' show BridgeCommandResult;
+import 'compose_project_input.dart';
 import 'container_models.dart';
+import 'container_runtime_identity.dart';
 import 'container_service.dart';
 import 'directory_registry.dart';
 import 'errors.dart';
@@ -21,10 +24,19 @@ import 'system_parser.dart';
 
 part 'directory_cleanup_preview.dart';
 part 'project_image_history.dart';
+part 'workspace_release.dart';
+part 'workspace_release_images.dart';
+part 'workspace_release_networks.dart';
 
 const _projectLabel = 'com.ghost233.project';
 
 enum CleanupPreviewMode { history, workspace, deep }
+
+typedef ReadWorkspaceNetworkReferences = Future<List<String>?> Function(
+  String path,
+  String project,
+  String network,
+);
 
 typedef CleanupHistoryApproval = ({
   String path,
@@ -53,7 +65,11 @@ class _CleanupPlan {
     required this.directoryIdentity,
     this.originalPlanId,
     this.batchPolicy,
+    this.workspaceEngineId,
+    this.workspaceKubernetesImages,
   });
+  final String? workspaceEngineId;
+  final Future<KubernetesImageReferences> Function()? workspaceKubernetesImages;
   final String? originalPlanId;
   final DirectoryCleanupPolicy? batchPolicy;
   final String? requestedPath;
@@ -71,9 +87,15 @@ class ProjectCleanup {
     this.directory,
     required ContainerService containers,
     required ImageService images,
+    Future<BridgeCommandResult> Function(List<String>)? runWorkspaceDocker,
+    ReadImageHistoryReplacement? readWorkspaceComposeImages,
+    ReadWorkspaceNetworkReferences? readWorkspaceNetworkReferences,
     DateTime Function()? clock,
   }) : _containers = containers,
        _images = images,
+       _runWorkspaceDocker = runWorkspaceDocker,
+       _readWorkspaceComposeImages = readWorkspaceComposeImages,
+       _readWorkspaceNetworkReferences = readWorkspaceNetworkReferences,
        _clock = clock ?? DateTime.now {
     _images.bindImageRetention(_imageRetention);
   }
@@ -83,6 +105,9 @@ class ProjectCleanup {
   final Map<String, List<_Resource>> _memory = {};
   final ContainerService _containers;
   final ImageService _images;
+  final Future<BridgeCommandResult> Function(List<String>)? _runWorkspaceDocker;
+  final ReadImageHistoryReplacement? _readWorkspaceComposeImages;
+  final ReadWorkspaceNetworkReferences? _readWorkspaceNetworkReferences;
   final DateTime Function() _clock;
   final Map<String, _CleanupPlan> _plans = {};
   Future<void> _tail = Future<void>.value();
@@ -493,10 +518,32 @@ class ProjectCleanup {
     final data = record.toJson();
     if (!record.outcome.status.needsReadback) return data;
     try {
+      if (record.workspaceKind != null) {
+        final engine = record.engineId;
+        if (engine == null || await _containers.readEngineId() != engine) {
+          throw const FormatException('Docker engine changed');
+        }
+      }
+      if (record.workspaceKind == 'network' ||
+          record.workspaceKind == 'image') {
+        final present = await _workspaceDependencyPresent(record);
+        if (await _containers.readEngineId() != record.engineId) {
+          throw const FormatException('Docker engine changed');
+        }
+        data['observation'] = present ? 'present' : 'absent';
+        if (includeProgress) {
+          data['progress'] = present ? 'submissionUnverified' : 'alreadyAbsent';
+        }
+        return data;
+      }
       final live = await _containers.inspectForCleanup(
         record.id,
         readInventory: readInventory,
       );
+      if (record.workspaceKind != null &&
+          await _containers.readEngineId() != record.engineId) {
+        throw const FormatException('Docker engine changed');
+      }
       data['observation'] = switch (live) {
         null => 'absent',
         _ when live.dockerId == record.id => 'present',
@@ -817,6 +864,7 @@ class ProjectCleanup {
       (_, p) =>
           batchPolicy == null &&
           p.batchPolicy == null &&
+          p.workspaceEngineId == null &&
           p.originalPlanId == null &&
           (approvalPath == null
               ? p.project == project && p.path == null
@@ -876,6 +924,13 @@ class ProjectCleanup {
       }
       if (record.outcome.status != RetainedCleanupStatus.failed ||
           latest[record.id] != record) {
+        continue;
+      }
+      if (record.workspaceKind != null) {
+        records.add({
+          ...record.toJson(),
+          'progress': 'requiresWorkspacePreview',
+        });
         continue;
       }
       final row = owned[record.id];
@@ -1004,6 +1059,15 @@ class ProjectCleanup {
     _validateApproved(plan, approved);
     // Consume before side effects: replay cannot broaden or repeat approval.
     _plans.remove(planId);
+    if (plan.workspaceEngineId != null) {
+      return _executeWorkspaceRelease(
+        plan,
+        planId,
+        approved,
+        registry!,
+        source,
+      );
+    }
     final deleted = <String>[];
     final alreadyAbsent = <String>[];
     final pending = <String>[];
@@ -1051,8 +1115,9 @@ class ProjectCleanup {
             originalPlanId: plan.originalPlanId,
             batchPolicy: plan.batchPolicy,
             reclaim: (row, retained, beforeDelete) async {
-              if (jsonEncode(_directoryResource(path, row).data) !=
-                  jsonEncode(candidate.data)) {
+              if (row == null ||
+                  jsonEncode(_directoryResource(path, row).data) !=
+                      jsonEncode(candidate.data)) {
                 return (
                   status: RetainedCleanupStatus.skipped,
                   reason: 'recordChanged',

@@ -45,7 +45,7 @@ final class _MacFileLock {
         '__error',
       );
 
-  static int acquire(String path) {
+  static int acquire(String path, {bool onlyIfIdle = false}) {
     if (!Platform.isMacOS) {
       throw UnsupportedError('Directory registry locking requires macOS');
     }
@@ -61,9 +61,10 @@ final class _MacFileLock {
       // open's variadic O_CREAT mode argument has a different arm64 ABI.
       final fd = _open(name, 0x01000002);
       if (fd < 0) _throwError('Cannot open lock file', path);
-      if (_flock(fd, 2) != 0) {
+      if (_flock(fd, onlyIfIdle ? 6 : 2) != 0) {
         final error = _errno().value;
         _close(fd);
+        if (onlyIfIdle && error == 35) throw _composeBusy();
         throw FileSystemException(
           'Cannot acquire lock',
           path,
@@ -85,6 +86,9 @@ final class _MacFileLock {
     throw FileSystemException(message, path, OSError('', _errno().value));
   }
 }
+
+GcmException _composeBusy() =>
+    const GcmException(GcmErrorCode.conflict, 'Compose 项目仍有操作在执行。');
 
 /// The last durably completed step; [completed] includes the final refresh.
 enum CreationPhase { prepared, created, registered, started, completed }
@@ -691,10 +695,17 @@ class DirectoryRegistry {
     );
   }
 
-  Future<T> _locked<T>(String suffix, Future<T> Function() action) async {
+  Future<String> _lockKey(String suffix) async =>
+      '${await storage.parent.resolveSymbolicLinks()}/${storage.uri.pathSegments.last}$suffix';
+
+  Future<T> _locked<T>(
+    String suffix,
+    Future<T> Function() action, {
+    bool onlyIfIdle = false,
+  }) async {
     await storage.parent.create(recursive: true);
-    final key =
-        '${await storage.parent.resolveSymbolicLinks()}/${storage.uri.pathSegments.last}$suffix';
+    final key = await _lockKey(suffix);
+    if (onlyIfIdle && _locks.containsKey(key)) throw _composeBusy();
     final previous = _locks[key] ?? Future<void>.value();
     final done = Completer<void>();
     _locks[key] = done.future;
@@ -705,7 +716,9 @@ class DirectoryRegistry {
       await file.close();
       // flock may wait for another process or isolate. Never block the caller's
       // event loop; the returned descriptor remains owned by this operation.
-      final fd = await Isolate.run(() => _MacFileLock.acquire(key));
+      final fd = await Isolate.run(
+        () => _MacFileLock.acquire(key, onlyIfIdle: onlyIfIdle),
+      );
       try {
         return await action();
       } finally {
@@ -890,11 +903,17 @@ class DirectoryRegistry {
   /// Serializes managed writes to the native project on this endpoint.
   Future<T> withComposeProjectLock<T>(
     String projectName,
-    Future<T> Function() action,
-  ) => _locked(
-    '.compose-${sha256.convert(utf8.encode(projectName))}.lock',
-    action,
-  );
+    action, {
+    bool onlyIfIdle = false,
+  }) =>
+      _locked(_composeLockSuffix(projectName), action, onlyIfIdle: onlyIfIdle);
+
+  static String _composeLockSuffix(String projectName) =>
+      '.compose-${sha256.convert(utf8.encode(projectName))}.lock';
+
+  Future<bool> composeProjectBusy(String projectName) async =>
+      await storage.parent.exists() &&
+      _locks.containsKey(await _lockKey(_composeLockSuffix(projectName)));
 
   /// Serializes workspace operations across creation and subsequent writes.
   Future<T> withKubernetesNamespaceLock<T>(
@@ -1333,27 +1352,35 @@ class DirectoryRegistry {
     if (identity == null) return false;
     final data = await _read();
     final key = '${original.planId}:${original.id}';
-    final resourceKey = _resourceKey(original.path, 'container:${original.id}');
+    final resource = _cleanupRegistration(original.id, original.workspaceKind);
+    final resourceKey = resource == null
+        ? null
+        : _resourceKey(original.path, resource);
     final record = data.retainedCleanup[key];
     final resources = data.entries[original.path];
     if (record == null ||
         !record.outcome.status.needsReadback ||
         record.path != original.path ||
         record.reference != original.reference ||
+        record.workspaceKind != original.workspaceKind ||
         record.directoryIdentity != identity ||
         record.engineId != original.engineId ||
-        data.directoryIdentities[resourceKey] != identity ||
-        data.retained[original.id]?.name != original.reference ||
-        resources == null ||
-        !resources.any((item) => _resourceContainerId(item) == original.id) ||
+        (resourceKey != null &&
+            data.directoryIdentities[resourceKey] != identity) ||
+        (original.workspaceKind == null &&
+            data.retained[original.id]?.name != original.reference) ||
+        (resource != null && !_hasCleanupRegistration(resources, resource)) ||
         await directoryIdentity(original.path) != identity ||
         !await verifyAbsence() ||
         await directoryIdentity(original.path) != identity) {
       return false;
     }
-    resources.removeWhere((item) => _resourceContainerId(item) == original.id);
-    data.retained.remove(original.id);
-    data.directoryIdentities.remove(resourceKey);
+    _removeCleanupRegistration(
+      data,
+      original.path,
+      original.id,
+      original.workspaceKind,
+    );
     data.retainedCleanup[key] = RetainedCleanupRecord(
       planId: record.planId,
       path: record.path,
@@ -1363,6 +1390,7 @@ class DirectoryRegistry {
       time: record.time,
       directoryIdentity: identity,
       engineId: record.engineId,
+      workspaceKind: record.workspaceKind,
       outcome: (
         status: RetainedCleanupStatus.alreadyAbsent,
         reason: 'absenceVerified',
@@ -1373,6 +1401,14 @@ class DirectoryRegistry {
   });
 
   /// Journals the submission under the same lock that protects registration.
+  Future<Map<String, CreationIntent>> workspaceCreationIntents(
+    String path,
+  ) async => {
+    for (final intent in (await _read()).intents.values)
+      if (intent.directory == path && intent.phase == CreationPhase.completed)
+        if (intent.containerId case final String id) id: intent,
+  };
+
   Future<RetainedCleanupOutcome> reclaimRetainedContainer(
     String path,
     String id, {
@@ -1383,8 +1419,9 @@ class DirectoryRegistry {
     required String expectedDirectoryIdentity,
     String? originalPlanId,
     DirectoryCleanupPolicy? batchPolicy,
+    String? workspaceKind,
     required Future<RetainedCleanupOutcome> Function(
-      RetainedContainer,
+      RetainedContainer?,
       Iterable<RetainedContainer>,
       Future<void> Function({String? engineId}),
     )
@@ -1393,7 +1430,10 @@ class DirectoryRegistry {
     return _locked('.lock', () async {
       final data = await _read();
       final key = '$planId:$id';
-      final resourceKey = _resourceKey(path, 'container:$id');
+      final resource = _cleanupRegistration(id, workspaceKind);
+      final resourceKey = resource == null
+          ? null
+          : _resourceKey(path, resource);
       String? submittedEngineId;
       Future<void> record(RetainedCleanupOutcome outcome) {
         data.retainedCleanup[key] = RetainedCleanupRecord(
@@ -1406,6 +1446,7 @@ class DirectoryRegistry {
           outcome: outcome,
           directoryIdentity: expectedDirectoryIdentity,
           engineId: submittedEngineId,
+          workspaceKind: workspaceKind,
         );
         return _write(data);
       }
@@ -1416,7 +1457,9 @@ class DirectoryRegistry {
         return outcome;
       }
 
-      if (data.directoryIdentities[resourceKey] != expectedDirectoryIdentity ||
+      if ((resourceKey != null &&
+              data.directoryIdentities[resourceKey] !=
+                  expectedDirectoryIdentity) ||
           await directoryIdentity(path) != expectedDirectoryIdentity) {
         return skip('ownerChanged');
       }
@@ -1457,9 +1500,8 @@ class DirectoryRegistry {
       }
       final resources = data.entries[path];
       final row = data.retained[id];
-      if (row == null ||
-          resources == null ||
-          !resources.any((item) => _resourceContainerId(item) == id)) {
+      if ((workspaceKind == null && row == null) ||
+          (resource != null && !_hasCleanupRegistration(resources, resource))) {
         return skip('recordChanged');
       }
       RetainedCleanupOutcome outcome;
@@ -1487,13 +1529,60 @@ class DirectoryRegistry {
       }
       if (outcome.status == RetainedCleanupStatus.deleted ||
           outcome.status == RetainedCleanupStatus.alreadyAbsent) {
-        resources.removeWhere((item) => _resourceContainerId(item) == id);
-        data.retained.remove(id);
-        data.directoryIdentities.remove(resourceKey);
+        _removeCleanupRegistration(data, path, id, workspaceKind);
       }
       await record(outcome);
       return outcome;
     });
+  }
+
+  static String? _cleanupRegistration(String id, String? kind) =>
+      switch (kind) {
+        'image' => null,
+        'network' => 'compose-network:$id',
+        _ => 'container:$id',
+      };
+
+  static bool _hasCleanupRegistration(
+    List<String>? resources,
+    String resource,
+  ) =>
+      resources?.any(
+        (item) =>
+            item == resource ||
+            'container:${_resourceContainerId(item)}' == resource,
+      ) ??
+      false;
+
+  static void _removeCleanupRegistration(
+    _RegistryData data,
+    String path,
+    String id,
+    String? kind,
+  ) {
+    final resource = _cleanupRegistration(id, kind);
+    if (resource == null) return;
+    final key = _resourceKey(path, resource);
+    final identity = data.directoryIdentities.remove(key);
+    data.entries[path]?.removeWhere(
+      (item) => _hasCleanupRegistration([item], resource),
+    );
+    if (kind == 'network') return;
+    data.retained.remove(id);
+    if (data.composeSources.containsKey(id)) {
+      final source = 'compose-source:$id';
+      if (identity != null) {
+        data.entries[path]!.add(source);
+        data.directoryIdentities[_resourceKey(path, source)] = identity;
+      }
+    }
+    final operation = data.intents.values
+        .where((intent) => intent.containerId == id)
+        .singleOrNull;
+    if (operation != null) {
+      data.intents.remove(operation.operationId);
+      data.directoryIdentities.remove(_intentKey(operation.operationId));
+    }
   }
 
   /// Records resources from a single Compose operation together.
@@ -1502,8 +1591,9 @@ class DirectoryRegistry {
     List<String> containerIds, {
     String? expectedDirectoryIdentity,
     Map<String, ComposeProjectInput> composeSources = const {},
+    List<String> networkIds = const [],
   }) async {
-    if (containerIds.any((id) => !_validId(id))) {
+    if ([...containerIds, ...networkIds].any((id) => !_validId(id))) {
       throw ArgumentError.value(containerIds, 'containerIds');
     }
     final identity = await canonicalPath(path);
@@ -1516,6 +1606,9 @@ class DirectoryRegistry {
           data.composeSources[id] = source;
         }
       }
+      for (final id in networkIds) {
+        await _register(data, identity, 'compose-network:$id', stamp);
+      }
       await _write(data);
     });
   }
@@ -1525,14 +1618,16 @@ class DirectoryRegistry {
     final data = await _read();
     final stamp = await directoryIdentity(path);
     return {
-      for (final id in _activeResources(
-        data,
-        path,
-        stamp,
-      ).map(_resourceContainerId).whereType<String>())
-        id: ?data.composeSources[id],
+      for (final resource in _activeResources(data, path, stamp))
+        if (_composeSourceId(resource) case final String id)
+          id: ?data.composeSources[id],
     };
   }
+
+  static String? _composeSourceId(String resource) =>
+      resource.startsWith('compose-source:')
+      ? resource.substring(15)
+      : _resourceContainerId(resource);
 
   /// Legacy opaque resources remain supported. Only `container:<full-id>`
   /// represents container ownership; other strings have no inferred type.
@@ -1565,10 +1660,14 @@ class DirectoryRegistry {
     String current,
   ) async {
     final id = _resourceContainerId(resource);
-    if (id != null) {
+    if (id != null || resource.startsWith('compose-network:')) {
       for (final entry in data.entries.entries) {
         if (entry.key != identity &&
-            entry.value.any((item) => _resourceContainerId(item) == id)) {
+            entry.value.any(
+              (item) => id == null
+                  ? item == resource
+                  : _resourceContainerId(item) == id,
+            )) {
           throw StateError('Container already belongs to another directory');
         }
       }

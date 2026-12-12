@@ -10,6 +10,7 @@ import 'package:ghost_container_manager/mcp/mcp_server.dart';
 import 'package:ghost_container_manager/mcp/tool_catalog.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 import 'package:ghost_container_manager/services/compose_service.dart';
+import 'package:ghost_container_manager/services/compose_project_input.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
@@ -1600,6 +1601,10 @@ void main() {
         'workspace',
         'deep',
       ]);
+      expect(
+        tool['inputSchema']['properties']['prepareApproval']['type'],
+        'boolean',
+      );
       final path = await workspace.resolveSymbolicLinks();
       for (final mode in ['history', 'workspace', 'deep']) {
         final result = await call('gcm_call', {
@@ -1614,9 +1619,25 @@ void main() {
         expect(preview['executable'], false);
         expect(preview.containsKey('planId'), isFalse);
       }
+      final explicitFalse = await call('gcm_call', {
+        'tool': 'project_cleanup_plan',
+        'arguments': {
+          'path': path,
+          'mode': 'workspace',
+          'prepareApproval': false,
+        },
+      });
+      expect(
+        (explicitFalse['structuredContent'] as Map).containsKey('planId'),
+        isFalse,
+      );
       for (final arguments in [
         {'path': path, 'mode': 'unknown'},
         {'project': 'demo', 'mode': 'history'},
+        {'path': path, 'prepareApproval': true},
+        {'path': path, 'mode': 'history', 'prepareApproval': true},
+        {'project': 'demo', 'mode': 'workspace', 'prepareApproval': true},
+        {'path': path, 'mode': 'workspace', 'prepareApproval': 'true'},
       ]) {
         final denied = await call('gcm_call', {
           'tool': 'project_cleanup_plan',
@@ -1875,6 +1896,108 @@ void main() {
         contains(containsPair('identity', unknownId)),
       );
       expect(bridge.deleteCalls, 2);
+    },
+  );
+
+  test(
+    'HTTP workspace approval executes only the approved Compose container',
+    () async {
+      bridge.statusResult = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: '{"ID":"fixture-daemon"}',
+        stderr: '',
+      );
+      final path = await workspace.resolveSymbolicLinks();
+      final source = File('$path/compose.yaml');
+      await source.writeAsString('services: {}\n');
+      final registry = projects.directoryRegistry;
+      final ids = ['a' * 64, 'b' * 64];
+      for (final id in ids) {
+        final name = 'fixture-${id.substring(0, 1)}-1';
+        final labels = {
+          'com.docker.compose.project': 'fixture',
+          'com.docker.compose.service': 'app',
+          'com.docker.compose.project.working_dir': path,
+          'com.docker.compose.project.config_files': source.path,
+        };
+        final row = snapshotPayload(
+          id: name,
+          status: 'stopped',
+          ip: null,
+          labels: labels,
+        );
+        (row['configuration'] as Map<String, Object?>)['docker'] = {
+          'Id': id,
+          'State': {
+            'Status': 'exited',
+            'Running': false,
+            'FinishedAt': '2026-01-01T00:00:00Z',
+          },
+          'Config': {'Labels': labels},
+          'HostConfig': {'AutoRemove': false},
+          'NetworkSettings': {'Networks': <String, Object?>{}},
+        };
+        bridge.containers.add(row);
+        await registry.registerContainers(
+          path,
+          [id],
+          composeSources: {
+            id: ComposeProjectInput(
+              files: [source.path],
+              projectName: 'fixture',
+            ),
+          },
+        );
+      }
+      final (session, version) = await initialize();
+      var requestId = 1;
+      Future<Map> invoke(String tool, Map<String, Object?> arguments) async {
+        final (status, body, _) = await rpc(
+          {
+            'jsonrpc': '2.0',
+            'id': ++requestId,
+            'method': 'tools/call',
+            'params': {
+              'name': 'gcm_call',
+              'arguments': {'tool': tool, 'arguments': arguments},
+            },
+          },
+          sessionId: session,
+          protocolVersion: version,
+        );
+        expect(status, 200);
+        return body!['result'] as Map;
+      }
+
+      final response = await invoke('project_cleanup_plan', {
+        'path': path,
+        'mode': 'workspace',
+        'prepareApproval': true,
+      });
+      expect(response['isError'], isNot(true), reason: '$response');
+      final plan = response['structuredContent'] as Map;
+      catalogEntryByName('project_cleanup_plan')!.outputSchema.validate(plan);
+      expect(
+        (plan['candidates'] as List).map((row) => row['id']),
+        containsAll(ids),
+      );
+      final denied = await invoke('project_cleanup_execute', {
+        'path': path,
+        'planId': plan['planId'],
+        'approved': ['c' * 64],
+      });
+      expect(denied['isError'], true);
+      final result = await invoke('project_cleanup_execute', {
+        'path': path,
+        'planId': plan['planId'],
+        'approved': [ids.first],
+      });
+      expect(result['isError'], isNot(true), reason: '$result');
+      expect(
+        (result['structuredContent'] as Map)['deleted'],
+        contains(ids.first),
+      );
+      expect(bridge.containers.length, 1);
     },
   );
 

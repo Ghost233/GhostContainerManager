@@ -12,6 +12,28 @@ extension ComposeImageReferenceInventory on ComposeService {
   Future<List<String>?> readStaticImageReferences(
     ImageHistoryTransition transition,
   ) => _registeredComposeImageReferences(transition);
+
+  Future<List<String>?> readStaticNetworkReferences(
+    String path,
+    String project,
+    String network,
+  ) => _registeredComposeReferences((owner, config) {
+    final definitions = config['networks'];
+    if (definitions == null) return const [];
+    if (definitions is! Map) return null;
+    final uses = <String>[];
+    for (final entry in definitions.entries) {
+      final definition = entry.value;
+      if (definition is! Map || definition['name'] is! String) return null;
+      if (definition['name'] == network &&
+          (owner != path ||
+              config['name'] != project ||
+              definition['external'] == true)) {
+        uses.add('${entry.key}');
+      }
+    }
+    return uses;
+  });
 }
 
 extension _ComposeRollout on ComposeService {
@@ -384,6 +406,20 @@ extension _ComposeRollout on ComposeService {
       transition.previousImageId,
       ...transition.previousAliases,
     }.map(_normalizedReference).toSet();
+    return _registeredComposeReferences(
+      (_, config) => _matchingStaticReferences(config, aliases),
+      excludedProject: excludedProject,
+      inspected: inspected,
+      seen: seen,
+    );
+  }
+
+  Future<List<String>?> _registeredComposeReferences(
+    List<String>? Function(String path, Map<String, Object?> config) inspect, {
+    String? excludedProject,
+    Set<String>? inspected,
+    Set<String>? seen,
+  }) async {
     final references = <String>[];
     final containers = await _containerService.readRuntimeContainers(
       labels: [ComposeService.projectLabel],
@@ -417,7 +453,7 @@ extension _ComposeRollout on ComposeService {
         ),
         requireComplete: true,
       );
-      final uses = _matchingStaticReferences(external, aliases);
+      final uses = inspect(owner, external);
       if (uses == null) return false;
       references.addAll(uses.map((use) => '${source.projectName}/$use'));
       return true;
@@ -482,7 +518,7 @@ extension _ComposeRollout on ComposeService {
           ComposeProjectInput(files: [entry.path], profiles: const ['*']),
           requireComplete: true,
         );
-        final uses = _matchingStaticReferences(dormant, aliases);
+        final uses = inspect(path, dormant);
         if (uses == null) return null;
         references.addAll(uses.map((use) => '${entry.path}:$use'));
       }

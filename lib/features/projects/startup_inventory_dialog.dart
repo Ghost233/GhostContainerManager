@@ -66,6 +66,7 @@ String _describe(Map<String, Object?> row) {
     'directory' => '目录',
     'containerCreation' => '容器创建',
     'containerDeletion' => '容器回收',
+    'networkDeletion' => '网络回收',
     'imageDeletion' => '镜像回收',
     'imageHistory' => '历史镜像',
     'kubernetesTest' => 'Kubernetes 测试',

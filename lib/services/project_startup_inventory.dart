@@ -39,14 +39,19 @@ extension _ProjectStartupInventory on ProjectService {
       Future<String?> readEngineId() =>
           engineId ??= _containerService.readEngineId();
       for (final row in registered.cleanup) {
-        await collect('containerDeletion', () async {
+        final kind = switch (row.workspaceKind) {
+          'image' => 'imageDeletion',
+          'network' => 'networkDeletion',
+          _ => 'containerDeletion',
+        };
+        await collect(kind, () async {
           final observed = await _cleanup.reconcileRetainedCleanup(
             directoryRegistry,
             row,
             readInventory: readRuntime,
             readEngineId: readEngineId,
           );
-          records.add({...observed, 'kind': 'containerDeletion'});
+          records.add({...observed, 'kind': kind});
         });
       }
       for (final intent in registered.intents) {

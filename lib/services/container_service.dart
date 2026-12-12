@@ -89,6 +89,7 @@ class ContainerService {
       <String, ContainerActivity>{};
   final Map<String, List<_PendingContainerOperation<dynamic>>> _operations =
       <String, List<_PendingContainerOperation<dynamic>>>{};
+  final Set<String> _workspaceReleases = {};
   final Map<String, _StatsHistoryRing> _statsHistories =
       <String, _StatsHistoryRing>{};
 
@@ -284,6 +285,9 @@ class ContainerService {
 
   /// A validated identifier for the actual daemon selected by Docker.
   Future<String?> readEngineId() => readDockerEngineId(_bridge);
+
+  bool hasContainerOperation(String name, String id) =>
+      [name, id].any((key) => _operations[key]?.isNotEmpty ?? false);
 
   /// Full inspect (configuration included) for one container.
   Future<ContainerSnapshotInfo> inspect(String id) async {
@@ -793,40 +797,86 @@ class ContainerService {
     required String name,
     required Future<String?> Function() recheck,
     required Future<void> Function() beforeDelete,
-  }) => _enqueue<String?>(
-    id: name,
-    kind: _ContainerWriteKind.delete,
-    activity: ContainerActivity.deleting,
-    parameters: id,
-    action: () async {
-      final reason = await recheck();
-      if (reason != null) return reason;
-      await beforeDelete();
-      final changed = await recheck();
-      if (changed != null) return changed;
-      var acknowledged = false;
-      try {
-        await _bridge.containerDelete(id);
-        acknowledged = true;
-      } on BridgeCallException catch (error) {
-        final mapped = mapContainerFailure(error, operation: 'delete', id: id);
-        if (mapped.code == GcmErrorCode.permissionDenied) {
-          return 'permissionDenied';
+    Future<String?> Function()? beforeStop,
+    Future<bool> Function()? drain,
+    Future<bool> Function()? verifyEngine,
+    int stopTimeoutSeconds = 10,
+  }) {
+    final workspaceRelease = verifyEngine != null;
+    final keys = {name, id};
+    if (workspaceRelease &&
+        keys.any(
+          (key) =>
+              _workspaceReleases.contains(key) ||
+              (_operations[key]?.isNotEmpty ?? false),
+        )) {
+      return Future.value('operationPending');
+    }
+    if (workspaceRelease) _workspaceReleases.addAll(keys);
+    final operation = _enqueue<String?>(
+      id: name,
+      kind: _ContainerWriteKind.delete,
+      activity: ContainerActivity.deleting,
+      parameters: id,
+      workspaceRelease: workspaceRelease,
+      action: () async {
+        if (beforeStop != null) {
+          final reason = await beforeStop();
+          if (reason != null) return reason;
+          await beforeDelete();
+          if (drain != null && !await drain()) return 'drainUnverified';
+          final changed = await beforeStop();
+          if (changed != null) return changed;
+          try {
+            if (!await _bridge.containerStop(
+              id,
+              timeoutSeconds: stopTimeoutSeconds,
+            )) {
+              return 'exitUnverified';
+            }
+          } on BridgeCallException {
+            return 'submissionUnverified';
+          }
         }
-      }
-      try {
-        final current = await inspectForCleanup(id);
-        if (current != null) {
-          if (current.dockerId != id) return 'readbackUnavailable';
-          return acknowledged ? 'stillPresent' : 'submissionUnverified';
+        final reason = await recheck();
+        if (reason != null) return reason;
+        if (beforeStop == null) await beforeDelete();
+        final changed = await recheck();
+        if (changed != null) return changed;
+        var acknowledged = false;
+        try {
+          await _bridge.containerDelete(id);
+          acknowledged = true;
+        } on BridgeCallException catch (error) {
+          final mapped = mapContainerFailure(
+            error,
+            operation: 'delete',
+            id: id,
+          );
+          if (mapped.code == GcmErrorCode.permissionDenied) {
+            return 'permissionDenied';
+          }
         }
-      } on Object {
-        return 'readbackUnavailable';
-      }
-      if (_containerOrNull(name)?.dockerId == id) _removeContainer(name);
-      return acknowledged ? null : 'missing';
-    },
-  );
+        try {
+          final current = await inspectForCleanup(id);
+          if (verifyEngine != null && !await verifyEngine()) {
+            return 'readbackUnavailable';
+          }
+          if (current != null) {
+            if (current.dockerId != id) return 'readbackUnavailable';
+            return acknowledged ? 'stillPresent' : 'submissionUnverified';
+          }
+        } on Object {
+          return 'readbackUnavailable';
+        }
+        if (_containerOrNull(name)?.dockerId == id) _removeContainer(name);
+        return acknowledged ? null : 'missing';
+      },
+    );
+    return workspaceRelease
+        ? operation.whenComplete(() => _workspaceReleases.removeAll(keys))
+        : operation;
+  }
 
   Future<String> kill(String id, {String signal = 'KILL'}) {
     final containerId = _validReference(id);
@@ -854,8 +904,14 @@ class ContainerService {
     required Future<T> Function() action,
     Object? parameters,
     String? image,
+    bool workspaceRelease = false,
   }) {
     if (_disposed) return Future<T>.error(_disposedError(id));
+    if (!workspaceRelease && _workspaceReleases.contains(id)) {
+      return Future<T>.error(
+        const GcmException(GcmErrorCode.conflict, '容器正在释放。'),
+      );
+    }
 
     final queue = _operations.putIfAbsent(
       id,

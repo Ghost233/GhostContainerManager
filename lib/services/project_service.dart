@@ -384,6 +384,8 @@ class ProjectService {
     String? resourceDirectory,
     ProjectCleanup? cleanup,
     DirectoryRegistry? directoryRegistry,
+    ReadImageHistoryReplacement? readComposeImageReferences,
+    ReadWorkspaceNetworkReferences? readComposeNetworkReferences,
     DateTime Function()? clock,
   }) => ProjectService._(
     cli,
@@ -395,6 +397,8 @@ class ProjectService {
     resourceDirectory: resourceDirectory,
     cleanup: cleanup,
     directoryRegistry: directoryRegistry,
+    readComposeImageReferences: readComposeImageReferences,
+    readComposeNetworkReferences: readComposeNetworkReferences,
     clock: clock,
   );
 
@@ -408,6 +412,8 @@ class ProjectService {
     String? resourceDirectory,
     ProjectCleanup? cleanup,
     DirectoryRegistry? directoryRegistry,
+    ReadImageHistoryReplacement? readComposeImageReferences,
+    ReadWorkspaceNetworkReferences? readComposeNetworkReferences,
     DateTime Function()? clock,
     // Keep the public named parameter while initializing a private field.
     // ignore: prefer_initializing_formals
@@ -426,6 +432,9 @@ class ProjectService {
                      : '$buildLogDirectory/project-resources'),
              containers: _containerService,
              images: _imageService,
+             runWorkspaceDocker: _cli.run,
+             readWorkspaceComposeImages: readComposeImageReferences,
+             readWorkspaceNetworkReferences: readComposeNetworkReferences,
              clock: clock,
            ),
        _clock = clock ?? DateTime.now,
@@ -1056,6 +1065,23 @@ class ProjectService {
         : null,
   );
 
+  Future<Map<String, Object?>> planWorkspaceRelease({
+    required String path,
+    KubernetesService? kubernetes,
+  }) async {
+    final scope = await _cleanupScope(path);
+    if (scope.project case final project?
+        when _lockedProjects.contains(project)) {
+      throw const GcmException(GcmErrorCode.conflict, '当前项目仍有工作流在执行。');
+    }
+    return _cleanup.planWorkspaceRelease(
+      directoryRegistry,
+      scope.path,
+      scope.project,
+      readKubernetesImages: kubernetes?.readImageReferences,
+    );
+  }
+
   /// Observes the directory without registering resources or issuing approval.
   Future<Map<String, Object?>> previewDirectoryCleanup({
     required String path,
@@ -1098,6 +1124,16 @@ class ProjectService {
       unavailable: unavailable,
       unassociated: unassociated,
     );
+    if (mode == CleanupPreviewMode.workspace && status == 'available') {
+      await _cleanup.appendWorkspaceReleasePreview(
+        directoryRegistry,
+        canonical,
+        retained,
+        confirmationRequired,
+        unavailable,
+        readKubernetesImages: kubernetes?.readImageReferences,
+      );
+    }
     if (kubernetes == null) {
       unavailable.add({
         'reference': 'Kubernetes',
@@ -1151,14 +1187,20 @@ class ProjectService {
   }) async {
     if (project == null && path != null) {
       final scope = await _cleanupScope(path);
-      Future<Map<String, Object?>> execute() => _cleanup.execute(
-        project: scope.project,
-        path: scope.path,
-        registry: directoryRegistry,
-        planId: planId,
-        approved: approved,
-        source: source,
-      );
+      Future<Map<String, Object?>> execute() =>
+          _cleanup.withWorkspaceComposeLocks(
+            directoryRegistry,
+            planId,
+            approved,
+            () => _cleanup.execute(
+              project: scope.project,
+              path: scope.path,
+              registry: directoryRegistry,
+              planId: planId,
+              approved: approved,
+              source: source,
+            ),
+          );
       return scope.project == null
           ? execute()
           : _withProjectLock(scope.project!, execute);

@@ -123,6 +123,10 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       cli: BridgeProjectCli(bridge),
       containerService: _containerService,
       imageService: _imageService,
+      readComposeImageReferences: (transition) =>
+          _composeService.readStaticImageReferences(transition),
+      readComposeNetworkReferences: (path, project, network) =>
+          _composeService.readStaticNetworkReferences(path, project, network),
     );
     _registryService = RegistryService(
       containers: _containerService,

@@ -894,11 +894,16 @@ class ComposeService {
     if (protectedService != null) {
       return _protectedRollout(input, scope, command, protectedService);
     }
+    final engine = dryRun ? null : await _containerService.readEngineId();
+    final beforeNetworks = engine == null ? null : await _networkSnapshot();
     final result = await _bridge.composeRun([...scope.arguments, ...command]);
     var history = const <Map<String, Object?>>[];
     if (!dryRun) {
       try {
         final after = await _registerUpContainers(scope, source: input);
+        if (result.ok && beforeNetworks != null) {
+          await _registerUpNetworks(scope, input, beforeNetworks, engine!);
+        }
         if (result.ok) history = _unverifiedRollouts(scope.containers, after);
       } catch (error) {
         final hint = _truncate(_combine(result)).value;
@@ -913,6 +918,124 @@ class ComposeService {
     }
     return _runResult(result, 'up', imageHistory: history);
   });
+
+  Future<Map<String, Map<String, dynamic>>?> _networkSnapshot() async {
+    try {
+      return _decodeNetworkSnapshot(await _bridge.networkList());
+    } on Object {
+      // Missing network provenance does not block Compose up.
+      return null;
+    }
+  }
+
+  Map<String, Map<String, dynamic>> _decodeNetworkSnapshot(
+    BridgeCommandResult result,
+  ) {
+    if (!result.ok || result.outputMayBeIncomplete) {
+      throw const FormatException('Network inventory unavailable');
+    }
+    final decoded = jsonDecode(result.stdout);
+    if (decoded is! List) {
+      throw const FormatException('Invalid network inventory');
+    }
+    final rows = <String, Map<String, dynamic>>{};
+    for (final item in decoded) {
+      if (item is! Map ||
+          item['Id'] is! String ||
+          !RegExp(r'^[0-9a-f]{64}$').hasMatch(item['Id'] as String) ||
+          rows.containsKey(item['Id'])) {
+        throw const FormatException('Invalid network identity');
+      }
+      rows[item['Id'] as String] = Map<String, dynamic>.from(item);
+    }
+    return rows;
+  }
+
+  Future<void> _registerUpNetworks(
+    _ManagedComposeProject scope,
+    ComposeProjectInput input,
+    Map<String, Map<String, dynamic>> before,
+    String engine,
+  ) async {
+    final after = await _networkSnapshot();
+    if (after == null || after.keys.every(before.containsKey)) return;
+    final Map<String, Object?> config;
+    final List<ContainerSnapshotInfo> containers;
+    try {
+      config = await _readConfig(input, requireComplete: true);
+      containers = await _containerService.readRuntimeContainers();
+    } on Object {
+      return;
+    }
+    final definitions = config['networks'];
+    if (config['name'] != scope.project || definitions is! Map) return;
+    final owned = await _registry.currentContainerIds(scope.directory);
+    final ids = <String>[];
+    for (final entry in after.entries) {
+      if (before.containsKey(entry.key)) continue;
+      final row = entry.value;
+      final labels = row['Labels'];
+      if (row['Scope'] != 'local' ||
+          row['Name'] is! String ||
+          ['bridge', 'host', 'none'].contains(row['Name']) ||
+          labels is! Map ||
+          labels[projectLabel] != scope.project ||
+          labels['com.docker.compose.network'] is! String) {
+        continue;
+      }
+      final role = labels['com.docker.compose.network'];
+      final definition = definitions[role];
+      if (definition is! Map ||
+          definition['name'] != row['Name'] ||
+          (definition.containsKey('external') &&
+              definition['external'] != false)) {
+        continue;
+      }
+      final attached = row['Containers'];
+      if (attached is! Map ||
+          attached.keys.any((id) => id is! String || !owned.contains(id))) {
+        continue;
+      }
+      var verified = true;
+      final observed = <String>{};
+      for (final container in containers) {
+        final raw = container.rawConfiguration['docker'];
+        final settings = raw is Map ? raw['NetworkSettings'] : null;
+        final networks = settings is Map ? settings['Networks'] : null;
+        if (container.dockerId == null || networks is! Map) {
+          verified = false;
+          break;
+        }
+        for (final value in networks.values) {
+          if (value is! Map || value['NetworkID'] is! String) {
+            verified = false;
+            break;
+          }
+          if (value['NetworkID'] == entry.key) {
+            observed.add(container.dockerId!);
+            if (container.labels[projectLabel] != scope.project ||
+                !owned.contains(container.dockerId)) {
+              verified = false;
+            }
+          }
+        }
+      }
+      if (verified &&
+          observed.isNotEmpty &&
+          observed.length == attached.length &&
+          observed.containsAll(attached.keys)) {
+        ids.add(entry.key);
+      }
+    }
+    if (ids.isNotEmpty && await _containerService.readEngineId() == engine) {
+      await _registry.registerContainers(
+        scope.directory,
+        const [],
+        networkIds: ids,
+        expectedDirectoryIdentity: scope.directoryIdentity,
+      );
+    }
+  }
 
   Future<Map<String, ContainerSnapshotInfo>> _registerUpContainers(
     _ManagedComposeProject scope, {

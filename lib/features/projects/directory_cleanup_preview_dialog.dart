@@ -125,30 +125,55 @@ class _DirectoryCleanupPreviewDialogState
           .where((item) => item['action'] == 'removeStoppedContainer')
           .toList();
 
+  List<Map<String, Object?>> get _workspaceCandidates =>
+      (_report?['confirmationRequired'] as List? ?? const [])
+          .whereType<Map<String, Object?>>()
+          .where(
+            (item) => const {
+              'stopAndRemoveContainer',
+              'removeStoppedContainer',
+              'removeNetwork',
+              'deleteImage',
+            }.contains(item['action']),
+          )
+          .toList();
+
   Future<void> _approve({Map<String, Object?>? recheck}) async {
     final path = _path;
     if (_busy || path == null) return;
-    final shown = _retainedCandidates.map((item) => item['id']).toSet();
+    final workspace = recheck == null && _mode == CleanupPreviewMode.workspace;
+    final shown = (workspace ? _workspaceCandidates : _retainedCandidates)
+        .map((item) => item['id'])
+        .toSet();
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
       final plan =
-          recheck ?? await widget.service.planRetainedContainerCleanup(path);
+          recheck ??
+          (workspace
+              ? await widget.service.planWorkspaceRelease(
+                  path: path,
+                  kubernetes: widget.kubernetes,
+                )
+              : await widget.service.planRetainedContainerCleanup(path));
       if (!mounted) return;
       final candidates = (plan['candidates'] as List)
           .cast<Map<String, Object?>>()
           .where((item) => recheck != null || shown.contains(item['id']))
           .toList();
       if (candidates.isEmpty) {
-        setState(() => _error = '可批准的容器已变化，请重新预览。');
+        setState(() => _error = '可批准的资源已变化，请重新预览。');
         return;
       }
       setState(() => _showingApproval = true);
       final approved = await showDialog<List<String>>(
         context: context,
-        builder: (context) => _RetainedApprovalDialog(candidates: candidates),
+        builder: (context) => _RetainedApprovalDialog(
+          candidates: candidates,
+          workspace: workspace,
+        ),
       );
       if (!mounted || approved == null) return;
       setState(() => _showingApproval = false);
@@ -360,6 +385,12 @@ class _DirectoryCleanupPreviewDialogState
                     onPressed: _busy ? null : _approve,
                     child: const Text('选择要回收的容器…'),
                   ),
+                if (_mode == CleanupPreviewMode.workspace &&
+                    _workspaceCandidates.isNotEmpty)
+                  OutlinedButton(
+                    onPressed: _busy ? null : _approve,
+                    child: const Text('选择要释放的资源…'),
+                  ),
                 if (_mode == CleanupPreviewMode.history &&
                     registeredPaths != null &&
                     registeredPaths.isNotEmpty)
@@ -472,6 +503,12 @@ class _DirectoryCleanupPreviewDialogState
                     'identity': record['id'],
                     'reason': '${record['status']} · ${record['reason']}',
                     'reasons': [
+                      if (record['workspaceKind'] case final String kind)
+                        switch (kind) {
+                          'network' => 'B 级网络释放',
+                          'image' => 'B 级镜像释放',
+                          _ => 'B 级容器释放',
+                        },
                       '${record['time']} · ${record['source']}',
                       if (record['observation'] case final String observation)
                         switch (observation) {
@@ -674,10 +711,15 @@ class _CleanupOutcome extends StatelessWidget {
 }
 
 class _RetainedApprovalDialog extends StatefulWidget {
-  const _RetainedApprovalDialog({this.candidates = const [], this.groups});
+  const _RetainedApprovalDialog({
+    this.candidates = const [],
+    this.groups,
+    this.workspace = false,
+  });
 
   final List<Map<String, Object?>> candidates;
   final List<Map<String, Object?>>? groups;
+  final bool workspace;
 
   @override
   State<_RetainedApprovalDialog> createState() =>
@@ -693,7 +735,18 @@ class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
       contentPadding: EdgeInsets.zero,
       title: Text(item['reference'] as String),
       subtitle: Text(
-        '$id\n${item['dataEffect']}',
+        [
+          id,
+          if (_actionLabel(item['action']) case final String action)
+            '拟议操作：$action',
+          if (item['dependsOn'] case final List dependencies
+              when dependencies.isNotEmpty)
+            '依赖：${dependencies.join("、")}',
+          if (item['references'] case final List references
+              when references.isNotEmpty)
+            '相关引用：${references.join('、')}',
+          if (item['dataEffect'] case final Object effect) '数据影响：$effect',
+        ].join('\n'),
         style: monoTextStyle(context),
       ),
       value: _selected.contains(id),
@@ -711,8 +764,19 @@ class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final groups = widget.groups;
+    final bulkCandidates = groups != null
+        ? groups.expand(_batchCandidates)
+        : widget.workspace
+        ? widget.candidates
+        : const <Map<String, Object?>>[];
     return AlertDialog(
-      title: Text(groups == null ? '批准回收留存容器' : '批准跨目录历史清理'),
+      title: Text(
+        groups != null
+            ? '批准跨目录历史清理'
+            : widget.workspace
+            ? '批准释放工作区资源'
+            : '批准回收留存容器',
+      ),
       scrollable: true,
       content: SizedBox(
         width: 480,
@@ -720,22 +784,20 @@ class _RetainedApprovalDialogState extends State<_RetainedApprovalDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (bulkCandidates.isNotEmpty)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: () => setState(() {
+                    _selected.addAll(
+                      bulkCandidates.map((item) => item['id'] as String),
+                    );
+                  }),
+                  child: const Text('全选候选'),
+                ),
+              ),
             for (final item in widget.candidates) _candidate(context, item),
             if (groups != null) ...[
-              if (groups.any((group) => _batchCandidates(group).isNotEmpty))
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton(
-                    onPressed: () => setState(() {
-                      _selected.addAll(
-                        groups
-                            .expand(_batchCandidates)
-                            .map((item) => item['id'] as String),
-                      );
-                    }),
-                    child: const Text('全选候选'),
-                  ),
-                ),
               for (final group in groups) ...[
                 SelectableText(
                   group['path'] as String,
@@ -818,6 +880,15 @@ class _PreviewResults extends StatelessWidget {
   }
 }
 
+String? _actionLabel(Object? action) => switch (action) {
+  'delete' => '删除',
+  'stopAndRemoveContainer' => '停止并移除容器',
+  'removeStoppedContainer' => '移除已退出容器',
+  'removeNetwork' => '移除网络',
+  'deleteImage' => '删除镜像',
+  _ => null,
+};
+
 class _PreviewItem extends StatelessWidget {
   const _PreviewItem({required this.item});
 
@@ -840,8 +911,10 @@ class _PreviewItem extends StatelessWidget {
       if (item['namespace'] case final String namespace) '命名空间：$namespace',
       if (item['namespaceUid'] case final String uid) '命名空间 UID：$uid',
       if (item['targetId'] case final String target) '目标：$target',
-      if (item['action'] case 'delete') '拟议操作：删除',
-      if (item['action'] case 'removeStoppedContainer') '拟议操作：移除已退出容器',
+      if (_actionLabel(item['action']) case final String action) '拟议操作：$action',
+      if (item['dependsOn'] case final List dependencies
+          when dependencies.isNotEmpty)
+        '依赖：${dependencies.join("、")}',
       if (item['dataEffect'] case final Object effect) '数据影响：$effect',
       ...reasons.map((reason) => reason.toString()),
       if (item['references'] case final List<Object?> references
