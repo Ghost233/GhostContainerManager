@@ -513,7 +513,12 @@ class KubernetesService {
       throw _namespaceProtected;
     }
     if (ownership.kind == KubernetesOwnershipKind.workspace &&
-        ownership.workspacePath != workspace) {
+        (ownership.workspacePath != workspace ||
+            await directoryRegistry?.kubernetesNamespaceOwner(
+                  session.target.id,
+                  selected.uid,
+                ) !=
+                workspace)) {
       throw const GcmException(
         GcmErrorCode.conflict,
         '该 Kubernetes 命名空间已归属其他工作区。',

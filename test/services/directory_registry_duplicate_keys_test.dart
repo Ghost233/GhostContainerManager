@@ -80,14 +80,9 @@ void main() {
       final value = r'quote:" slash:\ braces:{} brackets:[] colon: key';
       final contents = '{$q:[${jsonEncode(value)},"same","same"]}';
       await storage.writeAsString(contents);
-      expect(await registry.query(work.path), [value, 'same', 'same']);
+      expect(await registry.query(work.path), isEmpty);
+      expect(await storage.readAsString(), contents);
       await registry.register(work.path, 'another');
-      expect(await DirectoryRegistry(storage).query(work.path), [
-        value,
-        'same',
-        'same',
-        'another',
-      ]);
       await registry.createIntent(
         operationId: 'one',
         directory: work.path,
@@ -106,7 +101,16 @@ void main() {
         ).pendingIntents()).map((i) => i.operationId),
         ['one', 'two'],
       );
-      expect((await registry.readIntent('one'))!.businessName, value);
+      final reopened = DirectoryRegistry(storage);
+      expect(await reopened.query(work.path), ['another']);
+      final upgraded = jsonDecode(await storage.readAsString()) as Map;
+      expect(upgraded['entries'], {
+        path: [value, 'same', 'same', 'another'],
+      });
+      final one = (await reopened.readIntent('one'))!;
+      final two = (await reopened.readIntent('two'))!;
+      expect([one.businessName, one.runtimeName], [value, value]);
+      expect([two.businessName, two.runtimeName], [value, value]);
     },
   );
 

@@ -271,6 +271,7 @@ class _RegistryData {
     this.testRuns,
     this.jointTests,
     this.publicNamespaces,
+    this.directoryIdentities,
   );
   final Map<String, List<String>> entries;
   final Map<String, CreationIntent> intents;
@@ -279,6 +280,8 @@ class _RegistryData {
   final Map<String, KubernetesTestRun> testRuns;
   final Map<String, JointTestGroup> jointTests;
   final Map<String, Map<String, String>> publicNamespaces;
+
+  final Map<String, String> directoryIdentities;
 
   int get _version {
     if (publicNamespaces.isNotEmpty) return 6;
@@ -306,6 +309,8 @@ class _RegistryData {
           (name, group) => MapEntry(name, group.toJson()),
         ),
       if (version >= 6) 'kubernetesPublicNamespaces': publicNamespaces,
+      if (directoryIdentities.isNotEmpty)
+        'directoryIdentities': directoryIdentities,
     };
   }
 }
@@ -367,6 +372,49 @@ class DirectoryRegistry {
     return directory.resolveSymbolicLinks();
   }
 
+  static final _identityPattern = RegExp(r'^\d+:\d+:-?\d+\.\d{9}$');
+
+  /// Evidence of a directory lifetime, independent of mutable directory times.
+  Future<String?> directoryIdentity(String canonical) async {
+    try {
+      if (await canonicalPath(canonical) != canonical) return null;
+      final result = await Process.run('/usr/bin/stat', [
+        '-f',
+        '%d:%i:%.9FB',
+        canonical,
+      ]);
+      final identity = (result.stdout as String).trim();
+      return result.exitCode == 0 && _identityPattern.hasMatch(identity)
+          ? identity
+          : null;
+    } on ArgumentError {
+      return null;
+    } on FileSystemException {
+      return null;
+    } on ProcessException {
+      return null;
+    }
+  }
+
+  static String _resourceKey(String path, String resource) {
+    final id = _resourceContainerId(resource);
+    return jsonEncode([
+      'resource',
+      path,
+      id == null ? resource : 'container:$id',
+    ]);
+  }
+
+  static String _namespaceKey(String targetId, String uid) =>
+      jsonEncode(['namespace', targetId, uid]);
+  static String _intentKey(String id) => jsonEncode(['intent', id]);
+
+  static bool _matchesIdentity(
+    _RegistryData data,
+    String key,
+    String? current,
+  ) => current != null && data.directoryIdentities[key] == current;
+
   Future<_RegistryData> _read() async {
     // Only a genuinely absent file is an empty registry; unreadable files fail.
     String contents;
@@ -376,7 +424,7 @@ class DirectoryRegistry {
       if (error.osError?.errorCode == 2 &&
           await FileSystemEntity.type(storage.path, followLinks: false) ==
               FileSystemEntityType.notFound) {
-        return _RegistryData({}, {}, {}, {}, {}, {}, {});
+        return _RegistryData({}, {}, {}, {}, {}, {}, {}, {});
       }
       rethrow;
     }
@@ -392,7 +440,18 @@ class DirectoryRegistry {
     var testRuns = <String, KubernetesTestRun>{};
     var jointTests = <String, JointTestGroup>{};
     var publicNamespaces = <String, Map<String, String>>{};
+    final directoryIdentities = <String, String>{};
     if (data.containsKey('version')) {
+      if (data.containsKey('directoryIdentities')) {
+        final raw = data.remove('directoryIdentities');
+        if (raw is! Map<String, dynamic> ||
+            raw.values.any(
+              (value) => value is! String || !_identityPattern.hasMatch(value),
+            )) {
+          throw const FormatException('Invalid directory identities');
+        }
+        directoryIdentities.addAll(raw.cast<String, String>());
+      }
       final version = data['version'];
       if (version is! int ||
           (version < 1 || version > 6) ||
@@ -532,6 +591,7 @@ class DirectoryRegistry {
       testRuns,
       jointTests,
       publicNamespaces,
+      directoryIdentities,
     );
   }
 
@@ -577,7 +637,89 @@ class DirectoryRegistry {
 
   Future<List<String>> query(String path) async {
     final identity = await canonicalPath(path);
-    return List.unmodifiable((await _read()).entries[identity] ?? <String>[]);
+    final data = await _read();
+    final current = await directoryIdentity(identity);
+    return List.unmodifiable(_activeResources(data, identity, current));
+  }
+
+  Iterable<String> _activeResources(
+    _RegistryData data,
+    String path,
+    String? current,
+  ) => (data.entries[path] ?? const <String>[]).where(
+    (resource) => _matchesIdentity(data, _resourceKey(path, resource), current),
+  );
+
+  /// Historical records keep their original path even after replacement.
+  Future<String> cleanupDirectoryStatus(String path, String? current) async {
+    final data = await _read();
+    final keys = [
+      for (final resource in data.entries[path] ?? const <String>[])
+        _resourceKey(path, resource),
+      for (final entry in data.kubernetes.entries)
+        for (final namespace in entry.value.entries)
+          if (namespace.value == path) _namespaceKey(entry.key, namespace.key),
+      for (final intent in data.intents.values)
+        if (intent.directory == path) _intentKey(intent.operationId),
+    ];
+    final recorded = keys.map((key) => data.directoryIdentities[key]);
+    if (current != null &&
+        recorded.any((stamp) => stamp != null && stamp != current)) {
+      return 'identityChanged';
+    }
+    if (current == null || recorded.any((stamp) => stamp == null)) {
+      return 'identityUnverified';
+    }
+    return 'available';
+  }
+
+  /// Protection applies to the recorded lifetime of each individual container.
+  Future<Map<String, String>> containerRegistrationProtections(
+    String path,
+    String? current, {
+    required bool missing,
+  }) async {
+    final data = await _read();
+    return {
+      for (final resource in data.entries[path] ?? const <String>[])
+        ?_resourceContainerId(resource): ?_registrationProtection(
+          data.directoryIdentities[_resourceKey(path, resource)],
+          current,
+          missing,
+        ),
+    };
+  }
+
+  Future<String?> kubernetesRegistrationProtection(
+    String targetId,
+    String uid,
+    String? current, {
+    required bool missing,
+  }) async => _registrationProtection(
+    (await _read()).directoryIdentities[_namespaceKey(targetId, uid)],
+    current,
+    missing,
+  );
+
+  static String? _registrationProtection(
+    String? registered,
+    String? current,
+    bool missing,
+  ) {
+    if (missing) return 'directoryMissing';
+    if (registered == null || current == null) {
+      return 'directoryIdentityUnverified';
+    }
+    return registered == current ? null : 'directoryIdentityChanged';
+  }
+
+  Future<Set<String>> currentContainerIds(String path) async {
+    final data = await _read();
+    return _activeResources(
+      data,
+      path,
+      await directoryIdentity(path),
+    ).map(_resourceContainerId).whereType<String>().toSet();
   }
 
   Future<List<String>> registeredDirectories() async {
@@ -599,7 +741,7 @@ class DirectoryRegistry {
       ],
   };
 
-  /// Current registry ownership indexed by complete runtime container ID.
+  /// Recorded ownership, including historical paths, indexed by full Docker ID.
   Future<Map<String, String>> containerOwners() async => {
     for (final entry in (await _read()).entries.entries)
       for (final resource in entry.value)
@@ -625,8 +767,19 @@ class DirectoryRegistry {
     return _locked('.kubernetes-$key.lock', action);
   }
 
-  Future<String?> kubernetesNamespaceOwner(String targetId, String uid) async =>
-      (await kubernetesNamespaceOwnership(targetId, uid)).workspace;
+  Future<String?> kubernetesNamespaceOwner(String targetId, String uid) async {
+    final data = await _read();
+    final workspace = data.kubernetes[targetId]?[uid];
+    if (workspace == null ||
+        !_matchesIdentity(
+          data,
+          _namespaceKey(targetId, uid),
+          await directoryIdentity(workspace),
+        )) {
+      return null;
+    }
+    return workspace;
+  }
 
   Future<({String? workspace, String? publicName})>
   kubernetesNamespaceOwnership(String targetId, String uid) async {
@@ -754,17 +907,37 @@ class DirectoryRegistry {
     action,
   );
 
-  Future<List<KubernetesTestRun>> kubernetesTestRuns(String workspace) async =>
-      (await _read()).testRuns.values
-          .where((run) => run.workspace == workspace)
-          .toList()
-          .reversed
-          .toList();
+  Future<List<KubernetesTestRun>> kubernetesTestRuns(
+    String workspace, {
+    bool includeHistory = false,
+  }) async {
+    final data = await _read();
+    final current = includeHistory ? null : await directoryIdentity(workspace);
+    return data.testRuns.values
+        .where(
+          (run) =>
+              run.workspace == workspace &&
+              (includeHistory ||
+                  _matchesIdentity(
+                    data,
+                    _namespaceKey(run.targetId, run.namespaceUid),
+                    current,
+                  )),
+        )
+        .toList()
+        .reversed
+        .toList();
+  }
 
   Future<void> reserveKubernetesTestRun(KubernetesTestRun run) =>
       _locked('.lock', () async {
         final data = await _read();
         if (data.kubernetes[run.targetId]?[run.namespaceUid] != run.workspace ||
+            !_matchesIdentity(
+              data,
+              _namespaceKey(run.targetId, run.namespaceUid),
+              await directoryIdentity(run.workspace),
+            ) ||
             data.testRuns.containsKey(run.id)) {
           throw const GcmException(
             GcmErrorCode.conflict,
@@ -851,7 +1024,12 @@ class DirectoryRegistry {
       }
       final namespaces = data.kubernetes.putIfAbsent(targetId, () => {});
       final existing = namespaces[uid];
-      if (existing != null && existing != identity) {
+      final key = _namespaceKey(targetId, uid);
+      final current = await directoryIdentity(identity);
+      if (current == null ||
+          (existing != null &&
+              (existing != identity ||
+                  !_matchesIdentity(data, key, current)))) {
         throw const GcmException(
           GcmErrorCode.conflict,
           '该 Kubernetes 命名空间已归属其他工作区。',
@@ -859,6 +1037,7 @@ class DirectoryRegistry {
       }
       if (existing == identity && name == null) return;
       namespaces[uid] = identity;
+      data.directoryIdentities[key] = current;
       var changed = existing == null;
       if (name != null) {
         // Pin pending memberships in the same transaction as ownership.
@@ -891,8 +1070,9 @@ class DirectoryRegistry {
   Future<void> registerRetainedContainer(
     String path,
     String id,
-    String name,
-  ) async {
+    String name, {
+    String? expectedDirectoryIdentity,
+  }) async {
     if (!_validId(id) || !_taskNamePattern.hasMatch(name)) {
       throw ArgumentError('Invalid retained Compose container identity');
     }
@@ -904,7 +1084,11 @@ class DirectoryRegistry {
           data.intents.values.any((intent) => intent.containerId == id)) {
         throw StateError('Container already has a different registration');
       }
-      _register(data, directory, 'container:$id');
+      final stamp = await _requireIdentity(
+        directory,
+        expectedDirectoryIdentity,
+      );
+      _register(data, directory, 'container:$id', stamp);
       data.retained.putIfAbsent(
         id,
         () => RetainedContainer(id: id, name: name),
@@ -915,7 +1099,16 @@ class DirectoryRegistry {
 
   Future<List<RetainedContainer>> retainedContainers(String path) async {
     final directory = await canonicalPath(path);
-    return retainedContainerRegistrations(directory);
+    final data = await _read();
+    final current = await directoryIdentity(directory);
+    return [
+      for (final id in _activeResources(
+        data,
+        directory,
+        current,
+      ).map(_resourceContainerId).toSet())
+        ?data.retained[id],
+    ];
   }
 
   Future<List<RetainedContainer>> retainedContainerRegistrations(
@@ -935,13 +1128,17 @@ class DirectoryRegistry {
   Future<List<String>> unclassifiedContainers(String path) async {
     final directory = await canonicalPath(path);
     final data = await _read();
+    final current = await directoryIdentity(directory);
     final claimed = {
       ...data.retained.keys,
       for (final intent in data.intents.values) intent.containerId,
     };
     return [
-      for (final id
-          in (data.entries[directory] ?? []).map(_resourceContainerId).toSet())
+      for (final id in _activeResources(
+        data,
+        directory,
+        current,
+      ).map(_resourceContainerId).toSet())
         if (id != null && !claimed.contains(id)) id,
     ];
   }
@@ -958,9 +1155,12 @@ class DirectoryRegistry {
     final directory = await canonicalPath(path);
     return _locked('.lock', () async {
       final data = await _read();
-      final owned = (data.entries[directory] ?? [])
-          .map(_resourceContainerId)
-          .toSet();
+      final current = await directoryIdentity(directory);
+      final owned = _activeResources(
+        data,
+        directory,
+        current,
+      ).map(_resourceContainerId).toSet();
       final row = data.retained[id];
       if (!owned.contains(id) || row == null) return null;
       final updated = await update(row, {
@@ -981,10 +1181,15 @@ class DirectoryRegistry {
   ) async {
     final directory = await canonicalPath(path);
     return _locked('.lock', () async {
-      if (directory != path || await canonicalPath(path) != path) {
+      final data = await _read();
+      if (directory != path ||
+          !_matchesIdentity(
+            data,
+            _resourceKey(path, 'container:$id'),
+            await directoryIdentity(path),
+          )) {
         return 'ownerChanged';
       }
-      final data = await _read();
       final resources = data.entries[directory];
       final row = data.retained[id];
       if (row == null ||
@@ -996,6 +1201,7 @@ class DirectoryRegistry {
       if (reason != null) return reason;
       resources.removeWhere((item) => _resourceContainerId(item) == id);
       data.retained.remove(id);
+      data.directoryIdentities.remove(_resourceKey(path, 'container:$id'));
       await _write(data);
       return null;
     });
@@ -1004,16 +1210,18 @@ class DirectoryRegistry {
   /// Records resources from a single Compose operation together.
   Future<void> registerContainers(
     String path,
-    List<String> containerIds,
-  ) async {
+    List<String> containerIds, {
+    String? expectedDirectoryIdentity,
+  }) async {
     if (containerIds.any((id) => !_validId(id))) {
       throw ArgumentError.value(containerIds, 'containerIds');
     }
     final identity = await canonicalPath(path);
     await _locked('.lock', () async {
       final data = await _read();
+      final stamp = await _requireIdentity(identity, expectedDirectoryIdentity);
       for (final id in containerIds) {
-        _register(data, identity, 'container:$id');
+        _register(data, identity, 'container:$id', stamp);
       }
       await _write(data);
     });
@@ -1025,12 +1233,25 @@ class DirectoryRegistry {
     final identity = await canonicalPath(path);
     await _locked('.lock', () async {
       final data = await _read();
-      _register(data, identity, resource);
+      _register(data, identity, resource, await _requireIdentity(identity));
       await _write(data);
     });
   }
 
-  void _register(_RegistryData data, String identity, String resource) {
+  Future<String> _requireIdentity(String path, [String? expected]) async {
+    final current = await directoryIdentity(path);
+    if (current == null || (expected != null && current != expected)) {
+      throw const GcmException(GcmErrorCode.conflict, '管理目录身份已变更或无法核实。');
+    }
+    return current;
+  }
+
+  void _register(
+    _RegistryData data,
+    String identity,
+    String resource,
+    String current,
+  ) {
     final id = _resourceContainerId(resource);
     if (id != null) {
       for (final entry in data.entries.entries) {
@@ -1041,11 +1262,17 @@ class DirectoryRegistry {
       }
     }
     final resources = data.entries.putIfAbsent(identity, () => <String>[]);
+    final key = _resourceKey(identity, resource);
     if (id != null &&
         resources.any((item) => _resourceContainerId(item) == id)) {
+      if (!_matchesIdentity(data, key, current)) {
+        throw const GcmException(GcmErrorCode.conflict, '容器属于历史目录登记。');
+      }
       return;
     }
-    if (!resources.contains(resource)) resources.add(resource);
+    if (resources.contains(resource)) return;
+    resources.add(resource);
+    data.directoryIdentities[key] = current;
   }
 
   /// Call around a whole completion/recovery operation, including runtime checks.
@@ -1090,9 +1317,15 @@ class DirectoryRegistry {
     final identity = await canonicalPath(directory);
     return _locked('.lock', () async {
       final data = await _read();
+      final current = await directoryIdentity(identity);
+      final key = _intentKey(operationId);
+      if (current == null) {
+        throw const GcmException(GcmErrorCode.conflict, '无法核实管理目录身份。');
+      }
       final existing = data.intents[operationId];
       if (existing != null) {
         if (existing.directory != identity ||
+            !_matchesIdentity(data, key, current) ||
             existing.businessName != businessName ||
             existing.runtimeName != runtimeName ||
             (existing.shouldStart != null &&
@@ -1110,6 +1343,7 @@ class DirectoryRegistry {
         shouldStart: shouldStart,
       );
       data.intents[operationId] = intent;
+      data.directoryIdentities[key] = current;
       await _write(data);
       return intent;
     });
@@ -1178,7 +1412,12 @@ class DirectoryRegistry {
       };
       if (!valid) throw StateError('Invalid intent transition');
       if (phase == CreationPhase.registered) {
-        _register(data, old.directory, 'container:$containerId');
+        final expected = data.directoryIdentities[_intentKey(operationId)];
+        if (expected == null) {
+          throw const GcmException(GcmErrorCode.conflict, '创建记录的目录身份未核实。');
+        }
+        final stamp = await _requireIdentity(old.directory, expected);
+        _register(data, old.directory, 'container:$containerId', stamp);
       }
       final updated = CreationIntent(
         operationId: old.operationId,

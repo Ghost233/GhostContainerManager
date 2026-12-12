@@ -285,7 +285,7 @@ void main() {
       );
       for (final result in previews) {
         expect(result['path'], managed.path);
-        expect(result['directoryStatus'], 'identityUnverified');
+        expect(result['directoryStatus'], 'available');
         expect(result['candidates'], isEmpty);
         expect(
           result['retained'],
@@ -348,6 +348,67 @@ void main() {
         bridge.containers.map((row) => (row['configuration'] as Map)['id']),
         ['gcm-task-${'e' * 32}', 'child', 'unrecorded'],
       );
+      final previousPlan = await business('project_cleanup_plan', {
+        'path': managed.path,
+      });
+      await managed.rename('$path/moved');
+      final missing = await business('project_cleanup_plan', {
+        'path': managed.path,
+        'mode': 'history',
+      });
+      expect(missing['directoryStatus'], 'missing');
+      expect(
+        missing['retained'],
+        contains(containsPair('identity', secondTask)),
+      );
+      await managed.create();
+
+      final refused = await call('gcm_call', {
+        'tool': 'project_cleanup_execute',
+        'arguments': {
+          'path': managed.path,
+          'planId': previousPlan['planId'],
+          'approved': [secondTask],
+        },
+      });
+      expect(refused['isError'], true);
+      final rebuilt = await business('project_cleanup_plan', {
+        'path': alias.path,
+      });
+      expect(rebuilt['candidates'], isEmpty);
+      final newId = 'f' * 64;
+      final newRow = snapshotPayload(id: 'new-directory-container');
+      (newRow['configuration'] as Map)['docker'] = {'Id': newId};
+      bridge.containers.add(newRow);
+      await registry.registerContainer(alias.path, newId);
+      final historical = await business('project_cleanup_plan', {
+        'path': alias.path,
+        'mode': 'history',
+      });
+      expect(historical['directoryStatus'], 'identityChanged');
+      expect(
+        historical['retained'],
+        contains(
+          allOf(
+            containsPair('identity', secondTask),
+            containsPair('reason', 'directoryIdentityChanged'),
+          ),
+        ),
+      );
+      expect(
+        historical['retained'],
+        contains(
+          allOf(
+            containsPair('identity', newId),
+            containsPair('reason', 'historyNotProved'),
+          ),
+        ),
+      );
+      expect(
+        historical['unassociated'],
+        contains(containsPair('identity', unknownId)),
+      );
+      expect(bridge.deleteCalls, 2);
     },
   );
 

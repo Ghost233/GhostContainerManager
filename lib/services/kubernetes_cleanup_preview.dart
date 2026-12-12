@@ -6,6 +6,7 @@ Future<void> appendKubernetesCleanupPreview(
   DirectoryRegistry registry,
   String path,
   CleanupPreviewMode mode, {
+  String? directoryIdentity,
   required List<Map<String, Object?>> retained,
   required List<Map<String, Object?>> unavailable,
   required List<Map<String, Object?>> unassociated,
@@ -33,7 +34,8 @@ Future<void> appendKubernetesCleanupPreview(
         directory,
         registrations,
         mode,
-        directoryAvailable,
+        directoryIdentity ?? await registry.directoryIdentity(directory),
+        !directoryAvailable,
       );
     });
   } on GcmException catch (error) {
@@ -98,7 +100,8 @@ class _KubernetesCleanupPreview {
     String directory,
     Map<String, List<String>> registrations,
     CleanupPreviewMode mode,
-    bool directoryAvailable,
+    String? directoryIdentity,
+    bool directoryMissing,
   ) async {
     for (final entry in registrations.entries) {
       if (entry.key == session.target.id) continue;
@@ -146,7 +149,10 @@ class _KubernetesCleanupPreview {
       throw const FormatException();
     }
     final groups = <JointTestGroup>[];
-    final runs = await registry.kubernetesTestRuns(directory);
+    final runs = await registry.kubernetesTestRuns(
+      directory,
+      includeHistory: true,
+    );
     for (final name in await registry.kubernetesJointTestGroups()) {
       final group = await registry.kubernetesJointTestGroup(name);
       if (group == null) {
@@ -184,7 +190,12 @@ class _KubernetesCleanupPreview {
           mode,
           runs,
           groups,
-          directoryAvailable,
+          await registry.kubernetesRegistrationProtection(
+            session.target.id,
+            namespace.uid,
+            directoryIdentity,
+            missing: directoryMissing,
+          ),
         );
         continue;
       }
@@ -238,7 +249,7 @@ class _KubernetesCleanupPreview {
     CleanupPreviewMode mode,
     List<KubernetesTestRun> runs,
     List<JointTestGroup> groups,
-    bool directoryAvailable,
+    String? directoryProtection,
   ) async {
     final name = namespace.name;
     final namespacePath = '/api/v1/namespaces/$name';
@@ -337,7 +348,7 @@ class _KubernetesCleanupPreview {
         directory: directory,
         reasons: [
           'namespaceProtected',
-          if (!directoryAvailable) 'directoryMissing',
+          ?directoryProtection,
           if (namespace.metadata['deletionTimestamp'] != null ||
               namespace.status['phase'] == 'Terminating')
             'namespaceTerminating',

@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 
@@ -109,16 +110,29 @@ void main() {
     final path = await work.resolveSymbolicLinks();
     final id = 'b' * 64;
     final storage = File('${root.path}/registry.json');
-    await storage.writeAsString(
-      '{"version":1,"entries":{"$path":["container:$id"]},"intents":{"old":{"operationId":"old","directory":"$path","businessName":"b","runtimeName":"r","phase":"registered","containerId":"$id"}}}',
-    );
+    final interruptedId = 'c' * 64;
+    final original =
+        '{"version":1,"entries":{"$path":["container:$id"]},'
+        '"intents":{"old":{"operationId":"old","directory":"$path","businessName":"b","runtimeName":"r","phase":"registered","containerId":"$id"},'
+        '"interrupted":{"operationId":"interrupted","directory":"$path","businessName":"b","runtimeName":"r","phase":"created","shouldStart":false,"containerId":"$interruptedId"}}}';
+    await storage.writeAsString(original);
     final registry = DirectoryRegistry(storage);
-    expect((await registry.pendingIntents()).single.shouldStart, isNull);
+    expect((await registry.readIntent('old'))!.shouldStart, isNull);
     await expectLater(
       registry.advanceIntent('old', CreationPhase.completed, containerId: id),
       throwsStateError,
     );
-    expect(await registry.query(work.path), ['container:$id']);
+    await expectLater(
+      registry.advanceIntent(
+        'interrupted',
+        CreationPhase.registered,
+        containerId: interruptedId,
+      ),
+      throwsA(isA<GcmException>()),
+    );
+    expect(await registry.query(work.path), isEmpty);
+    expect(await registry.containerOwners(), {id: path});
+    expect(await storage.readAsString(), original);
   });
   test('重启发现待恢复意图并识别大小写不同的容器归属', () async {
     final root = await Directory.systemTemp.createTemp('gcm-discover-');
@@ -382,14 +396,15 @@ void main() {
     );
   });
 
-  test('旧格式在写入意图后保留并可查询', () async {
+  test('新登记不会为旧格式的同路径记录补写身份', () async {
     final root = await Directory.systemTemp.createTemp('gcm-intent-legacy-');
     addTearDown(() => root.delete(recursive: true));
     final work = await Directory('${root.path}/work').create();
     final storage = File('${root.path}/registry.json');
-    await storage.writeAsString(
-      '{"${await work.resolveSymbolicLinks()}":["container:old"]}',
-    );
+    final path = await work.resolveSymbolicLinks();
+    final oldId = 'a' * 64;
+    final newId = 'b' * 64;
+    await storage.writeAsString('{"$path":["container:$oldId"]}');
     final registry = DirectoryRegistry(storage);
     await registry.createIntent(
       operationId: 'legacy',
@@ -397,9 +412,17 @@ void main() {
       businessName: 'business',
       runtimeName: 'runtime',
     );
-    expect(await DirectoryRegistry(storage).query(work.path), [
-      'container:old',
-    ]);
+    await registry.registerContainer(path, newId);
+    final reopened = DirectoryRegistry(storage);
+    expect(await reopened.query(path), ['container:$newId']);
+    expect(await reopened.containerOwners(), {oldId: path, newId: path});
+    expect(
+      await reopened.cleanupDirectoryStatus(
+        path,
+        await reopened.directoryIdentity(path),
+      ),
+      'identityUnverified',
+    );
   });
   test('共享管理入口登记后在重建入口中可查询', () async {
     final root = await Directory.systemTemp.createTemp('gcm-directory-test-');

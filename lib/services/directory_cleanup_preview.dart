@@ -5,17 +5,24 @@ extension DirectoryCleanupInventory on ProjectCleanup {
     DirectoryRegistry registry,
     String path,
     CleanupPreviewMode mode, {
-    required String? directoryProtection,
+    required String? directoryIdentity,
+    required bool directoryMissing,
     required List<Map<String, Object?>> retained,
     required List<Map<String, Object?>> unavailable,
     required List<Map<String, Object?>> unassociated,
   }) => _serial(() async {
     final Map<String, String> owners;
+    final Map<String, String> protections;
     final List<RetainedContainer> registered;
     final List<_Resource> legacy;
     final List<CreationIntent> intents;
     try {
       owners = await registry.containerOwners();
+      protections = await registry.containerRegistrationProtections(
+        path,
+        directoryIdentity,
+        missing: directoryMissing,
+      );
       registered = await registry.retainedContainerRegistrations(path);
       intents = await registry.pendingIntents();
       legacy = await _all();
@@ -60,7 +67,7 @@ extension DirectoryCleanupInventory on ProjectCleanup {
       ];
       final reasons = <String>[
         if (owner == null) 'unassociated',
-        if (owner == path) directoryProtection ?? 'directoryIdentityUnverified',
+        ?protections[id],
         if (owner == path && lifecyclePending) 'operationPending',
         if (row != null)
           ...ProjectCleanup._directoryProtection(
@@ -74,6 +81,7 @@ extension DirectoryCleanupInventory on ProjectCleanup {
               ? 'historyNotProved'
               : 'exclusiveUseUnknown',
       ];
+      if (reasons.isEmpty) reasons.add('historyNotProved');
       final item = <String, Object?>{
         'id': id,
         'identity': id,
@@ -103,6 +111,10 @@ extension DirectoryCleanupInventory on ProjectCleanup {
           row?.name ?? entry.key,
           replaced ? 'identityChanged' : 'missing',
         ),
+        'reasons': [
+          replaced ? 'identityChanged' : 'missing',
+          ?protections[entry.key],
+        ],
         'kind': 'container',
         'identity': entry.key,
         'path': path,

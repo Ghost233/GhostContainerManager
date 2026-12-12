@@ -755,10 +755,22 @@ void main() {
     await tester.tap(run);
     await tester.pumpAndSettle();
     expect(find.textContaining('目录已不存在'), findsOneWidget);
+
+    await tester.tap(find.byType(DropdownButton<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('/rebuilt-workspace').last);
+    await tester.pumpAndSettle();
+    await tester.tap(run);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('目录身份已变化'), findsOneWidget);
+    expect(find.text('未关联（1）'), findsOneWidget);
+    expect(find.text('认领'), findsNothing);
+    expect(find.text('执行清理'), findsNothing);
     expect(service.calls, [
       (path: '/workspace-alias', mode: CleanupPreviewMode.history),
       (path: '/workspace-alias', mode: CleanupPreviewMode.workspace),
       (path: '/missing-workspace', mode: CleanupPreviewMode.deep),
+      (path: '/rebuilt-workspace', mode: CleanupPreviewMode.deep),
     ]);
   });
 
@@ -795,6 +807,7 @@ class _CleanupPreviewProjectService implements ProjectService {
   @override
   Future<List<String>> registeredCleanupDirectories() async => [
     '/missing-workspace',
+    '/rebuilt-workspace',
   ];
 
   @override
@@ -810,9 +823,11 @@ class _CleanupPreviewProjectService implements ProjectService {
     return {
       'path': path == '/workspace-alias' ? '/workspace' : path,
       'mode': mode.name,
-      'directoryStatus': mode == CleanupPreviewMode.deep
-          ? 'missing'
-          : 'available',
+      'directoryStatus': switch (path) {
+        '/missing-workspace' => 'missing',
+        '/rebuilt-workspace' => 'identityChanged',
+        _ => 'available',
+      },
       'candidates': [
         {'reference': 'old-container'},
       ],

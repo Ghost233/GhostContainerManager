@@ -847,9 +847,12 @@ class ProjectService {
       canonical,
     );
     if (!available && !registered) _invalid('管理目录不存在且没有历史登记。');
-    final protection = available
-        ? (registered ? 'directoryIdentityUnverified' : null)
-        : 'directoryMissing';
+    final identity = available
+        ? await directoryRegistry.directoryIdentity(canonical)
+        : null;
+    final status = available
+        ? await directoryRegistry.cleanupDirectoryStatus(canonical, identity)
+        : 'missing';
     final retained = <Map<String, Object?>>[];
     final unavailable = <Map<String, Object?>>[];
     final unassociated = <Map<String, Object?>>[];
@@ -857,7 +860,8 @@ class ProjectService {
       directoryRegistry,
       canonical,
       mode,
-      directoryProtection: protection,
+      directoryIdentity: identity,
+      directoryMissing: !available,
       retained: retained,
       unavailable: unavailable,
       unassociated: unassociated,
@@ -874,6 +878,7 @@ class ProjectService {
         directoryRegistry,
         canonical,
         mode,
+        directoryIdentity: identity,
         retained: retained,
         unavailable: unavailable,
         unassociated: unassociated,
@@ -883,11 +888,7 @@ class ProjectService {
       'path': canonical,
       'mode': mode.name,
       'executable': false,
-      'directoryStatus': !available
-          ? 'missing'
-          : registered
-          ? 'identityUnverified'
-          : 'available',
+      'directoryStatus': status,
       'requiresApproval': true,
       'candidates': const <Map<String, Object?>>[],
       'retained': retained,

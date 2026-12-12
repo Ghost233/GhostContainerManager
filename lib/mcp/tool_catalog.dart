@@ -1758,7 +1758,12 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'mode': JsonString(enumValues: ['history', 'workspace', 'deep']),
         'executable': JsonBoolean(),
         'directoryStatus': JsonString(
-          enumValues: ['available', 'missing', 'identityUnverified'],
+          enumValues: [
+            'available',
+            'missing',
+            'identityUnverified',
+            'identityChanged',
+          ],
         ),
         'confirmationRequired': JsonArray(items: JsonObject()),
         'unavailable': JsonArray(items: JsonObject()),

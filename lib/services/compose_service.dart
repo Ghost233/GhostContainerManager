@@ -99,6 +99,7 @@ typedef _ManagedComposeProject = ({
   String project,
   String directory,
   String workingDirectory,
+  String directoryIdentity,
   List<String> arguments,
   Map<String, ContainerSnapshotInfo> containers,
 });
@@ -168,7 +169,9 @@ class ComposeService {
     String? service,
   }) async {
     final directory = path == null ? null : await _canonicalDirectory(path);
-    final owners = directory == null ? null : await _registry.containerOwners();
+    final ownedIds = directory == null
+        ? null
+        : await _registry.currentContainerIds(directory);
     final containers = await _containerService.readRuntimeContainers(
       labels: [
         projectName == null ? projectLabel : '$projectLabel=$projectName',
@@ -182,7 +185,7 @@ class ComposeService {
       if (projectName != null && project != projectName) continue;
       final serviceName = container.labels[serviceLabel] ?? '';
       if (service != null && serviceName != service) continue;
-      if (owners != null && owners[container.dockerId] != directory) continue;
+      if (ownedIds != null && !ownedIds.contains(container.dockerId)) continue;
       byProject
           .putIfAbsent(project, () => <ComposeProjectService>[])
           .add(
@@ -233,7 +236,9 @@ class ComposeService {
       );
     }
     final directory = path == null ? null : await _canonicalDirectory(path);
-    final owners = directory == null ? null : await _registry.containerOwners();
+    final ownedIds = directory == null
+        ? null
+        : await _registry.currentContainerIds(directory);
     final composeOnly =
         containerId == null || projectName != null || service != null;
     final result = await _bridge.cliRun([
@@ -278,7 +283,7 @@ class ComposeService {
                   (projectName == null || event.projectName == projectName) &&
                   (service == null || event.service == service) &&
                   (containerId == null || event.containerId == containerId) &&
-                  (owners == null || owners[event.containerId] == directory))
+                  (ownedIds == null || ownedIds.contains(event.containerId)))
                 event,
       ];
     } on FormatException catch (error) {
@@ -586,7 +591,12 @@ class ComposeService {
               '(exit ${removal.exitCode}).';
         }
       } else {
-        await _registry.registerRetainedContainer(scope.directory, id, name);
+        await _registry.registerRetainedContainer(
+          scope.directory,
+          id,
+          name,
+          expectedDirectoryIdentity: scope.directoryIdentity,
+        );
       }
     } catch (_) {
       resourceWarning = remove
@@ -859,7 +869,11 @@ class ComposeService {
           }
         }
         if (created.isNotEmpty) {
-          await _registry.registerContainers(scope.directory, created);
+          await _registry.registerContainers(
+            scope.directory,
+            created,
+            expectedDirectoryIdentity: scope.directoryIdentity,
+          );
         }
       } catch (error) {
         final hint = _truncate(_combine(result)).value;
@@ -881,6 +895,10 @@ class ComposeService {
     Future<T> Function(_ManagedComposeProject) action,
   ) async {
     final directory = await _canonicalDirectory(path);
+    final directoryIdentity = await _registry.directoryIdentity(directory);
+    if (directoryIdentity == null) {
+      throw const GcmException(GcmErrorCode.conflict, '无法核实管理目录身份。');
+    }
     final workingDirectory = await _canonicalDirectory(
       File(input.files.first).parent.path,
     );
@@ -906,10 +924,14 @@ class ComposeService {
     return _registry.withComposeProjectLock(project, () async {
       final before = await _projectContainers(project);
       final owners = await _registry.containerOwners();
+      final ownedIds = await _registry.currentContainerIds(directory);
+      if (await _registry.directoryIdentity(directory) != directoryIdentity) {
+        throw const GcmException(GcmErrorCode.conflict, '管理目录身份已变更。');
+      }
       for (final entry in before.entries) {
         final owner = owners[entry.key];
         final matches = owner != null
-            ? owner == directory
+            ? owner == directory && ownedIds.contains(entry.key)
             : await _matchesWorkingDirectory(entry.value, workingDirectory);
         if (!matches) {
           throw GcmException(
@@ -922,6 +944,7 @@ class ComposeService {
         project: project,
         directory: directory,
         workingDirectory: workingDirectory,
+        directoryIdentity: directoryIdentity,
         arguments: [
           ...input.arguments,
           if (input.projectName == null) ...['--project-name', project],

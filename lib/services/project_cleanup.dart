@@ -35,7 +35,16 @@ class _Resource {
 }
 
 class _CleanupPlan {
-  _CleanupPlan(this.project, this.path, this.expiresAt, this.candidates);
+  _CleanupPlan(
+    this.project,
+    this.path,
+    this.expiresAt,
+    this.candidates, {
+    required this.requestedPath,
+    required this.directoryIdentity,
+  });
+  final String? requestedPath;
+  final String? directoryIdentity;
   final String? project;
   final String? path;
   final DateTime expiresAt;
@@ -612,6 +621,9 @@ class ProjectCleanup {
   }) => _serial(() async {
     if (project != null) _project(project);
     final all = await _all();
+    final directoryIdentity = path == null
+        ? null
+        : await registry!.directoryIdentity(path);
     final directoryRows = path == null
         ? const <RetainedContainer>[]
         : await _retainedIn(registry!, path);
@@ -653,10 +665,17 @@ class ProjectCleanup {
     );
     final planId = _token();
     final expires = _clock().add(const Duration(minutes: 30));
-    _plans[planId] = _CleanupPlan(project, approvalPath, expires, {
-      for (final row in candidates)
-        row['id'] as String: rows.singleWhere((r) => r.id == row['id']),
-    });
+    _plans[planId] = _CleanupPlan(
+      project,
+      approvalPath,
+      expires,
+      {
+        for (final row in candidates)
+          row['id'] as String: rows.singleWhere((r) => r.id == row['id']),
+      },
+      requestedPath: path,
+      directoryIdentity: directoryIdentity,
+    );
     return {
       'project': ?project,
       'path': ?approvalPath,
@@ -679,7 +698,11 @@ class ProjectCleanup {
     final plan = _plans[planId];
     if (plan == null ||
         plan.project != project ||
-        (plan.path != null && plan.path != path) ||
+        plan.requestedPath != path ||
+        (path != null &&
+            (plan.directoryIdentity == null ||
+                plan.directoryIdentity !=
+                    await registry!.directoryIdentity(path))) ||
         !_clock().isBefore(plan.expiresAt)) {
       throw const GcmException(
         GcmErrorCode.conflict,
