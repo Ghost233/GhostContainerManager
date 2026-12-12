@@ -161,6 +161,81 @@ void main() {
     );
   });
 
+  test('preauthorization preserves another user and rechecks the grant, source and drain before stop', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    var inFlight = 1;
+    var taskEnded = true;
+    var posts = 0;
+    server.listen((request) async {
+      if (request.method == 'POST') posts++;
+      request.response.write(
+        jsonEncode({
+          'workspaceRelease': {
+            'containerId': id,
+            'exclusive': true,
+            'canDrain': true,
+            'admissionClosed': true,
+            'inFlight': inFlight,
+            'taskEnded': taskEnded,
+            'rebuildable': true,
+          },
+        }),
+      );
+      await request.response.close();
+    });
+    await create(route: Uri.http('127.0.0.1:${server.port}', '/route'));
+    Future<Map<String, Object?>> plan() =>
+        service.planWorkspaceRelease(path: path, preauthorized: true);
+    Future<Map<String, Object?>> apply(Map<String, Object?> plan) =>
+        service.executeProjectCleanup(
+          path: path,
+          planId: plan['planId'] as String,
+          approved: [id],
+          preauthorized: true,
+        );
+    expect((await plan())['executable'], false);
+    await registry.setCleanupPolicy(path, workspacePreauthorization: true);
+    final busy = await plan();
+    expect(busy['executable'], false);
+    expect(busy['retained'], [containsPair('reason', 'taskEndUnverified')]);
+    expect(busy, isNot(contains('planId')));
+    expect(bridge.stopCalls, 0);
+    inFlight = 0;
+    final revoked = await plan();
+    expect(revoked['requiresApproval'], false);
+    await registry.setCleanupPolicy(path, workspacePreauthorization: false);
+    await registry.setCleanupPolicy(path, workspacePreauthorization: true);
+    expect((await apply(revoked))['skipped'], [
+      containsPair('reason', 'workspacePolicyChanged'),
+    ]);
+    final drifted = await plan();
+    taskEnded = false;
+    expect((await apply(drifted))['skipped'], [
+      containsPair('reason', 'taskEndUnverified'),
+    ]);
+    taskEnded = true;
+    final oldSource = await plan();
+    await source.writeAsString('services: {app: {image: different}}');
+    expect((await apply(oldSource))['skipped'], [
+      containsPair('reason', 'sourceChanged'),
+    ]);
+    expect(bridge.stopCalls, 0);
+    expect(bridge.deleteCalls, 0);
+    final current = await plan();
+    await expectLater(execute(current), throwsA(isA<GcmException>()));
+    final result = await apply(current);
+    expect(result['deleted'], [id], reason: '$result');
+    expect(posts, 0);
+    expect(bridge.stopCalls, 1);
+    expect(bridge.deleteCalls, 1);
+    final audit = (await service.retainedCleanupRecords(path))
+        .singleWhere((row) => row.planId == current['planId']);
+    expect(audit.source, RetainedCleanupSource.preauthorized);
+    expect(audit.outcome.status, RetainedCleanupStatus.deleted);
+    await expectLater(apply(current), throwsA(isA<GcmException>()));
+  });
+
   test('approved identity on previous Docker engine is protected', () async {
     await create();
     final plan = await service.planWorkspaceRelease(path: path);

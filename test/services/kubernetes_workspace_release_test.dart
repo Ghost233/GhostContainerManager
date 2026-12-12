@@ -90,6 +90,8 @@ void main() {
     void Function()? onDrain;
     Future<void> Function()? onDrainProbe;
     var drainRequests = 0;
+    var taskEnded = false;
+    var inFlight = 0;
 
     setUp(() async {
       final dir = await Directory.systemTemp.createTemp('gcm-k8s-approval-');
@@ -101,6 +103,8 @@ void main() {
       addTearDown(() => drain.close(force: true));
       final closed = <String>{};
       drainRequests = 0;
+      taskEnded = false;
+      inFlight = 0;
       now = DateTime.utc(2026, 12, 12);
       onDrain = null;
       onDrainProbe = null;
@@ -130,8 +134,10 @@ void main() {
               ...identity,
               'exclusive': true,
               'canDrain': true,
-              'admissionClosed': closed.contains(uid),
-              'inFlight': 0,
+              'admissionClosed': taskEnded || closed.contains(uid),
+              'taskEnded': taskEnded,
+              'rebuildable': true,
+              'inFlight': inFlight,
             },
           }),
         );
@@ -207,6 +213,107 @@ spec:
       path: path,
       planId: plan['planId'] as String,
       approved: approved,
+    );
+
+    test('preauthorized Kubernetes release protects another live user and retains PVC', () async {
+      await registry.setCleanupPolicy(path, workspacePreauthorization: true);
+      taskEnded = true;
+      inFlight = 1;
+      Future<Map<String, Object?>> plan() => projects.planWorkspaceRelease(
+        path: path,
+        kubernetes: kube,
+        preauthorized: true,
+      );
+      final blocked = await plan();
+      expect(blocked['executable'], false);
+      expect(
+        blocked['retained'],
+        contains(containsPair('reason', 'taskEndUnverified')),
+      );
+      inFlight = 0;
+      final allowed = await plan();
+      expect(allowed['candidates'], [containsPair('id', 'kubernetes:dep')]);
+      final result = await projects.executeProjectCleanup(
+        path: path,
+        planId: allowed['planId'] as String,
+        approved: ['kubernetes:dep'],
+        preauthorized: true,
+      );
+      expect(result['pending'], ['kubernetes:dep'], reason: '$result');
+      expect(drainRequests, 0);
+      expect(session.deleted, hasLength(1));
+      final audit = (await projects.retainedCleanupRecords(path)).single;
+      expect(audit.source, RetainedCleanupSource.preauthorized);
+      expect(audit.workspaceVolumes, [containsPair('reference', 'data')]);
+      session.deploymentPresent = false;
+      final verification = await projects.recheckRetainedCleanup(
+        path: path,
+        planId: allowed['planId'] as String,
+        kubernetes: kube,
+      );
+      expect(
+        verification['records'],
+        contains(containsPair('reconciliation', 'settled')),
+      );
+      expect(session.claim['metadata']['uid'], 'pvc');
+      expect(session.volume['metadata']['uid'], 'pv');
+    });
+
+    test(
+      'cross-workspace joint binding protects a preauthorized controller',
+      () async {
+        await registry.setCleanupPolicy(path, workspacePreauthorization: true);
+        taskEnded = true;
+        final ready = await projects.planWorkspaceRelease(
+          path: path,
+          kubernetes: kube,
+          preauthorized: true,
+        );
+        expect(ready['candidates'], [containsPair('id', 'kubernetes:dep')]);
+        await registry.bindKubernetesJointTestMember(
+          'joint',
+          'cluster',
+          JointTestMember(
+            namespace: 'work',
+            service: 'app',
+            ownership: JointTestOwnership.workspace,
+            directory: path,
+            namespaceUid: 'ns',
+          ),
+        );
+        await registry.bindKubernetesJointTestMember(
+          'joint',
+          'cluster',
+          const JointTestMember(
+            namespace: 'another',
+            service: 'task',
+            ownership: JointTestOwnership.workspace,
+            directory: '/other-workspace',
+            namespaceUid: 'other-uid',
+          ),
+        );
+        final denied = await projects.executeProjectCleanup(
+          path: path,
+          planId: ready['planId'] as String,
+          approved: ['kubernetes:dep'],
+          preauthorized: true,
+        );
+        expect(denied['skipped'], [
+          containsPair('reason', 'protectionChanged'),
+        ]);
+        final blocked = await projects.planWorkspaceRelease(
+          path: path,
+          kubernetes: kube,
+          preauthorized: true,
+        );
+        expect(blocked['candidates'], isEmpty);
+        expect(
+          blocked['retained'],
+          contains(containsPair('reason', 'workspaceInUse')),
+        );
+        expect(session.deleted, isEmpty);
+        expect(drainRequests, 0);
+      },
     );
 
     test('read-only preview, approval, finalizer and restart verification share native identity', () async {

@@ -517,6 +517,7 @@ class _FakeProjectService implements ProjectService {
   Future<Map<String, Object?>> planWorkspaceRelease({
     required String path,
     KubernetesService? kubernetes,
+    bool preauthorized = false,
   }) => throw UnsupportedError('Not used');
 
   @override
@@ -604,6 +605,7 @@ class _FakeProjectService implements ProjectService {
     required List<String> approved,
     String? confirmedVolume,
     RetainedCleanupSource source = RetainedCleanupSource.manual,
+    bool preauthorized = false,
   }) async {
     _throwError();
     lastApproved = approved;

@@ -179,6 +179,16 @@ void registerProjectTools(
     'project_cleanup_plan',
     callback: (args, extra) => guardToolCall(() async {
       final workspaceAction = args['workspaceAction'] as String?;
+      final preauthorized = args['preauthorized'] == true;
+      if (preauthorized &&
+          (args['prepareApproval'] != true ||
+              args['mode'] != 'workspace' ||
+              workspaceAction != null)) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          '预授权仅用于指定目录的工作区释放计划。',
+        );
+      }
       if (workspaceAction != null &&
           (args['prepareApproval'] != true || args['mode'] != 'workspace')) {
         throw const GcmException(
@@ -215,6 +225,7 @@ void registerProjectTools(
               ? await projectService.planWorkspaceRelease(
                   path: path,
                   kubernetes: kubernetes,
+                  preauthorized: preauthorized,
                 )
               : await projectService.planWorkspacePower(
                   path: path,
@@ -290,6 +301,7 @@ void registerProjectTools(
         planId: args['planId'] as String,
         approved: (args['approved'] as List).cast<String>(),
         confirmedVolume: args['confirmedVolume'] as String?,
+        preauthorized: args['preauthorized'] == true,
         source: RetainedCleanupSource.mcp,
       );
       return (

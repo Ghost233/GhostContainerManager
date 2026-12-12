@@ -149,6 +149,18 @@ MCP 协议只注册 `gcm_help` 与 `gcm_call`。业务名称、schema、风险�
 
 `project_cleanup_policy_tighten` 接受同一 `path` 和 `action`。对有当前登记的目录，`disableWorkspacePreauthorization` 仅关闭本目录 B 级预授权，`enableLongTermRetention` 仅开启长期保留。桌面设置可授予 B 级预授权、管理树策略及解除长期保留。树授权只作用于启用后首次登记的规范子目录，撤销后重新启用只适用于随后登记的新目录。
 
+### Agent 预授权收尾
+
+Agent 明确结束独立任务后，先用 `gcm_help` 检查 `project_cleanup_plan` 和 `project_cleanup_execute` 的输入是否声明 `preauthorized`，并检查 `project_cleanup_records` 可用。工具缺失、连接失败或身份无法核实时报告「未检查」。继续工作、暂时保留和仅作检查时，只调用 `project_cleanup_plan`，传一个绝对 `path` 和 `mode: "workspace"`，省略 `prepareApproval`。这些调用不会写运行时资源或登记。
+
+每个管理目录单独计划。调用 `gcm_call`，选择 `project_cleanup_plan` 并传 `{"path":"/absolute/worktree","mode":"workspace","prepareApproval":true,"preauthorized":true}`。响应的 `workspaceReleasePreauthorized` 表示本次确认的 B 级目录策略。只有 `preauthorized: true`、`executable: true`、`requiresApproval: false` 且存在 `planId` 时，才可提交其中选择的 `candidates`。`retained` 是保护或证据不足的对象，`unassociated` 是归属不明的 Kubernetes 对象，`unavailable` 是无法完整核查的部分。没有 `planId` 时报告保留原因。普通全选只选择返回的候选，取消的子项从列表中省略。
+
+调用 `project_cleanup_execute` 时传 `{"path":"/absolute/worktree","planId":"<planId>","approved":["<candidate-id>"],"preauthorized":true}`。用计划返回的规范 `path`、一次性 `planId` 和非空且无重复的候选 ID。`approved` 只选择收尾对象，权限来自 GCM 校验的目录策略。取消全部时省略整个执行调用。普通执行、暂停、恢复和逐卷深度清理使用各自的计划。预授权计划不可混用，执行请求禁止携带 `confirmedVolume`。策略撤销、长期保留或执行前出现活动和依赖变更时，相关对象留在 `retained` 或 `skipped`，禁止自动升级到普通审批或 C 级清理。用户主动选择暂停或手动释放时，经原 `workspaceAction` 或普通 workspace 计划及逐项确认执行。安全历史仍按原有 A 级规则处理。
+
+自动释放复用注册服务的本机 HTTP 排空探针 `io.ghost233.gcm.rollout.url`。GCM 只从登记配置和实际对象定位探针，使用 GET 读取 `workspaceRelease`。Docker 按完整 `containerId` 绑定。Kubernetes 按 `kubernetesUid`、`targetId`、`namespaceUid`、`kind` 绑定。探针须基于服务自身掌握的任务完成及全部使用者信息，同时确认 `exclusive: true`、`taskEnded: true`、`rebuildable: true`、`admissionClosed: true` 和 `inFlight: 0`。它必须维持关闭状态直到释放或由独立流程显式恢复。无可核实重建配置、同目录仍有使用者、受保护的暂停环境、联测绑定以及证据不完整的对象均保留。自动收尾不会向探针提交排空请求，任务声明或客户端字段也不充当运行时证据。
+
+执行后用 `project_cleanup_records` 传回同一 `path` 和 `planId`，按 `hasMore`/`nextOffset` 读完整页。预授权尝试的审计 `source` 为 `preauthorized`。`deleted` 或 `alreadyAbsent` 表示已读回原生对象不存在，`skipped` 表示保护生效。执行的 `pending` 或审计的 `submitted`、`pending` 需继续核对。读到 `observation: "absent"` 时可显式调用 `project_cleanup_recheck`，以同一 `path` 和原 `planId` 获取 `reconciliation: "settled"`。未核实提交结果时按原计划读回，避免重复执行。业务任务结果、资源收尾状态和待核对对象分别报告。
+
 镜像 `keep` 按运行时镜像 ID 生效，覆盖该内容的全部标签、摘要引用与 ID。显式 `project` 可登记没有目录配置的项目，省略 `keep` 沿用原值。用 `project_resource_release_keep` 按记录 ID 解除保留。具体删除入口及返回字段见 [项目工作流](project-workflow.md#镜像保留)。
 
 依赖镜像与缓存按输入复用，SDK 提前准备，最终组装和启动时不安装 SDK；临时测试数据留在容器内，先取回结果再清理。

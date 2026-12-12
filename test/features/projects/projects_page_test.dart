@@ -1256,6 +1256,7 @@ class _CleanupPreviewProjectService implements ProjectService {
   Future<Map<String, Object?>> planWorkspaceRelease({
     required String path,
     KubernetesService? kubernetes,
+    bool preauthorized = false,
   }) async => {
     'planId': 'fixture-plan',
     'candidates': [workspaceCandidate(), candidate('b')],
@@ -1297,6 +1298,7 @@ class _CleanupPreviewProjectService implements ProjectService {
     required List<String> approved,
     String? confirmedVolume,
     RetainedCleanupSource source = RetainedCleanupSource.manual,
+    bool preauthorized = false,
   }) async {
     if (planId.startsWith('deep-')) {
       expect(confirmedVolume, approved.single);

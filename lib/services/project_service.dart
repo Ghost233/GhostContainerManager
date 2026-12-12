@@ -1079,7 +1079,8 @@ class ProjectService {
   Future<Map<String, Object?>> planWorkspaceRelease({
     required String path,
     KubernetesService? kubernetes,
-  }) => _planWorkspace(path, kubernetes, null);
+    bool preauthorized = false,
+  }) => _planWorkspace(path, kubernetes, null, preauthorized: preauthorized);
 
   Future<Map<String, Object?>> planDeepCleanup({
     required String path,
@@ -1107,8 +1108,9 @@ class ProjectService {
   Future<Map<String, Object?>> _planWorkspace(
     String path,
     KubernetesService? kubernetes,
-    WorkspacePowerAction? workspaceAction,
-  ) async {
+    WorkspacePowerAction? workspaceAction, {
+    bool preauthorized = false,
+  }) async {
     final scope = await _cleanupScope(path);
     if (scope.project case final project?
         when _lockedProjects.contains(project)) {
@@ -1120,6 +1122,7 @@ class ProjectService {
       scope.project,
       kubernetes: kubernetes,
       workspaceAction: workspaceAction,
+      preauthorized: preauthorized,
     );
   }
 
@@ -1236,7 +1239,12 @@ class ProjectService {
     required List<String> approved,
     String? confirmedVolume,
     RetainedCleanupSource source = RetainedCleanupSource.manual,
+    bool preauthorized = false,
   }) async {
+    if (preauthorized &&
+        (path == null || project != null || confirmedVolume != null)) {
+      _invalid('预授权仅用于指定目录的工作区释放。');
+    }
     if (project == null && path != null) {
       final scope = await _cleanupScope(path);
       Future<Map<String, Object?>> execute() =>
@@ -1251,6 +1259,7 @@ class ProjectService {
               planId: planId,
               approved: approved,
               confirmedVolume: confirmedVolume,
+              preauthorized: preauthorized,
               source: source,
             ),
           );

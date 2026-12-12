@@ -44,7 +44,11 @@ extension WorkspaceRelease on ProjectCleanup {
     String? project, {
     KubernetesService? kubernetes,
     WorkspacePowerAction? workspaceAction,
+    bool preauthorized = false,
   }) => _serial(() async {
+    final authorization = preauthorized
+        ? await registry.cleanupPolicy(path)
+        : null;
     final identity = await registry.directoryIdentity(path);
     final engine = await _containers.readEngineId();
     final assessment = workspaceAction == WorkspacePowerAction.resume
@@ -61,12 +65,14 @@ extension WorkspaceRelease on ProjectCleanup {
             readKubernetesImages: kubernetes?.readImageReferences,
             containersOnly: workspaceAction != null,
             workspaceAction: workspaceAction,
+            preauthorized: preauthorized,
           );
     final kube = workspaceAction == WorkspacePowerAction.resume
         ? null
         : await kubernetes?.assessKubernetesWorkspaceRelease(
             path,
             workspaceAction: workspaceAction,
+            preauthorized: preauthorized,
           );
     if (kube != null) {
       assessment.retained.addAll(kube.retained);
@@ -85,12 +91,49 @@ extension WorkspaceRelease on ProjectCleanup {
         assessment.candidates[resource.id] = resource;
       }
     }
+    final policyCurrent = authorization?.sameWorkspaceAuthorization(
+      await registry.cleanupPolicy(path),
+    );
+    if (preauthorized) {
+      // Dependencies need the completed use of a registered consumer. An
+      // orphan has no such evidence and stays out of automatic release.
+      final rejected = <String, String>{};
+      for (final row in assessment.candidates.values) {
+        if (policyCurrent != true) {
+          rejected[row.id] = 'workspacePreauthorizationRequired';
+        } else if (const {'image', 'network'}.contains(row.kind) &&
+            row.links('dependsOn').isEmpty) {
+          rejected[row.id] = 'taskEndUnverified';
+        }
+      }
+      bool changed;
+      do {
+        changed = false;
+        for (final row in assessment.candidates.values) {
+          if (!rejected.containsKey(row.id) &&
+              row
+                  .links('dependsOn')
+                  .any(
+                    (id) =>
+                        rejected.containsKey(id) ||
+                        !assessment.candidates.containsKey(id),
+                  )) {
+            rejected[row.id] = 'dependentResourceRetained';
+            changed = true;
+          }
+        }
+      } while (changed);
+      for (final entry in rejected.entries) {
+        final row = assessment.candidates.remove(entry.key)!;
+        assessment.retained.add(_retainedWorkspaceRow(row.data, entry.value));
+      }
+    }
     final expiresAt = _clock().add(const Duration(minutes: 30));
     _plans.removeWhere((_, plan) => !_clock().isBefore(plan.expiresAt));
     final canApprove =
         identity != null &&
         (assessment.candidates.isNotEmpty ||
-            (workspaceAction == null && dockerReady)) &&
+            (!preauthorized && workspaceAction == null && dockerReady)) &&
         await registry.directoryIdentity(path) == identity;
     final planId = canApprove ? ProjectCleanup._token() : null;
     if (planId != null) {
@@ -102,6 +145,7 @@ extension WorkspaceRelease on ProjectCleanup {
         requestedPath: path,
         directoryIdentity: identity,
         workspaceRelease: true,
+        workspaceAuthorization: authorization,
         workspaceAction: workspaceAction,
         workspaceEngineId: dockerReady ? engine : null,
         workspaceKubernetes: kubernetes,
@@ -111,7 +155,12 @@ extension WorkspaceRelease on ProjectCleanup {
       'path': path,
       'mode': CleanupPreviewMode.workspace.name,
       'workspaceAction': ?workspaceAction?.name,
-      'requiresApproval': true,
+      'requiresApproval': !preauthorized || !canApprove,
+      if (preauthorized) ...{
+        'preauthorized': true,
+        'workspaceReleasePreauthorized': policyCurrent,
+        'unassociated': kube?.unassociated ?? const [],
+      },
       'executable': canApprove,
       'planId': ?planId,
       if (planId != null) 'expiresAt': expiresAt.toUtc().toIso8601String(),
@@ -185,6 +234,9 @@ extension WorkspaceRelease on ProjectCleanup {
     Future<KubernetesImageReferences> Function()? readKubernetesImages,
     bool containersOnly = false,
     WorkspacePowerAction? workspaceAction,
+    bool preauthorized = false,
+    String? executingContainer,
+    String? stoppedByThisRelease,
   }) async {
     final candidates = <String, _Resource>{};
     final retained = <Map<String, Object?>>[];
@@ -270,7 +322,8 @@ extension WorkspaceRelease on ProjectCleanup {
           if (pending ||
               auditPending.contains(id) ||
               busyCompose[compose] == true ||
-              (executingPlan == null &&
+              ((executingPlan == null ||
+                      (preauthorized && id != executingContainer)) &&
                   _containers.hasContainerOperation(live.id, id)))
             'operationPending',
           if (ownership != 'available') 'ownerChanged',
@@ -306,12 +359,20 @@ extension WorkspaceRelease on ProjectCleanup {
             'identityUnverified',
           if (!resume &&
               running &&
-              (_workspaceHasExec(raw) || !await _readWorkspaceDrain(live)))
+              (_workspaceHasExec(raw) ||
+                  (!preauthorized && !await _readWorkspaceDrain(live))))
             'exclusiveUseUnknown',
         ];
         String? sourceDigest;
-        if (power && reason.isEmpty && source != null) {
+        if ((power || preauthorized) && reason.isEmpty && source != null) {
           sourceDigest = await _composeSourceDigest(source);
+        }
+        if (preauthorized &&
+            reason.isEmpty &&
+            (sourceDigest == null ||
+                (id != stoppedByThisRelease &&
+                    !await _readWorkspaceDrain(live, requireTaskEnd: true)))) {
+          reason.add('taskEndUnverified');
         }
         final row = <String, Object?>{
           'id': id,
@@ -328,7 +389,8 @@ extension WorkspaceRelease on ProjectCleanup {
           'references': [if (live.image.isNotEmpty) live.image, ...dependents],
           if (power) 'originalReplicas': 1,
           if (power) 'networks': _workspaceNetworkIds(raw),
-          if (power) 'sourceDigest': ?sourceDigest,
+          if (power || preauthorized) 'sourceDigest': ?sourceDigest,
+          if (preauthorized) 'drainUrl': ?live.labels[_workspaceDrainUrl],
           if (power) 'restartCount': raw is Map ? raw['RestartCount'] : null,
           if (power) 'drainUrl': ?live.labels[_workspaceDrainUrl],
           'dataEffect': power ? '保留容器、镜像、数据卷和宿主挂载。' : '移除容器可写层，保留数据卷和宿主挂载。',
@@ -347,6 +409,19 @@ extension WorkspaceRelease on ProjectCleanup {
         } else {
           retained.add(row);
         }
+      }
+      if (preauthorized) {
+        final protectedCompose = {
+          for (final row in retained)
+            if (row['composeProject'] case final String project) project,
+        };
+        candidates.removeWhere((_, row) {
+          if (!protectedCompose.contains(row.data['composeProject'])) {
+            return false;
+          }
+          retained.add(_retainedWorkspaceRow(row.data, 'sharedComposeProject'));
+          return true;
+        });
       }
       if (!containersOnly &&
           !pending &&
@@ -402,6 +477,7 @@ extension WorkspaceRelease on ProjectCleanup {
     RetainedCleanupSource source,
   ) async {
     final path = plan.path!;
+    final preauthorized = plan.workspaceAuthorization != null;
     final deleted = <String>[];
     final alreadyAbsent = <String>[];
     final pending = <String>[];
@@ -444,7 +520,8 @@ extension WorkspaceRelease on ProjectCleanup {
           id,
           planId: planId,
           reference: row.reference,
-          source: source,
+          source: preauthorized ? RetainedCleanupSource.preauthorized : source,
+          workspaceAuthorization: plan.workspaceAuthorization,
           time: _clock(),
           expectedDirectoryIdentity: plan.directoryIdentity!,
           workspaceKind: kubernetesTarget == null ? row.kind : 'kubernetes',
@@ -471,18 +548,25 @@ extension WorkspaceRelease on ProjectCleanup {
               }
               bool approvalCurrent() => _clock().isBefore(plan.expiresAt);
               return plan.workspaceKubernetes!
-                  .executeKubernetesWorkspaceRelease(path, row.data, () async {
-                    if (!approvalCurrent()) {
-                      throw const GcmException(
-                        GcmErrorCode.conflict,
-                        '释放计划已过期。',
+                  .executeKubernetesWorkspaceRelease(
+                    path,
+                    row.data,
+                    () async {
+                      if (!approvalCurrent()) {
+                        throw const GcmException(
+                          GcmErrorCode.conflict,
+                          '释放计划已过期。',
+                        );
+                      }
+                      await beforeDelete(
+                        workspaceVolumes:
+                            (row.data['workspaceVolumes'] as List?)
+                                ?.cast<Map<String, Object?>>(),
                       );
-                    }
-                    await beforeDelete(
-                      workspaceVolumes: (row.data['workspaceVolumes'] as List?)
-                          ?.cast<Map<String, Object?>>(),
-                    );
-                  }, approvalCurrent: approvalCurrent);
+                    },
+                    approvalCurrent: approvalCurrent,
+                    preauthorized: preauthorized,
+                  );
             }
             if (row.kind != 'container') {
               return _executeWorkspaceDependency(
@@ -527,9 +611,24 @@ extension WorkspaceRelease on ProjectCleanup {
                 path,
                 executingPlan: planId,
                 containersOnly: true,
+                preauthorized: preauthorized,
+                executingContainer: id,
+                stoppedByThisRelease: running && !stopping ? id : null,
               );
               final match = assessment.candidates[id];
-              if (match == null) return 'protectionChanged';
+              if (match == null) {
+                if (!preauthorized) return 'protectionChanged';
+                return assessment.retained
+                            .where((item) => item['id'] == id)
+                            .firstOrNull?['reason']
+                        as String? ??
+                    'protectionChanged';
+              }
+              if (preauthorized &&
+                  (match.data['sourceDigest'] != row.data['sourceDigest'] ||
+                      match.data['drainUrl'] != row.data['drainUrl'])) {
+                return 'sourceChanged';
+              }
               if (state is! Map ||
                   state['StartedAt'] != row.data['startedAt'] ||
                   match.data['composeProject'] != row.data['composeProject'] ||
@@ -586,7 +685,8 @@ extension WorkspaceRelease on ProjectCleanup {
               drain: running && current != null
                   ? () async => drained = await _readWorkspaceDrain(
                       current,
-                      initiate: true,
+                      initiate: !preauthorized,
+                      requireTaskEnd: preauthorized,
                       beforePost: () => _clock().isBefore(plan.expiresAt),
                     )
                   : null,
@@ -651,6 +751,7 @@ extension WorkspaceRelease on ProjectCleanup {
       'path': path,
       'mode': 'workspace',
       'planId': planId,
+      if (preauthorized) 'preauthorized': true,
       'deleted': deleted,
       if (alreadyAbsent.isNotEmpty) 'alreadyAbsent': alreadyAbsent,
       if (pending.isNotEmpty) 'pending': pending,
@@ -665,6 +766,16 @@ extension WorkspaceRelease on ProjectCleanup {
     _ => 2,
   };
 }
+
+Map<String, Object?> _retainedWorkspaceRow(
+  Map<String, Object?> row,
+  String reason,
+) => {
+  ...row,
+  'action': 'retain',
+  'reason': reason,
+  'reasons': [reason],
+};
 
 Map<String, Object?> _workspaceCandidateForDisplay(Map<String, Object?> row) =>
     {...row}..removeWhere(
@@ -747,6 +858,7 @@ Future<bool> _readWorkspaceDrain(
   ContainerSnapshotInfo target, {
   bool initiate = false,
   bool requireDrained = false,
+  bool requireTaskEnd = false,
   bool Function()? beforePost,
 }) async {
   final uri = workspaceDrainUri(target.labels[_workspaceDrainUrl]);
@@ -758,6 +870,7 @@ Future<bool> _readWorkspaceDrain(
         {'containerId': id},
         initiate: initiate,
         requireDrained: requireDrained,
+        requireTaskEnd: requireTaskEnd,
         beforePost: beforePost,
       );
 }

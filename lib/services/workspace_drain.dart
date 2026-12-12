@@ -19,6 +19,7 @@ Future<bool> readWorkspaceDrain(
   Map<String, String> identity, {
   bool initiate = false,
   bool requireDrained = false,
+  bool requireTaskEnd = false,
   bool Function()? beforePost,
   void Function()? onPost,
 }) async {
@@ -63,6 +64,11 @@ Future<bool> readWorkspaceDrain(
       if (proof == null) return false;
       bool drained(Map? proof) =>
           proof?['admissionClosed'] == true && proof?['inFlight'] == 0;
+      if (requireTaskEnd) {
+        return drained(proof) &&
+            proof['taskEnded'] == true &&
+            proof['rebuildable'] == true;
+      }
       if (drained(proof)) return true;
       if (requireDrained) return false;
       if (!initiate) return proof['canDrain'] == true;

@@ -14,6 +14,8 @@ class DirectoryCleanupPolicy {
     required this.inheritedFrom,
     this.imageHistoryGlobalRevision = 0,
     this.imageHistoryRevision,
+    this._workspaceRevision = 0,
+    this._inheritedGrant,
   });
 
   final String path;
@@ -24,6 +26,16 @@ class DirectoryCleanupPolicy {
   final String? inheritedFrom;
   final int imageHistoryGlobalRevision;
   final int? imageHistoryRevision;
+  final int _workspaceRevision;
+  final String? _inheritedGrant;
+
+  bool sameWorkspaceAuthorization(DirectoryCleanupPolicy current) =>
+      workspaceReleasePreauthorized &&
+      current.workspaceReleasePreauthorized &&
+      directoryIdentity == current.directoryIdentity &&
+      _workspaceRevision == current._workspaceRevision &&
+      (workspacePreauthorization == true ||
+          _inheritedGrant == current._inheritedGrant);
 
   bool get imageHistoryGlobalEnabled => imageHistoryGlobalRevision.isEven;
   bool get imageHistorySupported => imageHistoryRevision != null;
@@ -55,6 +67,7 @@ class _StoredCleanupPolicy {
 
   final String identity;
   bool? workspacePreauthorization;
+  int workspaceRevision = 0;
   bool longTermRetention = false;
   String? treeGrant;
   String? inheritedFrom;
@@ -65,6 +78,7 @@ class _StoredCleanupPolicy {
     'identity': identity,
     'workspacePreauthorization': ?workspacePreauthorization,
     'longTermRetention': longTermRetention,
+    if (workspaceRevision != 0) 'workspaceRevision': workspaceRevision,
     'treeGrant': ?treeGrant,
     'inheritedFrom': ?inheritedFrom,
     'inheritedGrant': ?inheritedGrant,
@@ -80,6 +94,7 @@ class _StoredCleanupPolicy {
             'workspacePreauthorization',
             'longTermRetention',
             'treeGrant',
+            'workspaceRevision',
             'inheritedFrom',
             'inheritedGrant',
             'imageHistoryRevision',
@@ -95,6 +110,9 @@ class _StoredCleanupPolicy {
                 (raw['imageHistoryRevision'] as int) < 0)) ||
         (raw.containsKey('workspacePreauthorization') &&
             raw['workspacePreauthorization'] is! bool) ||
+        (raw.containsKey('workspaceRevision') &&
+            (raw['workspaceRevision'] is! int ||
+                (raw['workspaceRevision'] as int) < 0)) ||
         (raw.containsKey('treeGrant') && raw['treeGrant'] is! String) ||
         (raw.containsKey('inheritedGrant') &&
             raw['inheritedGrant'] is! String) ||
@@ -106,6 +124,7 @@ class _StoredCleanupPolicy {
     }
     return _StoredCleanupPolicy(raw['identity'] as String)
       ..workspacePreauthorization = raw['workspacePreauthorization'] as bool?
+      ..workspaceRevision = raw['workspaceRevision'] as int? ?? 0
       ..longTermRetention = raw['longTermRetention'] as bool
       ..imageHistoryRevision = raw['imageHistoryRevision'] as int?
       ..treeGrant = raw['treeGrant'] as String?
@@ -215,6 +234,10 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
       if (longTermRetention != null) {
         policy.longTermRetention = longTermRetention;
       }
+      if (before.$1 != policy.workspacePreauthorization ||
+          before.$3 != policy.longTermRetention) {
+        policy.workspaceRevision++;
+      }
       if (before !=
           (
             policy.workspacePreauthorization,
@@ -250,6 +273,8 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
       treePreauthorization: policy?.treeGrant != null,
       longTermRetention: policy?.longTermRetention ?? false,
       inheritedFrom: inherited ? source : null,
+      inheritedGrant: inherited ? policy.inheritedGrant : null,
+      workspaceRevision: policy?.workspaceRevision ?? 0,
       imageHistoryGlobalRevision: data.imageHistoryRevision,
       imageHistoryRevision:
           data.directoryIdentities[_imageHistoryKey(path)] == identity

@@ -1,6 +1,6 @@
 part of 'directory_registry.dart';
 
-enum RetainedCleanupSource { manual, mcp, desktop }
+enum RetainedCleanupSource { manual, mcp, desktop, preauthorized }
 
 enum RetainedCleanupStatus {
   submitted,

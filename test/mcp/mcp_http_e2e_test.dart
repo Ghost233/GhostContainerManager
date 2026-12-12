@@ -827,6 +827,46 @@ void main() {
         final audit = await gcm('image_delete_audit', {'imageId': oldImage});
         expect(jsonEncode(audit), contains('verifiedReplacement'));
 
+        await projects.directoryRegistry.setCleanupPolicy(
+          path,
+          workspacePreauthorization: true,
+        );
+        final replacement = runtime.containers.first;
+        final docker =
+            (replacement['configuration'] as Map)['docker']
+                as Map<String, Object?>;
+        docker.addAll(<String, Object>{
+          'ExecIDs': ['another-agent-exec'],
+          'HostConfig': {'AutoRemove': false},
+        });
+        docker['State'] = <String, Object?>{
+          ...(docker['State'] as Map).cast<String, Object?>(),
+          'Status': 'running',
+          'Running': true,
+          'StartedAt': '2026-01-01T00:00:00Z',
+        };
+        final wrap = await gcm('project_cleanup_plan', {
+          'path': path,
+          'mode': 'workspace',
+          'prepareApproval': true,
+          'preauthorized': true,
+        });
+        final plan = wrap['structuredContent'] as Map;
+        expect(plan['workspaceReleasePreauthorized'], true);
+        expect(plan, isNot(contains('planId')));
+        expect(
+          plan['retained'],
+          contains(
+            allOf(
+              containsPair('id', newId),
+              containsPair('reason', 'exclusiveUseUnknown'),
+            ),
+          ),
+        );
+        expect(runtime.stopCalls, 0);
+        expect(runtime.deleteCalls, 0);
+        expect(runtime.deletedImages, [oldImage]);
+
         // A subsequent independent rollout must work after GCM removes the first snapshot.
         final firstRolledOut = runtime.containers.first;
         final firstConfiguration = firstRolledOut['configuration'] as Map;
@@ -1615,6 +1655,10 @@ void main() {
       final tool = (help['structuredContent'] as Map)['tool'] as Map;
       final schema = catalogEntryByName('project_cleanup_plan')!.outputSchema;
       expect(tool['outputSchema'], schema.toJson());
+      expect(
+        tool['inputSchema']['properties']['preauthorized']['type'],
+        'boolean',
+      );
       expect(tool['inputSchema']['properties']['mode']['enum'], [
         'history',
         'workspace',

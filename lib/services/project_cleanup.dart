@@ -83,12 +83,14 @@ class _CleanupPlan {
     this.originalPlanId,
     this.batchPolicy,
     this.workspaceRelease = false,
+    this.workspaceAuthorization,
     this.deepCleanup = false,
     this.workspaceAction,
     this.workspaceEngineId,
     this.workspaceKubernetes,
   });
   final bool workspaceRelease;
+  final DirectoryCleanupPolicy? workspaceAuthorization;
   final bool deepCleanup;
   final WorkspacePowerAction? workspaceAction;
   final String? workspaceEngineId;
@@ -1107,11 +1109,13 @@ class ProjectCleanup {
     String? confirmedVolume,
     RetainedCleanupSource source = RetainedCleanupSource.manual,
     bool historyBatch = false,
+    bool preauthorized = false,
   }) => _serial(() async {
     if (project != null) _project(project);
     final plan = _plans[planId];
     if (plan == null ||
         (plan.batchPolicy != null) != historyBatch ||
+        (plan.workspaceAuthorization != null) != preauthorized ||
         plan.project != project ||
         plan.requestedPath != path ||
         (path != null &&

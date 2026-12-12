@@ -1852,6 +1852,9 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'prepareApproval': const JsonBoolean(
           description: '仅配合 path 和 mode=workspace 或 deep 使用；true 签发相应独立审批计划',
         ),
+        'preauthorized': const JsonBoolean(
+          description: '仅配合 path、mode=workspace 和 prepareApproval=true。读取目录 B 授权和运行时结束证据，签发独立收尾计划。',
+        ),
         'workspaceAction': const JsonString(
           enumValues: ['pause', 'resume'],
           description: '仅配合 path、mode=workspace 和 prepareApproval=true 使用',
@@ -1865,6 +1868,8 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'planId': JsonString(),
         'expiresAt': JsonString(),
         'requiresApproval': JsonBoolean(),
+        'preauthorized': JsonBoolean(),
+        'workspaceReleasePreauthorized': JsonBoolean(),
         'candidates': JsonArray(items: JsonObject()),
         'retained': JsonArray(items: JsonObject()),
         'mode': JsonString(enumValues: ['history', 'workspace', 'deep']),
@@ -1957,13 +1962,17 @@ final List<ToolCatalogEntry> kToolCatalog = [
         '仅执行 agent 明确批准的计划候选 ID。使用同一管理目录或项目，执行前重查归属、'
         '身份、状态及引用，保留变化项。计划一次性消费。留存容器按完整 ID 非强制删除，保留卷和宿主挂载数据。'
         '暂停或恢复使用相应的 workspaceAction 计划，返回已读回的 changed 对象及原副本数。'
-        'deep 仅在用户逐卷二次确认后提交；confirmedVolume 须与 approved 的唯一卷 ID 一致。分别读回卷或 PVC/PV 与底层数据。',
+        'deep 仅在用户逐卷二次确认后提交；confirmedVolume 须与 approved 的唯一卷 ID 一致。分别读回卷或 PVC/PV 与底层数据。'
+        '预授权计划须设置 preauthorized=true。approved 仅选择此计划内的子集，执行时复核目录 B 授权及运行时证据。',
     inputSchema: _selectorInput(
       properties: <String, JsonSchema>{
         'planId': const JsonString(),
         'approved': const JsonArray(
           items: JsonString(),
           description: '明确批准执行计划动作的候选资源 ID，非空且不重复',
+        ),
+        'preauthorized': const JsonBoolean(
+          description: '仅用于同目录的预授权工作区释放计划，禁止与 confirmedVolume 并用。',
         ),
         'confirmedVolume': const JsonString(
           minLength: 1,
@@ -1984,6 +1993,7 @@ final List<ToolCatalogEntry> kToolCatalog = [
         'pending': JsonArray(items: JsonString()),
         'mode': JsonString(enumValues: ['workspace', 'deep']),
         'volumes': JsonArray(items: JsonObject()),
+        'preauthorized': JsonBoolean(),
         'skipped': JsonArray(items: JsonObject()),
         'failed': JsonArray(items: JsonObject()),
         'imageDeletionAudit': _imageDeletionAuditReceipts,

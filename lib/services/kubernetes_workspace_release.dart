@@ -11,6 +11,7 @@ extension KubernetesWorkspaceRelease on KubernetesService {
   Future<KubernetesWorkspaceReleaseReport> assessKubernetesWorkspaceRelease(
     String directory, {
     WorkspacePowerAction? workspaceAction,
+    bool preauthorized = false,
   }) async {
     try {
       return await _read(
@@ -18,6 +19,7 @@ extension KubernetesWorkspaceRelease on KubernetesService {
           session,
           directory,
           workspaceAction: workspaceAction,
+          preauthorized: preauthorized,
         ),
       );
     } on Object catch (error) {
@@ -44,6 +46,7 @@ extension KubernetesWorkspaceRelease on KubernetesService {
     String directory, {
     bool executing = false,
     WorkspacePowerAction? workspaceAction,
+    bool preauthorized = false,
   }) async {
     final registry = directoryRegistry;
     if (registry == null) throw KubernetesService._registryUnavailable;
@@ -56,6 +59,7 @@ extension KubernetesWorkspaceRelease on KubernetesService {
       await registry.kubernetesServiceOwnerships(directory),
       executing: executing,
       workspaceAction: workspaceAction,
+      preauthorized: preauthorized,
     );
     final preview = _KubernetesCleanupPreview(
       registry,
@@ -117,6 +121,7 @@ extension KubernetesWorkspaceRelease on KubernetesService {
     Map<String, Object?> candidate,
     Future<void> Function() beforeMutation, {
     bool Function()? approvalCurrent,
+    bool preauthorized = false,
   }) async {
     RetainedCleanupOutcome skip(String reason) =>
         (status: RetainedCleanupStatus.skipped, reason: reason);
@@ -153,6 +158,7 @@ extension KubernetesWorkspaceRelease on KubernetesService {
             session,
             directory,
             executing: true,
+            preauthorized: preauthorized,
           );
           final matches = current.candidates.where(
             (row) => row['id'] == candidate['id'],
@@ -173,6 +179,8 @@ extension KubernetesWorkspaceRelease on KubernetesService {
               ].any(
                 (key) => jsonEncode(fresh[key]) != jsonEncode(candidate[key]),
               ) ||
+              (preauthorized &&
+                  fresh['sourceDigest'] != candidate['sourceDigest']) ||
               (fresh['dependsOn'] as List).isNotEmpty) {
             return null;
           }
@@ -187,7 +195,8 @@ extension KubernetesWorkspaceRelease on KubernetesService {
         if (!await readWorkspaceDrain(
           route,
           proof,
-          initiate: true,
+          initiate: !preauthorized,
+          requireTaskEnd: preauthorized,
           beforePost: approvalCurrent,
           onPost: () => drainStarted = true,
         )) {
@@ -199,7 +208,12 @@ extension KubernetesWorkspaceRelease on KubernetesService {
           );
         }
         if (await validate() == null ||
-            !await readWorkspaceDrain(route, proof, requireDrained: true)) {
+            !await readWorkspaceDrain(
+              route,
+              proof,
+              requireDrained: true,
+              requireTaskEnd: preauthorized,
+            )) {
           return drainStarted
               ? fail('drainedProtectionChanged')
               : skip('protectionChanged');
@@ -367,6 +381,7 @@ class _KubernetesReleaseInspection {
     this.ownerships, {
     required this.executing,
     this.workspaceAction,
+    required this.preauthorized,
   });
 
   final String directory;
@@ -374,6 +389,7 @@ class _KubernetesReleaseInspection {
   final List<KubernetesServiceOwnership> ownerships;
   final bool executing;
   final WorkspacePowerAction? workspaceAction;
+  final bool preauthorized;
   final rows = <Map<String, Object?>>[];
 
   Future<void> considerNamespace(
@@ -639,7 +655,7 @@ class _KubernetesReleaseInspection {
           directory,
           namespace.name,
           item,
-          captureDigest: workspaceAction != null,
+          captureDigest: workspaceAction != null || preauthorized,
         );
         route = source?.route;
         sourceDigest = source?.digest;
@@ -716,11 +732,18 @@ class _KubernetesReleaseInspection {
       if (reasons.isEmpty &&
           route != null &&
           workspaceAction != WorkspacePowerAction.resume &&
-          !await readWorkspaceDrain(route, _releaseDrainIdentity(row))) {
+          !await readWorkspaceDrain(
+            route,
+            _releaseDrainIdentity(row),
+            requireTaskEnd: preauthorized,
+          )) {
+        final reason = preauthorized
+            ? 'taskEndUnverified'
+            : 'exclusiveUseUnknown';
         row.addAll({
           'action': 'retain',
-          'reason': 'exclusiveUseUnknown',
-          'reasons': ['exclusiveUseUnknown'],
+          'reason': reason,
+          'reasons': [reason],
         });
       }
       // Only the in-memory approval snapshot needs the endpoint.

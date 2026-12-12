@@ -1563,6 +1563,7 @@ class DirectoryRegistry {
     String? originalPlanId,
     DirectoryCleanupPolicy? batchPolicy,
     String? workspaceKind,
+    DirectoryCleanupPolicy? workspaceAuthorization,
     Map<String, Object?>? kubernetesTarget,
     Map<String, Object?>? volumeTarget,
     required Future<RetainedCleanupOutcome> Function(
@@ -1614,6 +1615,12 @@ class DirectoryRegistry {
                   expectedDirectoryIdentity) ||
           await directoryIdentity(path) != expectedDirectoryIdentity) {
         return skip('ownerChanged');
+      }
+      if (workspaceAuthorization != null &&
+          !workspaceAuthorization.sameWorkspaceAuthorization(
+            await _effectivePolicy(data, path, expectedDirectoryIdentity),
+          )) {
+        return skip('workspacePolicyChanged');
       }
       if (batchPolicy != null) {
         final current = await _effectivePolicy(
@@ -1671,6 +1678,15 @@ class DirectoryRegistry {
           workspaceVolumes,
         }) async {
           await _requireIdentity(path, expectedDirectoryIdentity);
+          if (workspaceAuthorization != null &&
+              !workspaceAuthorization.sameWorkspaceAuthorization(
+                await _effectivePolicy(data, path, expectedDirectoryIdentity),
+              )) {
+            throw const GcmException(
+              GcmErrorCode.permissionDenied,
+              '目录预授权已变化。',
+            );
+          }
           submittedEngineId = engineId;
           observedVolumes =
               workspaceVolumes != null && workspaceVolumes.isNotEmpty
