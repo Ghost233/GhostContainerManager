@@ -59,7 +59,6 @@ if a[:1] in (['ls-remote'],['push'],['fetch']):
 sys.exit(subprocess.call([os.environ['FIXTURE_REAL_GIT']]+a))
 ''')
         self.wrapper("gh", '''import os,sys
-if sys.argv[1:3]==['auth','switch']:sys.exit(0)
 if sys.argv[1:2]==['api']:
  print('OtherAccount' if os.environ.get('GH_TOKEN')=='fixture-other' else 'Ghost233');sys.exit(0)
 print('unexpected gh operation',file=sys.stderr);sys.exit(2)
@@ -153,7 +152,7 @@ print('unexpected gh operation',file=sys.stderr);sys.exit(2)
         self.git("tag", "-a", "v0.1.3", "-m", "existing")
         self.git("push", str(self.remote), "v0.1.3")
         self.assertIn("已推送", self.cli("--dry-run").stderr)
-        for value in ("0.0.0", "0.1.3+1", "0.1.10", "01.1.3"):
+        for value in ("0.0.0", "0.1.3+1", "0.1.10", "01.1.3", "0.10.0"):
             self.version(value)
             self.assertIn("版本", self.cli("--dry-run").stderr)
 
@@ -163,18 +162,21 @@ print('unexpected gh operation',file=sys.stderr);sys.exit(2)
         self.git("commit", "-m", "local only")
         self.assertIn("实际远端", self.cli("--dry-run").stderr)
 
-    def test_retry_cannot_move_a_tag_and_minor_rollover_is_manual(self):
+    def test_retry_cannot_move_a_tag_and_major_rollover_is_manual(self):
         self.git("tag", "-a", "v0.1.3", "HEAD~1", "-m", "wrong target")
         self.assertIn("不移动", self.cli("--retry-tag").stderr)
         self.git("tag", "-d", "v0.1.3")
-        self.version("0.10.0")
+        previous_tag = "v0.9.9"
+        self.git("tag", "-a", previous_tag, "-m", "previous release")
+        self.git("push", str(self.remote), previous_tag)
+        self.version("1.0.0")
         self.git("add", "pubspec.yaml")
         self.git("commit", "-m", "manual rollover")
         self.git("push", str(self.remote), "main")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         result = self.cli("--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("v0.10.0", result.stdout)
+        self.assertIn("v1.0.0", result.stdout)
 
     @unittest.skipUnless(os.uname().sysname == "Darwin", "macOS package validation")
     def test_prebuilt_app_version_mismatch_fails_before_packaging(self):

@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           version="$(awk '/^version:/{print $2; exit}' pubspec.yaml)"
           tag="$GITHUB_REF_NAME"
-          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.[0-9]$ ]]
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.[0-9]\.[0-9]$ ]]
           [[ "$tag" == "v${version}" ]] || { echo "::error::tag 与 pubspec.yaml 版本不一致"; exit 1; }
           [[ "$(git rev-parse "refs/tags/${tag}^{commit}")" == "$GITHUB_SHA" ]]
           git fetch origin main --quiet

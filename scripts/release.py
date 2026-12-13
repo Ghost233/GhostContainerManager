@@ -37,11 +37,6 @@ class Release:
         return self.run(self.git_command + list(args))
 
     def check_account(self, env):
-        switch_env = env.copy()
-        switch_env.pop("GH_TOKEN", None)
-        switch_env.pop("GITHUB_TOKEN", None)
-        self.run(["gh", "auth", "switch", "--hostname", "github.com",
-                  "--user", "Ghost233"], env=switch_env)
         login = self.run(["gh", "api", "--hostname", "github.com", "user",
                           "--jq", ".login"], env=env)
         if login != "Ghost233":
@@ -69,8 +64,8 @@ class Release:
         if not re.search(r"^name:\s*ghost_container_manager\s*$", pubspec, re.M):
             raise ReleaseError("当前工作区不是 GhostContainerManager")
         versions = re.findall(r"^version:\s*([^\s#]+)\s*$", pubspec, re.M)
-        if len(versions) != 1 or not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.([0-9])", versions[0]):
-            raise ReleaseError("pubspec.yaml 必须使用无 +build 的 x.y.z 版本，patch 为 0–9")
+        if len(versions) != 1 or not re.fullmatch(r"(0|[1-9][0-9]*)\.[0-9]\.[0-9]", versions[0]):
+            raise ReleaseError("pubspec.yaml 必须使用无 +build 的 x.y.z 版本，minor 和 patch 为 0–9")
         version = versions[0]
         if version == "0.0.0":
             raise ReleaseError("0.0.0 是基础配置占位；由人确定正式版本后再发布")

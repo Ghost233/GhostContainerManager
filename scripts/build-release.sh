@@ -77,8 +77,8 @@ cd "$REPO_ROOT"
 full_version="$(awk '/^version:/{print $2; exit}' pubspec.yaml)"
 [ -n "$full_version" ] || die "无法从 pubspec.yaml 读取 version 字段"
 # 正式版本与本地发布入口采用同一格式；不接受 +build。
-[[ "$full_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.[0-9]$ ]] \
-  || die "版本号必须是无 +build 的 x.y.z，patch 为 0–9"
+[[ "$full_version" =~ ^(0|[1-9][0-9]*)\.[0-9]\.[0-9]$ ]] \
+  || die "版本号必须是无 +build 的 x.y.z，minor 和 patch 为 0–9"
 VERSION="$full_version"
 [ "$VERSION" != "0.0.0" ] || die "0.0.0 是基础配置占位；由人确定正式版本后再打包"
 
