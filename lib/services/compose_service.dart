@@ -18,6 +18,7 @@ import 'directory_registry.dart';
 import 'docker_volume_identity.dart';
 import 'errors.dart';
 import 'image_models.dart' show isFullImageId, splitImageReference;
+import 'image_service.dart' show ImageDeletionBlocked;
 import 'kubernetes_service.dart';
 import 'project_cleanup.dart';
 import 'project_service.dart' show ProjectService, ProjectServiceImageHistory;

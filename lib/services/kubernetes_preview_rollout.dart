@@ -424,7 +424,14 @@ extension _KubernetesPreview on KubernetesService {
           aliases,
         );
         if (staticUses.isNotEmpty) return staticUses;
-        return readComposeImageReferences?.call(transition);
+        final composeUses = await readComposeImageReferences?.call(transition);
+        if (composeUses == null) {
+          throw const ImageDeletionBlocked(
+            'composeImageInventoryIncomplete',
+            '无法完整核实 Compose 静态镜像引用。',
+          );
+        }
+        return composeUses;
       },
       readKubernetesImages: () =>
           readImageReferences(expectedTargetId: session.target.id),

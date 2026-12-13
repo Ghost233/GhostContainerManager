@@ -8,6 +8,7 @@ import 'package:crypto/crypto.dart';
 import 'directory_registry.dart';
 import 'errors.dart';
 import 'image_models.dart' show isFullImageId, splitImageReference;
+import 'image_service.dart' show ImageDeletionBlocked;
 import 'kubernetes_joint_test.dart';
 import 'kubernetes_project_config.dart';
 import 'kubernetes_test_run.dart';

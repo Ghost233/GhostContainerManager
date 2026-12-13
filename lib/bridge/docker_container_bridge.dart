@@ -167,12 +167,14 @@ class DockerContainerBridge
   Future<Object?> _json(List<String> args) async {
     final result = await cliRun(args);
     if (!result.ok) throw BridgeCallException(result.combinedOutput.trim());
+    return _decodeJson(result.stdout, args.take(2).join(' '));
+  }
+
+  static Object? _decodeJson(String stdout, String command) {
     try {
-      return jsonDecode(result.stdout);
+      return jsonDecode(stdout);
     } on FormatException {
-      throw BridgeCallException(
-        'Invalid Docker JSON: ${args.take(2).join(' ')}',
-      );
+      throw BridgeCallException('Invalid Docker JSON: $command');
     }
   }
 
@@ -206,37 +208,85 @@ class DockerContainerBridge
   Future<List<Map<String, Object?>>> containerListByLabels(
     List<String> labels,
   ) async {
-    final result = await cliRun([
-      'container',
-      'ls',
-      '--all',
-      '--quiet',
-      '--no-trunc',
-      for (final label in labels) ...['--filter', 'label=$label'],
-    ]);
-    if (!result.ok) throw BridgeCallException(result.combinedOutput);
-    final ids = result.stdout
-        .split(RegExp(r'\s+'))
-        .where((s) => s.isNotEmpty)
-        .toList();
-    final rows = <Map<String, Object?>>[];
-    // Bounded argv; deleted containers between list and inspect are surfaced.
-    for (var i = 0; i < ids.length; i += 100) {
-      final batch = ids.skip(i).take(100).toSet();
-      final values = await _json(['container', 'inspect', ...batch]) as List;
-      if (values.length != batch.length ||
-          values.any((value) => value is! Map || !batch.remove(value['Id']))) {
-        throw const BridgeCallException(
-          'Incomplete Docker container inventory',
+    final disappeared = <String>{};
+    inventory:
+    while (true) {
+      final result = await cliRunForIdentity([
+        'container',
+        'ls',
+        '--all',
+        '--quiet',
+        '--no-trunc',
+        for (final label in labels) ...['--filter', 'label=$label'],
+      ]);
+      if (!result.ok) throw BridgeCallException(result.combinedOutput);
+      const incomplete = BridgeCallException(
+        'Incomplete Docker container inventory',
+      );
+      if (result.outputMayBeIncomplete) throw incomplete;
+      final ids = result.stdout
+          .split(RegExp(r'\s+'))
+          .where((id) => id.isNotEmpty)
+          .toList();
+      final fullId = RegExp(r'^[0-9a-f]{64}$');
+      if (!ids.every(fullId.hasMatch) ||
+          ids.toSet().length != ids.length ||
+          ids.any(disappeared.contains)) {
+        throw incomplete;
+      }
+      final rows = <Map<String, Object?>>[];
+      for (var i = 0; i < ids.length; i += 100) {
+        final batch = ids.skip(i).take(100).toSet();
+        final inspected = await cliRunForIdentity([
+          'container',
+          'inspect',
+          ...batch,
+        ]);
+        if (inspected.outputMayBeIncomplete) throw incomplete;
+        if (!inspected.ok) {
+          if (disappeared.isEmpty &&
+              !inspected.timedOut &&
+              inspected.exitCode == 1) {
+            final missing = _missingContainerIds(inspected.stderr, batch);
+            if (missing.isNotEmpty) {
+              // Discard the partial read and require a complete fresh snapshot.
+              disappeared.addAll(missing);
+              continue inventory;
+            }
+          }
+          throw BridgeCallException(inspected.stderr.trim());
+        }
+        final values = _decodeJson(inspected.stdout, 'container inspect');
+        if (values is! List ||
+            values.length != batch.length ||
+            values.any(
+              (value) => value is! Map || !batch.remove(value['Id']),
+            )) {
+          throw incomplete;
+        }
+        rows.addAll(
+          values.map(
+            (value) =>
+                normalizeContainer(Map<String, Object?>.from(value as Map)),
+          ),
         );
       }
-      rows.addAll(
-        values.map(
-          (v) => normalizeContainer(Map<String, Object?>.from(v as Map)),
-        ),
-      );
+      return rows;
     }
-    return rows;
+  }
+
+  static Set<String> _missingContainerIds(String stderr, Set<String> expected) {
+    final missing = <String>{};
+    final pattern = RegExp(
+      r'^(?:Error(?: response from daemon)?: )?No such (?:container|object): ([0-9a-f]{64})$'
+      r'|^container "([0-9a-f]{64})" not found$',
+    );
+    for (final line in const LineSplitter().convert(stderr.trim())) {
+      final match = pattern.firstMatch(line.trim());
+      final id = match?[1] ?? match?[2];
+      if (id == null || !expected.contains(id) || !missing.add(id)) return {};
+    }
+    return missing;
   }
 
   @override

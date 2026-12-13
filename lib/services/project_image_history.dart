@@ -100,6 +100,7 @@ extension ProjectImageHistory on ProjectCleanup {
       'result': result,
       'references': references,
     };
+    _Resource? knownPrevious;
     try {
       final records = await _all();
       bool owned(_Resource row) =>
@@ -116,6 +117,7 @@ extension ProjectImageHistory on ProjectCleanup {
           .where((row) => row.id == replacement.currentResourceId && owned(row))
           .firstOrNull;
       if (previous == null) return outcome('buildOwnershipUnverified');
+      knownPrevious = previous;
       final pending = await _images.readPendingHistoryDeletion(
         path: policy.path,
         tag: previous.reference,
@@ -312,11 +314,11 @@ extension ProjectImageHistory on ProjectCleanup {
       );
       return outcome(reason, result: result.name, previous: previous);
     } on ImageDeletionBlocked catch (error) {
-      return outcome(error.reason);
+      return outcome(error.reason, previous: knownPrevious);
     } on GcmException catch (error) {
-      return outcome(error.code.wireName);
+      return outcome(error.code.wireName, previous: knownPrevious);
     } on Object {
-      return outcome('evidenceUnavailable');
+      return outcome('evidenceUnavailable', previous: knownPrevious);
     }
   });
 }

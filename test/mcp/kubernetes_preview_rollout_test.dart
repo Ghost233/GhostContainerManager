@@ -29,6 +29,9 @@ void main() {
     'wrongEndpoint',
     'wrongImage',
     'staticAlias',
+    'unregisteredCompose',
+    'incompleteCompose',
+    'runtimeUnavailable',
   ]) {
     test(
       'HTTP MCP verifies versioned Preview rollout and protection ($scenario)',
@@ -40,6 +43,20 @@ void main() {
         final path = await root.resolveSymbolicLinks();
         final registry = DirectoryRegistry(File('$path/registry.json'));
         final bridge = _PreviewDocker();
+        if (scenario == 'unregisteredCompose') {
+          bridge.containers.add({
+            'configuration': {
+              'id': 'external',
+              'labels': {
+                ComposeService.projectLabel: 'external',
+                ComposeService.workingDirectoryLabel: '/untrusted',
+                'com.docker.compose.project.config_files':
+                    '/untrusted/compose.yaml',
+              },
+              'docker': {'Id': 'e' * 64, 'Image': 'sha256:${'e' * 64}'},
+            },
+          });
+        }
         final containers = ContainerService(bridge: bridge);
         addTearDown(containers.dispose);
         final cli = FakeProjectCli();
@@ -105,7 +122,9 @@ void main() {
           open: () async => kube,
           directoryRegistry: registry,
           projectService: projects,
-          readComposeImageReferences: compose.readStaticImageReferences,
+          readComposeImageReferences: scenario == 'incompleteCompose'
+              ? (_) async => null
+              : compose.readStaticImageReferences,
           previewObservationTimeout: Duration.zero,
         );
         addTearDown(service.dispose);
@@ -209,6 +228,7 @@ void main() {
           isTrue,
         );
         expect(kube.writes, isEmpty);
+        bridge.containerListThrows = scenario == 'runtimeUnavailable';
         final result = await run('kubernetes_workspace_services_start', args);
         expect(
           result.isError,
@@ -280,17 +300,38 @@ void main() {
           expect(bridge.deletedImages, isEmpty);
         } else {
           expect(history.single, containsPair('id', oldResource));
+          expect(history.single, containsPair('identity', oldImage));
+          expect(history.single, containsPair('reference', oldReference));
+          final retained = const {
+            'staticAlias',
+            'unregisteredCompose',
+            'incompleteCompose',
+            'runtimeUnavailable',
+          }.contains(scenario);
           expect(
             history.single,
-            containsPair(
-              'result',
-              scenario == 'staticAlias' ? 'retained' : 'deleted',
-            ),
+            containsPair('result', retained ? 'retained' : 'deleted'),
+          );
+          expect(
+            history.single,
+            containsPair('reason', switch (scenario) {
+              'staticAlias' => 'staticReference',
+              'unregisteredCompose' => 'composeSourceUnregistered',
+              'incompleteCompose' => 'composeImageInventoryIncomplete',
+              'runtimeUnavailable' => 'RUNTIME_UNAVAILABLE',
+              _ => 'verifiedReplacement',
+            }),
           );
           expect(
             bridge.deletedImages,
-            scenario == 'staticAlias' ? isEmpty : equals([oldReference]),
+            retained ? isEmpty : equals([oldReference]),
           );
+          if (scenario == 'unregisteredCompose') {
+            expect(
+              bridge.calls.where((call) => call.startsWith('composeRun')),
+              isEmpty,
+            );
+          }
         }
       },
     );

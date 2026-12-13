@@ -72,6 +72,84 @@ void main() {
     expect(snapshot.networks.single.address, '172.18.0.2');
     expect(snapshot.publishedPorts.single.hostPort, 8080);
   });
+  test('Docker inventory rejects a shortened container ID', () async {
+    final bridge = DockerContainerBridge(
+      runner: (args, _) async {
+        if (args[1] == 'ls') {
+          return const BridgeCommandResult(
+            exitCode: 0,
+            stdout: 'aabbccddeeff',
+            stderr: '',
+          );
+        }
+        return BridgeCommandResult(
+          exitCode: 0,
+          stdout: jsonEncode([
+            {'Id': 'aabbccddeeff', 'Name': '/short'},
+          ]),
+          stderr: '',
+        );
+      },
+    );
+    await expectLater(
+      bridge.containerList(),
+      throwsA(isA<BridgeCallException>()),
+    );
+  });
+
+  for (final scenario in ['gone', 'still present', 'unrelated failure']) {
+    test(
+      'Docker inventory rechecks a disappearing container ($scenario)',
+      () async {
+        final old = 'a' * 64;
+        final active = 'b' * 64;
+        var listings = 0;
+        final bridge = DockerContainerBridge(
+          runner: (args, _) async {
+            if (args[1] == 'ls') {
+              listings++;
+              expect(args, contains('label=project=fixture'));
+              return BridgeCommandResult(
+                exitCode: 0,
+                stdout: listings > 1 && scenario == 'gone'
+                    ? active
+                    : '$old\n$active',
+                stderr: '',
+              );
+            }
+            if (args.contains(old)) {
+              return BridgeCommandResult(
+                exitCode: 1,
+                stdout: jsonEncode([
+                  {'Id': active, 'Name': '/active'},
+                ]),
+                stderr: scenario == 'unrelated failure'
+                    ? 'Cannot connect to the Docker daemon'
+                    : 'Error: No such container: $old',
+              );
+            }
+            expect(args, ['container', 'inspect', active]);
+            return BridgeCommandResult(
+              exitCode: 0,
+              stdout: jsonEncode([
+                {'Id': active, 'Name': '/active'},
+              ]),
+              stderr: '',
+            );
+          },
+        );
+        final inventory = bridge.containerListByLabels(['project=fixture']);
+        if (scenario == 'gone') {
+          final rows = await inventory;
+          expect(rows.single['configuration'], containsPair('id', 'active'));
+        } else {
+          await expectLater(inventory, throwsA(isA<BridgeCallException>()));
+        }
+        expect(listings, scenario == 'unrelated failure' ? 1 : 2);
+      },
+    );
+  }
+
   test(
     'empty daemon inventories do not call inspect with empty argv',
     () async {

@@ -286,6 +286,8 @@ extension _ComposeRollout on ComposeService {
               service,
               transition,
             );
+          } on ImageDeletionBlocked {
+            rethrow;
           } on Object {
             return null;
           }
@@ -481,6 +483,7 @@ extension _ComposeRollout on ComposeService {
       excludedProject: excludedProject,
       inspected: inspected,
       seen: seen,
+      reportUnknownSource: true,
     );
   }
 
@@ -490,6 +493,7 @@ extension _ComposeRollout on ComposeService {
     Set<String>? inspected,
     Set<String>? seen,
     bool distinguishDirectory = false,
+    bool reportUnknownSource = false,
   }) async {
     final references = <String>[];
     final containers = await _containerService.readRuntimeContainers(
@@ -538,9 +542,15 @@ extension _ComposeRollout on ComposeService {
       if (excludedProject != null && project == excludedProject) continue;
       final id = container.dockerId;
       final owner = owners[id];
-      if (project == null ||
-          owner == null ||
+      if (project == null || id == null) return null;
+      if (owner == null ||
           !(await _registry.currentContainerIds(owner)).contains(id)) {
+        if (reportUnknownSource) {
+          throw const ImageDeletionBlocked(
+            'composeSourceUnregistered',
+            '存在未登记的 Compose 容器，无法核实其静态镜像引用。',
+          );
+        }
         return null;
       }
       final workingDir = container.labels[ComposeService.workingDirectoryLabel];

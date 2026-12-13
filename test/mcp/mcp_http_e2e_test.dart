@@ -954,8 +954,8 @@ void main() {
         expect(history['result'], 'retained');
         expect(history['reason'], switch (scenario) {
           'disabled' => 'imageHistoryDisabled',
-          'missingExternalConfig' ||
-          'unregisteredExternal' => 'replacementUnverified',
+          'missingExternalConfig' => 'replacementUnverified',
+          'unregisteredExternal' => 'composeSourceUnregistered',
           _ => scenario,
         });
         expect(runtime.deletedImages, isEmpty);
