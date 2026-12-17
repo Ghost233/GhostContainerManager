@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
+import 'package:ghost_container_manager/features/projects/directory_cleanup_preview_dialog.dart';
 import 'package:ghost_container_manager/features/projects/projects_page.dart';
 import 'package:ghost_container_manager/features/system/readiness_controller.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
@@ -1074,7 +1075,7 @@ void main() {
     expect(service.retained, isTrue);
   });
 
-  testWidgets('目录 A 级开关立即生效并服从全局停用', (tester) async {
+  testWidgets('目录 A 级与 B 级策略统一为显式保存/取消模型并显示未保存提示', (tester) async {
     final service = _CleanupPreviewProjectService();
     await _pumpPage(
       tester,
@@ -1092,18 +1093,137 @@ void main() {
     await tap(find.text('目录策略…'));
     final global = find.widgetWithText(SwitchListTile, '全局 A 级自动回收');
     final local = find.widgetWithText(SwitchListTile, '本目录 A 级自动回收');
+    final retention = find.widgetWithText(SwitchListTile, '长期保留');
     expect(tester.widget<SwitchListTile>(local).value, isTrue);
+    expect(find.byKey(const Key('policy-dirty-indicator')), findsNothing);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '保存策略'))
+          .onPressed,
+      isNull,
+    );
+
+    // 切换 A 级与 B 级选项仅更新草稿，不立即写入，且不会静默禁用上方开关。
     await tap(local);
-    expect(service.historyRevision, 1);
+    expect(service.historyRevision, 0);
     expect(tester.widget<SwitchListTile>(local).value, isFalse);
+    expect(find.byKey(const Key('policy-dirty-indicator')), findsOneWidget);
     await tap(global);
-    expect(service.historyGlobalRevision, 1);
-    await tap(local);
-    expect(service.historyRevision, 2);
+    expect(service.historyGlobalRevision, 0);
     expect(find.text('全局已关闭，当前仅预览。'), findsOneWidget);
+    await tap(retention);
+    expect(service.retained, isFalse);
+    // 顶部开关仍保持可切换（不再静默置灰）。
+    expect(tester.widget<SwitchListTile>(global).onChanged, isNotNull);
+
+    // 点击「取消」丢弃草稿，不写入任何变更。
+    await tap(find.widgetWithText(TextButton, '取消'));
+    expect(service.historyRevision, 0);
+    expect(service.historyGlobalRevision, 0);
+    expect(service.retained, isFalse);
+
+    // 重新打开后修改并点击「保存策略」，统一持久化。
+    await tap(find.text('目录策略…'));
+    await tap(local);
     await tap(global);
-    expect(service.historyGlobalRevision, 2);
-    expect(tester.widget<SwitchListTile>(local).value, isTrue);
+    await tap(find.widgetWithText(FilledButton, '保存策略'));
+    expect(service.historyRevision, 1);
+    expect(service.historyGlobalRevision, 1);
+    expect(find.byKey(const Key('policy-dirty-indicator')), findsNothing);
+    expect(find.text('全局已关闭，当前仅预览。'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.widgetWithText(TextButton, '关闭'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('三个破坏性确认弹窗均默认聚焦取消，且一键回收弹窗可滚动', (tester) async {
+    final fixture = _mysiteFixture();
+    fixture.cli.onRun = (args) async {
+      if (args.join(' ') == 'system df --format {{json .}}') {
+        return diskUsageResult(800);
+      }
+      return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+    };
+    await _pumpPage(tester, bridge: fixture.bridge, cli: fixture.cli);
+    await tester.tap(find.text('mysite'));
+    await tester.pumpAndSettle();
+
+    // 1. 一键回收弹窗
+    await tester.tap(find.text('一键回收…'));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(SingleChildScrollView),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(TextButton, '取消'));
+    await tester.pumpAndSettle();
+
+    // 2. 删除本地副本弹窗
+    await tester.tap(find.byKey(const Key('delete-local-mysite-go1:latest')));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(TextButton, '取消'));
+    await tester.pumpAndSettle();
+
+    // 3. 删除成员容器弹窗
+    final delBtn = find.byKey(const Key('container-delete-mysite-debug-run'));
+    await tester.ensureVisible(delBtn);
+    await tester.tap(delBtn);
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(TextButton, '取消'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('传入 initialDirectory 时打开即自动预览，宽屏支持点击条目并排查看详情', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1024, 768));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final service = _CleanupPreviewProjectService();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DirectoryCleanupPreviewDialog(
+            service: service,
+            initialDirectory: '/workspace-alias',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(service.calls, [
+      (path: '/workspace-alias', mode: CleanupPreviewMode.history),
+    ]);
+    expect(find.text('详情检查'), findsOneWidget);
+    await tester.tap(find.text('previous-revision'));
+    await tester.pumpAndSettle();
+    expect(find.text('资源属性'), findsOneWidget);
+    expect(find.text('保护原因'), findsOneWidget);
+    expect(find.text('引用与依赖'), findsOneWidget);
+    expect(find.text('数据影响'), findsOneWidget);
+    expect(find.text('Image/fixture:v1'), findsOneWidget);
   });
 
   testWidgets('桌面重查原计划并单独批准失败项', (tester) async {

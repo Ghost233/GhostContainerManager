@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/features/projects/reclamation_page.dart';
+import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import 'package:ghost_container_manager/services/project_cleanup.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
@@ -21,6 +22,67 @@ class ReclamationFixture implements ProjectService {
   final usage = Completer<({int? images, int? volumes})>();
   bool failRegistration = false;
   bool emptyRegistration = false;
+  int globalHistoryRevision = 0;
+  List<String>? customDirectories;
+  Future<Map<String, Object?>> Function(String path)? onPreview;
+  final List<List<CleanupHistoryApproval>> batchApprovals = [];
+
+  @override
+  Future<DirectoryCleanupPolicy> readDirectoryCleanupPolicy(
+    String path,
+  ) async => DirectoryCleanupPolicy(
+    path: path,
+    directoryIdentity: 'fixture',
+    workspacePreauthorization: null,
+    treePreauthorization: false,
+    longTermRetention: false,
+    inheritedFrom: null,
+    imageHistoryGlobalRevision: globalHistoryRevision,
+    imageHistoryRevision: 0,
+  );
+
+  @override
+  Future<void> setImageHistoryGlobalEnabled(bool enabled) async {
+    if (enabled != globalHistoryRevision.isEven) globalHistoryRevision++;
+  }
+
+  @override
+  Future<List<Map<String, Object?>>> planCleanupHistoryBatch(
+    List<String> paths,
+  ) async => [
+    for (var i = 0; i < paths.length; i++)
+      {
+        'path': paths[i],
+        'planId': 'plan-$i',
+        'candidates': [
+          {
+            'id': 'cand-$i',
+            'reference': 'old-task-$i',
+            'action': 'removeStoppedContainer',
+            'reason': 'eligible',
+          },
+          {
+            'id': 'unseen-$i',
+            'reference': 'unseen-task-$i',
+            'action': 'removeStoppedContainer',
+            'reason': 'eligible',
+          },
+        ],
+      },
+  ];
+
+  @override
+  Future<List<Map<String, Object?>>> executeCleanupHistoryBatch(
+    List<CleanupHistoryApproval> approvals, {
+    required RetainedCleanupSource source,
+  }) async {
+    expect(source, RetainedCleanupSource.desktop);
+    batchApprovals.add(approvals);
+    return [
+      for (final item in approvals)
+        {'path': item.path, 'deleted': item.approved},
+    ];
+  }
 
   @override
   Future<({int? images, int? volumes})> reclamationDiskUsage() => usage.future;
@@ -30,6 +92,7 @@ class ReclamationFixture implements ProjectService {
     if (failRegistration) {
       throw StateError('test details must not be displayed');
     }
+    if (customDirectories case final dirs?) return dirs;
     return emptyRegistration
         ? []
         : [firstDirectory, secondDirectory, failedDirectory];
@@ -41,6 +104,7 @@ class ReclamationFixture implements ProjectService {
     required CleanupPreviewMode mode,
     KubernetesService? kubernetes,
   }) async {
+    if (onPreview case final handler?) return handler(path);
     if (path == failedDirectory) throw StateError('internal error');
     final identity = path == firstDirectory ? firstId : secondId;
     return {
@@ -171,5 +235,146 @@ void main() {
     expect(find.text('记录原因：已核对替代版本与引用（verifiedReplacement）'), findsOneWidget);
     expect(find.text('保护检查：已核对替代版本与引用'), findsOneWidget);
     expect(find.text('空间变化：未知'), findsOneWidget);
+  });
+
+  testWidgets('并发上限为 3 且渐进更新，单目录加载不阻塞其他目录操作，并透出真实错误', (tester) async {
+    final completers = <String, Completer<Map<String, Object?>>>{};
+    var inFlight = 0;
+    var maxInFlight = 0;
+    final dirs = [for (var i = 0; i < 5; i++) '/workspace/dir-$i'];
+    final service = ReclamationFixture()
+      ..customDirectories = dirs
+      ..onPreview = (path) {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        final c = Completer<Map<String, Object?>>();
+        completers[path] = c;
+        return c.future.whenComplete(() => inFlight--);
+      };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: ReclamationPage(service: service)),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(maxInFlight, 3);
+    expect(inFlight, 3);
+
+    // 完成第 0 个目录（成功）与第 1 个目录（失败），第 2 个目录保持加载中。
+    completers[dirs[0]]!.complete({
+      'path': dirs[0],
+      'directoryStatus': 'available',
+      'retained': <Map<String, Object?>>[],
+    });
+    completers[dirs[1]]!.completeError(StateError('daemon socket broken'));
+    await tester.pump();
+    await tester.pump();
+    expect(maxInFlight, 3);
+
+    // 展开已完成的第 0 个目录，按钮立即可点击（不被其他加载中目录禁用）。
+    await tester.tap(tile(dirs[0]));
+    await tester.pump();
+    final openBtn = tester.widget<TextButton>(
+      find.byKey(Key('open-cleanup-${dirs[0]}')),
+    );
+    expect(openBtn.onPressed, isNotNull);
+
+    // 失败的第 1 个目录清楚展示真实错误信息与重试入口。
+    expect(find.textContaining('daemon socket broken'), findsOneWidget);
+    expect(find.text('重试检查'), findsOneWidget);
+
+    // 释放剩余 completer 结束加载。
+    for (final dir in dirs.skip(2)) {
+      completers[dir]?.complete({'path': dir, 'directoryStatus': 'available'});
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('页头全局 A 级开关可切换；仅 A 级候选可跨目录批量勾选与批准；记录支持来源筛选', (tester) async {
+    final service = ReclamationFixture()
+      ..customDirectories = ['/workspace/a', '/workspace/b']
+      ..onPreview = (path) async {
+        final idx = path.endsWith('a') ? 0 : 1;
+        return {
+          'path': path,
+          'directoryStatus': 'available',
+          'confirmationRequired': [
+            {
+              'id': 'cand-$idx',
+              'reference': 'old-task-$idx',
+              'kind': 'container',
+              'action': 'removeStoppedContainer',
+            },
+            {
+              'id': 'vol-$idx',
+              'reference': 'data-vol-$idx',
+              'kind': 'volume',
+              'action': 'removeVolume',
+            },
+          ],
+        };
+      };
+    await pumpPage(tester, service);
+
+    // 页头全局 A 级自动回收开关默认开启，可切换关闭。
+    final toggleFinder = find.byKey(
+      const Key('reclamation-global-auto-reclaim'),
+    );
+    expect(tester.widget<Switch>(toggleFinder).value, isTrue);
+    await tester.tap(toggleFinder);
+    await tester.pumpAndSettle();
+    expect(service.globalHistoryRevision, 1);
+    expect(tester.widget<Switch>(toggleFinder).value, isFalse);
+
+    // 展开目录 a，仅 A 级容器有批量复选框，C 级卷无复选框。
+    await tester.tap(tile('/workspace/a'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const Key('batch-select-/workspace/a-cand-0')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const Key('batch-select-/workspace/a-vol-0')),
+      findsNothing,
+    );
+
+    // 勾选跨目录全选 A 级候选并批量回收。
+    await tester.tap(find.text('全选 A 级候选（2）'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reclamation-batch-approve')));
+    await tester.pumpAndSettle();
+    expect(find.text('批准跨目录历史清理'), findsOneWidget);
+    // 未在预览中展示过的 unseen 候选不得出现在批准列表。
+    expect(find.text('unseen-task-0'), findsNothing);
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '暂时保留'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.text('回收已选（2）'));
+    await tester.pumpAndSettle();
+    expect(service.batchApprovals, hasLength(1));
+    expect(
+      [
+        for (final a in service.batchApprovals.single) [a.path, ...a.approved],
+      ],
+      [
+        ['/workspace/a', 'cand-0'],
+        ['/workspace/b', 'cand-1'],
+      ],
+    );
+    expect(find.text('最近批量回收结果'), findsOneWidget);
+
+    // 回收记录来源筛选。
+    await tester.tap(find.text('回收记录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, 'MCP'));
+    await tester.pumpAndSettle();
+    expect(find.text('image:old'), findsOneWidget);
+    expect(find.text('demo:old'), findsNothing);
   });
 }

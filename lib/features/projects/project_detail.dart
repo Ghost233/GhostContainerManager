@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../services/container_models.dart';
 import '../../services/container_service.dart';
@@ -15,6 +16,7 @@ import '../../services/image_footprint_service.dart';
 import '../../services/image_service.dart';
 import '../../services/kubernetes_service.dart';
 import '../../services/project_service.dart';
+import '../../ui/colors.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart';
 import '../containers/container_detail.dart' show ContainerLogTab;
@@ -86,6 +88,10 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
   final List<String> _logLines = [];
   String? _lastFailureLogPath;
   int _buildSequence = 0;
+  bool _followLog = true;
+  bool _reclaiming = false;
+  final Set<String> _busyContainers = {};
+  final Set<String> _busyImages = {};
 
   /// 日志面板滚动控制器：新行追加时自动跟随到底部。
   final ScrollController _logScrollController = ScrollController();
@@ -119,18 +125,23 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
             state.footprint?.expandedBytes == null),
   );
 
-  /// 日志追加后平滑跟随最新输出。
+  /// 日志追加后平滑跟随最新输出（尊重用户手动上滚与减少动态效果）。
   void _scrollLogToBottom() {
-    if (!mounted) return;
+    if (!mounted || !_followLog) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_logScrollController.hasClients) return;
-      unawaited(
-        _logScrollController.animateTo(
-          _logScrollController.position.maxScrollExtent,
-          duration: GcmMotion.scrollFollowDuration,
-          curve: GcmMotion.scrollFollowCurve,
-        ),
-      );
+      if (!mounted || !_logScrollController.hasClients || !_followLog) return;
+      final target = _logScrollController.position.maxScrollExtent;
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _logScrollController.jumpTo(target);
+      } else {
+        unawaited(
+          _logScrollController.animateTo(
+            target,
+            duration: GcmMotion.scrollFollowDuration,
+            curve: GcmMotion.scrollFollowCurve,
+          ),
+        );
+      }
     });
   }
 
@@ -247,6 +258,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
     final name = _nextBuildName;
     final sequence = ++_buildSequence;
     setState(() {
+      _followLog = true;
       _logState = BuildLogState.running;
       _logTitle = '构建 ${widget.project}-$name:latest';
       _logLines.clear();
@@ -286,8 +298,9 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
     final name = _latestBuiltName;
     final sequence = ++_buildSequence;
     setState(() {
+      _followLog = true;
       _logState = BuildLogState.running;
-      _logTitle = '推送 ${widget.project}-$name:latest → 127.0.0.1:5056';
+      _logTitle = '推送 ${widget.project}-$name:latest → $localRegistryPrefix';
       _logLines.clear();
     });
     try {
@@ -365,6 +378,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
     }
     if (!mounted) return;
     setState(() {
+      _followLog = true;
       _logState = BuildLogState.failed;
       _logTitle = '上次失败日志';
       _logLines
@@ -375,49 +389,57 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
   }
 
   Future<void> _reclaim() async {
-    // dryRun 预演拿销毁清单。
-    ProjectReclaimReport preview;
+    if (_reclaiming) return;
+    setState(() => _reclaiming = true);
     try {
-      preview = await widget.service.reclaimProject(
-        project: widget.project,
-        dryRun: true,
-      );
-    } catch (error) {
-      _showError(error);
-      return;
-    }
-    if (!mounted) return;
-    final confirmation = await showReclaimDialog(
-      context,
-      project: widget.project,
-      preview: preview,
-    );
-    if (confirmation == null || !confirmation.confirmed || !mounted) return;
-    try {
-      final report = await widget.service.reclaimProject(
-        project: widget.project,
-        force: confirmation.force,
-        approvedImages: preview.imageCandidates,
-      );
+      // dryRun 预演拿销毁清单。
+      ProjectReclaimReport preview;
+      try {
+        preview = await widget.service.reclaimProject(
+          project: widget.project,
+          dryRun: true,
+        );
+      } catch (error) {
+        _showError(error);
+        return;
+      }
       if (!mounted) return;
-      setState(() {
-        _lastReclaim = report;
-        _lastReclaimAt = DateTime.now();
-      });
-      if (_auditFailed(report.imageDeletionAudit)) _showError(_auditWarning);
-      unawaited(_refresh());
-    } catch (error) {
-      _showError(error);
+      final confirmation = await showReclaimDialog(
+        context,
+        project: widget.project,
+        preview: preview,
+      );
+      if (confirmation == null || !confirmation.confirmed || !mounted) return;
+      try {
+        final report = await widget.service.reclaimProject(
+          project: widget.project,
+          force: confirmation.force,
+          approvedImages: preview.imageCandidates,
+        );
+        if (!mounted) return;
+        setState(() {
+          _lastReclaim = report;
+          _lastReclaimAt = DateTime.now();
+        });
+        if (_auditFailed(report.imageDeletionAudit)) _showError(_auditWarning);
+        unawaited(_refresh());
+      } catch (error) {
+        _showError(error);
+      }
+    } finally {
+      if (mounted) setState(() => _reclaiming = false);
     }
   }
 
   Future<void> _deleteLocalCopy(ProjectImageStatus image) async {
+    if (_busyImages.contains(image.reference)) return;
     final choice = await showDeleteLocalCopyDialog(
       context,
       reference: image.reference,
     );
     if (choice == null || !mounted) return;
     final name = _imageName(image.reference);
+    setState(() => _busyImages.add(image.reference));
     try {
       if (choice == DeleteLocalChoice.archiveAndDelete) {
         final result = await widget.service.publishProject(
@@ -451,6 +473,8 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
       unawaited(_refresh());
     } catch (error) {
       _showError(error);
+    } finally {
+      if (mounted) setState(() => _busyImages.remove(image.reference));
     }
   }
 
@@ -499,7 +523,19 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
           child: _loading
               ? const Center(child: CircularProgressIndicator())
               : _error != null
-              ? Center(child: Text('项目详情加载失败：$_error'))
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text('项目详情加载失败：$_error'),
+                      const SizedBox(height: 12),
+                      OutlinedButton(
+                        onPressed: _refresh,
+                        child: const Text('重试'),
+                      ),
+                    ],
+                  ),
+                )
               : _buildBody(theme),
         ),
         if (_logState != BuildLogState.closed) _buildLogPanel(theme),
@@ -508,60 +544,106 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
   }
 
   Widget _buildTitleBar(ThemeData theme) {
+    final actions = Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        FilledButton.icon(
+          key: const Key('build-button'),
+          onPressed: _logState == BuildLogState.running ? null : _build,
+          icon: const Icon(Icons.build, size: 16),
+          label: const Text('构建新版本'),
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(0, 32),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+          ),
+        ),
+        OutlinedButton.icon(
+          key: const Key('push-button'),
+          onPressed: _logState == BuildLogState.running ? null : _push,
+          icon: const Icon(Icons.cloud_upload_outlined, size: 16),
+          label: const Text('推送到本地 registry…'),
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size(0, 32),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+          ),
+        ),
+        OutlinedButton.icon(
+          key: const Key('reclaim-button'),
+          onPressed: _reclaiming ? null : _reclaim,
+          icon: const Icon(Icons.delete_sweep, size: 16),
+          label: const Text('一键回收…'),
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size(0, 32),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            foregroundColor: theme.colorScheme.error,
+          ),
+        ),
+      ],
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 12, 24, 8),
-      child: Row(
-        children: [
-          TextButton.icon(
-            onPressed: widget.onBack,
-            icon: const Icon(Icons.chevron_left, size: 18),
-            label: const Text('返回'),
-          ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              widget.project,
-              style: theme.textTheme.titleLarge,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              '$projectLabel=${widget.project}',
-              style: monoTextStyle(context)
-                  ?.copyWith(color: theme.colorScheme.outline, fontSize: 11),
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          const Spacer(),
-          FilledButton.icon(
-            key: const Key('build-button'),
-            onPressed: _logState == BuildLogState.running ? null : _build,
-            icon: const Icon(Icons.build, size: 16),
-            label: const Text('构建新版本'),
-            style: FilledButton.styleFrom(minimumSize: const Size(0, 32)),
-          ),
-          const SizedBox(width: 8),
-          OutlinedButton.icon(
-            key: const Key('push-button'),
-            onPressed: _logState == BuildLogState.running ? null : _push,
-            icon: const Icon(Icons.cloud_upload_outlined, size: 16),
-            label: const Text('推送到本地 registry…'),
-            style: OutlinedButton.styleFrom(minimumSize: const Size(0, 32)),
-          ),
-          const SizedBox(width: 8),
-          OutlinedButton.icon(
-            key: const Key('reclaim-button'),
-            onPressed: _reclaim,
-            icon: const Icon(Icons.delete_sweep, size: 16),
-            label: const Text('一键回收…'),
-            style: OutlinedButton.styleFrom(
-              minimumSize: const Size(0, 32),
-              foregroundColor: theme.colorScheme.error,
-            ),
-          ),
-        ],
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth >= 680) {
+            return Row(
+              children: [
+                TextButton.icon(
+                  onPressed: widget.onBack,
+                  icon: const Icon(Icons.chevron_left, size: 18),
+                  label: const Text('返回'),
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    widget.project,
+                    style: theme.textTheme.titleLarge,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    '$projectLabel=${widget.project}',
+                    style: monoTextStyle(context)?.copyWith(
+                      color: GcmColors.textSecondary(context),
+                      fontSize: 11,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const Spacer(),
+                actions,
+              ],
+            );
+          }
+          return Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              TextButton.icon(
+                onPressed: widget.onBack,
+                icon: const Icon(Icons.chevron_left, size: 18),
+                label: const Text('返回'),
+              ),
+              Text(
+                widget.project,
+                style: theme.textTheme.titleLarge,
+                overflow: TextOverflow.ellipsis,
+              ),
+              Text(
+                '$projectLabel=${widget.project}',
+                style: monoTextStyle(context)?.copyWith(
+                  color: GcmColors.textSecondary(context),
+                  fontSize: 11,
+                ),
+                overflow: TextOverflow.ellipsis,
+              ),
+              actions,
+            ],
+          );
+        },
       ),
     );
   }
@@ -581,6 +663,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
                   service: widget.service,
                   kubernetes: widget.kubernetes,
                   initialDirectory: path,
+                  onChanged: () => unawaited(_refresh()),
                 ),
               ),
               icon: const Icon(Icons.fact_check_outlined, size: 16),
@@ -610,10 +693,12 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 Text('镜像列表', style: theme.textTheme.titleSmall),
-                const SizedBox(width: 6),
                 Tooltip(
                   message:
                       '镜像大小和逻辑大小由 Docker 引擎报告；组合大小加上容器可写层。'
@@ -621,15 +706,14 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
                   child: Icon(
                     Icons.info_outline,
                     size: 14,
-                    color: theme.colorScheme.outline,
+                    color: GcmColors.textSecondary(context),
                   ),
                 ),
-                const SizedBox(width: 12),
                 if (_footprintTotal > 0 && _footprintDone < _footprintTotal)
                   Text(
                     '计算展开大小 $_footprintDone/$_footprintTotal',
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.outline,
+                      color: GcmColors.textSecondary(context),
                     ),
                   ),
                 if (_hasFootprintFailures)
@@ -643,16 +727,31 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
                     },
                     child: const Text('重试计算'),
                   ),
-                const Spacer(),
-                if (_lastFailureLogPath != null)
+                if (_lastFailureLogPath != null || images.isNotEmpty)
                   TextButton(
                     key: const Key('view-failure-log'),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      minimumSize: Size.zero,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                    ),
                     onPressed: _showLastFailureLog,
                     child: const Text('查看上次失败日志'),
                   ),
               ],
             ),
             const SizedBox(height: 8),
+            if (images.isEmpty)
+              Text(
+                '该项目暂无镜像',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: GcmColors.textSecondary(context),
+                ),
+              ),
             for (final image in images)
               _buildImageRow(theme, image, details.containers),
           ],
@@ -683,7 +782,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
         ? formatBytes(footprint!.footprint!.actualDiskBytes)
         : '—';
     final statStyle = theme.textTheme.bodySmall?.copyWith(
-      color: theme.colorScheme.outline,
+      color: GcmColors.textSecondary(context),
     );
     return Padding(
       key: Key('project-image-${image.reference}'),
@@ -707,8 +806,8 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
                   image.inUse ? '使用中' : '未使用',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: image.inUse
-                        ? const Color(0xFF1D7A34)
-                        : theme.colorScheme.outline,
+                        ? GcmColors.stateColorOf(context, 'running')
+                        : GcmColors.textSecondary(context),
                   ),
                 ),
               ),
@@ -719,7 +818,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: image.pushedToRegistry
                         ? theme.colorScheme.primary
-                        : theme.colorScheme.outline,
+                        : GcmColors.textSecondary(context),
                   ),
                 ),
               ),
@@ -727,7 +826,9 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
               if (!image.inUse && image.pushedToRegistry)
                 TextButton(
                   key: Key('delete-local-${image.reference}'),
-                  onPressed: () => _deleteLocalCopy(image),
+                  onPressed: _busyImages.contains(image.reference)
+                      ? null
+                      : () => _deleteLocalCopy(image),
                   child: const Text('删除本地副本…'),
                 ),
             ],
@@ -778,7 +879,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
                   child: Icon(
                     Icons.info_outline,
                     size: 14,
-                    color: theme.colorScheme.outline,
+                    color: GcmColors.textSecondary(context),
                   ),
                 ),
               ],
@@ -788,7 +889,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
               Text(
                 '该项目暂无成员容器',
                 style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.outline,
+                  color: GcmColors.textSecondary(context),
                 ),
               )
             else ...[
@@ -837,8 +938,9 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
               .map((p) => '${p.hostPort}→${p.containerPort}')
               .join(', ');
     final running = container.state == ContainerState.running;
-    return SizedBox(
-      height: 40,
+    final busy = _busyContainers.contains(container.id);
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 40),
       child: Row(
         children: [
           SizedBox(width: 22, child: ContainerStateDot(state: container.state)),
@@ -890,13 +992,23 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
                   icon: Icon(running ? Icons.stop : Icons.play_arrow, size: 16),
                   tooltip: running ? '停止' : '启动',
                   visualDensity: VisualDensity.compact,
-                  onPressed: () => _toggleContainer(container),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 36,
+                    height: 36,
+                  ),
+                  onPressed: busy ? null : () => _toggleContainer(container),
                 ),
                 IconButton(
                   key: Key('container-logs-${container.id}'),
                   icon: const Icon(Icons.article_outlined, size: 16),
                   tooltip: '日志',
                   visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 36,
+                    height: 36,
+                  ),
                   onPressed: () => _showContainerLogs(container),
                 ),
                 IconButton(
@@ -904,8 +1016,13 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
                   icon: const Icon(Icons.delete_outline, size: 16),
                   tooltip: '删除',
                   visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 36,
+                    height: 36,
+                  ),
                   color: theme.colorScheme.error,
-                  onPressed: () => _deleteContainer(container),
+                  onPressed: busy ? null : () => _deleteContainer(container),
                 ),
               ],
             ),
@@ -917,6 +1034,8 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
 
   /// 启动/停止成员容器。
   Future<void> _toggleContainer(ContainerSnapshotInfo container) async {
+    if (_busyContainers.contains(container.id)) return;
+    setState(() => _busyContainers.add(container.id));
     try {
       if (container.state == ContainerState.running) {
         await widget.containerService.stop(container.id);
@@ -926,11 +1045,14 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
       unawaited(_refresh());
     } catch (error) {
       _showError(error);
+    } finally {
+      if (mounted) setState(() => _busyContainers.remove(container.id));
     }
   }
 
   /// 删除成员容器（确认弹窗；运行中提示强制）。
   Future<void> _deleteContainer(ContainerSnapshotInfo container) async {
+    if (_busyContainers.contains(container.id)) return;
     final running = container.state == ContainerState.running;
     final confirmed = await showDialog<bool>(
       context: context,
@@ -943,6 +1065,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
         ),
         actions: [
           TextButton(
+            autofocus: true,
             onPressed: () => Navigator.of(context).pop(false),
             child: const Text('取消'),
           ),
@@ -958,11 +1081,14 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
       ),
     );
     if (confirmed != true || !mounted) return;
+    setState(() => _busyContainers.add(container.id));
     try {
       await widget.containerService.delete(container.id, force: running);
       unawaited(_refresh());
     } catch (error) {
       _showError(error);
+    } finally {
+      if (mounted) setState(() => _busyContainers.remove(container.id));
     }
   }
 
@@ -1023,7 +1149,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
                   Text(
                     formatDateTime(_lastReclaimAt!),
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.outline,
+                      color: GcmColors.textSecondary(context),
                     ),
                   ),
               ],
@@ -1037,7 +1163,7 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
             Text(
               '执行链路：container prune → image delete → image prune',
               style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.outline,
+                color: GcmColors.textSecondary(context),
               ),
             ),
             const SizedBox(height: 8),
@@ -1060,14 +1186,14 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
               Text(
                 '跳过 ${skipped.reference}（外部容器引用：${skipped.usedBy.join('、')}）',
                 style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.outline,
+                  color: GcmColors.textSecondary(context),
                 ),
               ),
             const SizedBox(height: 8),
             Text(
               '删 tag 只释放独占层；最后一个引用删除 + GC 后才真正回收磁盘。',
               style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.outline,
+                color: GcmColors.textSecondary(context),
               ),
             ),
           ],
@@ -1097,21 +1223,44 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
             padding: const EdgeInsets.fromLTRB(24, 8, 24, 4),
             child: Row(
               children: [
-                Text(_logTitle, style: theme.textTheme.titleSmall),
+                Flexible(
+                  child: Text(
+                    _logTitle,
+                    style: theme.textTheme.titleSmall,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
                 const SizedBox(width: 8),
                 Text(
                   statusText,
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: switch (_logState) {
                       BuildLogState.running => theme.colorScheme.primary,
-                      BuildLogState.success => const Color(0xFF1D7A34),
+                      BuildLogState.success => GcmColors.stateColorOf(
+                        context,
+                        'ready',
+                      ),
                       BuildLogState.failed => theme.colorScheme.error,
-                      BuildLogState.cancelled => theme.colorScheme.outline,
+                      BuildLogState.cancelled => GcmColors.textSecondary(
+                        context,
+                      ),
                       BuildLogState.closed => null,
                     },
                   ),
                 ),
                 const Spacer(),
+                if (_logLines.isNotEmpty)
+                  IconButton(
+                    icon: const Icon(Icons.copy, size: 16),
+                    tooltip: '复制日志',
+                    onPressed: () {
+                      unawaited(
+                        Clipboard.setData(
+                          ClipboardData(text: _logLines.join('\n')),
+                        ),
+                      );
+                    },
+                  ),
                 IconButton(
                   key: const Key('build-log-close'),
                   icon: const Icon(Icons.close, size: 18),
@@ -1127,13 +1276,26 @@ class _ProjectDetailViewState extends State<ProjectDetailView> {
                 ? Center(
                     child: Text('等待构建输出…', style: theme.textTheme.bodySmall),
                   )
-                : ListView(
-                    controller: _logScrollController,
-                    padding: const EdgeInsets.fromLTRB(24, 4, 24, 16),
-                    children: [
-                      for (final line in _logLines)
-                        Text(line, style: monoTextStyle(context)),
-                    ],
+                : NotificationListener<ScrollNotification>(
+                    onNotification: (notification) {
+                      if (notification is ScrollUpdateNotification &&
+                          notification.dragDetails != null) {
+                        final metrics = notification.metrics;
+                        _followLog =
+                            metrics.pixels >= metrics.maxScrollExtent - 24;
+                      }
+                      return false;
+                    },
+                    child: SelectionArea(
+                      child: ListView(
+                        controller: _logScrollController,
+                        padding: const EdgeInsets.fromLTRB(24, 4, 24, 16),
+                        children: [
+                          for (final line in _logLines)
+                            Text(line, style: monoTextStyle(context)),
+                        ],
+                      ),
+                    ),
                   ),
           ),
         ],
