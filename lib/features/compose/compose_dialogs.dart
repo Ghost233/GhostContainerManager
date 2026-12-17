@@ -133,12 +133,34 @@ Future<bool> showComposeActionConfirmDialog(
 }
 
 /// Confirmation dialog for `compose down` with `取消` focused by default.
-Future<({bool removeOrphans})?> showComposeDownConfirmDialog(
+Future<({bool removeOrphans, bool removeVolumes})?>
+showComposeDownConfirmDialog(
   BuildContext context, {
   required ComposeBrowseProject project,
-}) => showDialog<({bool removeOrphans})>(
+}) => showDialog<({bool removeOrphans, bool removeVolumes})>(
   context: context,
   builder: (_) => _ComposeDownConfirmDialog(project: project),
+);
+
+/// Confirmation dialog for `compose build` with `取消` focused by default.
+Future<({bool noCache, bool pull})?> showComposeBuildConfirmDialog(
+  BuildContext context, {
+  required String title,
+  required String message,
+}) => showDialog<({bool noCache, bool pull})>(
+  context: context,
+  builder: (_) => _ComposeBuildConfirmDialog(title: title, message: message),
+);
+
+/// Confirmation dialog for `compose pull` with `取消` focused by default.
+Future<({String? policy, bool ignorePullFailures})?>
+showComposePullConfirmDialog(
+  BuildContext context, {
+  required String title,
+  required String message,
+}) => showDialog<({String? policy, bool ignorePullFailures})>(
+  context: context,
+  builder: (_) => _ComposePullConfirmDialog(title: title, message: message),
 );
 
 class _ComposeDownConfirmDialog extends StatefulWidget {
@@ -153,11 +175,13 @@ class _ComposeDownConfirmDialog extends StatefulWidget {
 
 class _ComposeDownConfirmDialogState extends State<_ComposeDownConfirmDialog> {
   bool _removeOrphans = false;
+  bool _removeVolumes = false;
 
   @override
   Widget build(BuildContext context) {
     final project = widget.project;
     final theme = Theme.of(context);
+    final canRemoveVolumes = project.source != null;
     final serviceNames = project.services
         .map((s) => s.serviceName.isEmpty ? s.containerId : s.serviceName)
         .toSet()
@@ -200,6 +224,45 @@ class _ComposeDownConfirmDialogState extends State<_ComposeDownConfirmDialog> {
                 setState(() => _removeOrphans = value ?? false),
             title: const Text('同时移除孤立容器 (--remove-orphans)'),
           ),
+          CheckboxListTile(
+            key: const Key('compose-down-remove-volumes'),
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            controlAffinity: ListTileControlAffinity.leading,
+            value: _removeVolumes,
+            onChanged: canRemoveVolumes
+                ? (value) => setState(() => _removeVolumes = value ?? false)
+                : null,
+            title: const Text('同时删除关联命名卷 (-v / --volumes)'),
+            subtitle: Text(
+              canRemoveVolumes
+                  ? '将永久删除关联命名卷数据'
+                  : '未核实 compose 配置文件，无法执行 -v（将永久删除关联命名卷数据）',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: canRemoveVolumes
+                    ? GcmColors.destructive(context)
+                    : GcmColors.textSecondary(context),
+              ),
+            ),
+          ),
+          if (_removeVolumes) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.errorContainer,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: GcmColors.destructive(context)),
+              ),
+              child: Text(
+                '高危警告：将永久删除关联命名卷数据，操作不可撤销，请确认已备份重要数据。',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onErrorContainer,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
         ],
       ),
       actions: [
@@ -213,9 +276,141 @@ class _ComposeDownConfirmDialogState extends State<_ComposeDownConfirmDialog> {
             backgroundColor: GcmColors.destructive(context),
             foregroundColor: theme.colorScheme.onError,
           ),
-          onPressed: () =>
-              Navigator.of(context).pop((removeOrphans: _removeOrphans)),
+          onPressed: () => Navigator.of(context).pop((
+            removeOrphans: _removeOrphans,
+            removeVolumes: canRemoveVolumes && _removeVolumes,
+          )),
           child: const Text('确认执行 down'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ComposeBuildConfirmDialog extends StatefulWidget {
+  const _ComposeBuildConfirmDialog({
+    required this.title,
+    required this.message,
+  });
+
+  final String title;
+  final String message;
+
+  @override
+  State<_ComposeBuildConfirmDialog> createState() =>
+      _ComposeBuildConfirmDialogState();
+}
+
+class _ComposeBuildConfirmDialogState
+    extends State<_ComposeBuildConfirmDialog> {
+  bool _noCache = false;
+  bool _pull = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      scrollable: true,
+      constraints: const BoxConstraints(maxWidth: 480),
+      title: Text(widget.title),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(widget.message),
+          const SizedBox(height: 8),
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            controlAffinity: ListTileControlAffinity.leading,
+            value: _noCache,
+            onChanged: (value) => setState(() => _noCache = value ?? false),
+            title: const Text('不使用缓存 (--no-cache)'),
+          ),
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            controlAffinity: ListTileControlAffinity.leading,
+            value: _pull,
+            onChanged: (value) => setState(() => _pull = value ?? false),
+            title: const Text('构建前尝试拉取最新基础镜像 (--pull)'),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          autofocus: true,
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () =>
+              Navigator.of(context).pop((noCache: _noCache, pull: _pull)),
+          child: const Text('确认构建'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ComposePullConfirmDialog extends StatefulWidget {
+  const _ComposePullConfirmDialog({required this.title, required this.message});
+
+  final String title;
+  final String message;
+
+  @override
+  State<_ComposePullConfirmDialog> createState() =>
+      _ComposePullConfirmDialogState();
+}
+
+class _ComposePullConfirmDialogState extends State<_ComposePullConfirmDialog> {
+  String? _policy;
+  bool _ignorePullFailures = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      scrollable: true,
+      constraints: const BoxConstraints(maxWidth: 480),
+      title: Text(widget.title),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(widget.message),
+          const SizedBox(height: 10),
+          DropdownButtonFormField<String?>(
+            initialValue: _policy,
+            decoration: const InputDecoration(labelText: '拉取策略 (--policy)'),
+            items: const [
+              DropdownMenuItem(value: null, child: Text('默认')),
+              DropdownMenuItem(value: 'missing', child: Text('missing')),
+              DropdownMenuItem(value: 'always', child: Text('always')),
+            ],
+            onChanged: (value) => setState(() => _policy = value),
+          ),
+          const SizedBox(height: 6),
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            controlAffinity: ListTileControlAffinity.leading,
+            value: _ignorePullFailures,
+            onChanged: (value) =>
+                setState(() => _ignorePullFailures = value ?? false),
+            title: const Text('忽略可拉取失败 (--ignore-pull-failures)'),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          autofocus: true,
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context)
+              .pop((policy: _policy, ignorePullFailures: _ignorePullFailures)),
+          child: const Text('确认拉取'),
         ),
       ],
     );

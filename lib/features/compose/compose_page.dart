@@ -69,6 +69,7 @@ class ComposeController extends ChangeNotifier {
       if (_disposed || request != _inventoryRequest) return;
       plugin = detected;
       projects = found;
+      _mergeListedTasks(includeCompleted: true);
     } on GcmException catch (error) {
       lastError = error;
     } catch (error) {
@@ -140,6 +141,112 @@ class ComposeController extends ChangeNotifier {
     ),
   );
 
+  Future<GcmException?> downProject(
+    ComposeProjectInput input, {
+    String? path,
+    bool removeOrphans = false,
+    bool removeVolumes = false,
+  }) => _run(
+    () => _service.downProject(
+      input,
+      path: path,
+      removeOrphans: removeOrphans,
+      removeVolumes: removeVolumes,
+    ),
+  );
+
+  Future<GcmException?> buildServices(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const [],
+    bool noCache = false,
+    bool pull = false,
+  }) => _run(
+    () => _service.buildServices(
+      input,
+      path: path,
+      services: services,
+      noCache: noCache,
+      pull: pull,
+    ),
+  );
+
+  Future<GcmException?> pullServices(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const [],
+    bool ignorePullFailures = false,
+    String? policy,
+  }) => _run(
+    () => _service.pullServices(
+      input,
+      path: path,
+      services: services,
+      ignorePullFailures: ignorePullFailures,
+      policy: policy,
+    ),
+  );
+
+  Future<GcmException?> restartServices(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const [],
+  }) => _run(
+    () => _service.restartServices(input, path: path, services: services),
+  );
+
+  void syncTasks({String? project, bool includeCompleted = true}) {
+    _mergeListedTasks(project: project, includeCompleted: includeCompleted);
+    if (!_disposed) notifyListeners();
+  }
+
+  void _mergeListedTasks({String? project, bool includeCompleted = true}) {
+    final existingById = {for (final task in _tasks) task.taskId: task};
+    final listed = _service.listTasks(
+      project: project,
+      includeCompleted: includeCompleted,
+    );
+    final merged = <ComposeTaskRecord>[];
+    final seen = <String>{};
+    for (final payload in listed) {
+      final taskId = (payload['taskId'] ?? '').toString();
+      if (taskId.isEmpty || !seen.add(taskId)) continue;
+      final prev = existingById[taskId];
+      final next = ComposeTaskRecord.fromPayload(
+        payload,
+        projectIdentity: prev?.projectIdentity,
+        projectName: prev?.projectName ?? payload['project'] as String?,
+        serviceName: prev?.serviceName ?? payload['service'] as String?,
+      );
+      merged.add(
+        prev == null
+            ? next
+            : ComposeTaskRecord(
+                taskId: next.taskId,
+                state: next.state,
+                projectIdentity: next.projectIdentity,
+                projectName: next.projectName,
+                serviceName: next.serviceName,
+                containerId: next.containerId ?? prev.containerId,
+                createdAt: next.createdAt ?? prev.createdAt,
+                exitCode: next.exitCode ?? prev.exitCode,
+                stdout: next.stdout ?? prev.stdout,
+                stderr: next.stderr ?? prev.stderr,
+                resourceWarning: next.resourceWarning ?? prev.resourceWarning,
+                stopStatus: next.stopStatus ?? prev.stopStatus,
+                error: next.error ?? prev.error,
+              ),
+      );
+    }
+    for (final prev in _tasks) {
+      if (seen.contains(prev.taskId)) continue;
+      merged.add(prev);
+    }
+    _tasks
+      ..clear()
+      ..addAll(merged);
+  }
+
   Future<GcmException?> stopService(
     ComposeProjectInput input, {
     required String path,
@@ -169,6 +276,7 @@ class ComposeController extends ChangeNotifier {
         ComposeTaskRecord.fromPayload(
           payload,
           projectIdentity: project.identity,
+          projectName: project.name,
           serviceName: submission.service,
         ),
       );
@@ -187,6 +295,7 @@ class ComposeController extends ChangeNotifier {
         ComposeTaskRecord.fromPayload(
           payload,
           projectIdentity: existing?.projectIdentity ?? projectIdentity,
+          projectName: existing?.projectName,
           serviceName: existing?.serviceName,
         ),
       );
@@ -205,6 +314,7 @@ class ComposeController extends ChangeNotifier {
         ComposeTaskRecord.fromPayload(
           payload,
           projectIdentity: existing?.projectIdentity,
+          projectName: existing?.projectName,
           serviceName: existing?.serviceName,
         ),
       );
@@ -292,6 +402,7 @@ class _ComposePageState extends State<ComposePage> {
   bool _isNarrow = false;
   int _detailRequest = 0;
   bool _ready = false;
+  bool _includeCompletedTasks = true;
 
   @override
   void initState() {
@@ -380,13 +491,89 @@ class _ComposePageState extends State<ComposePage> {
     );
     if (!mounted || choice == null) return;
     final source = project.source;
-    final file = source != null && source.files.length == 1
-        ? source.files.first
-        : null;
+    if (source != null) {
+      await _compose.downProject(
+        source,
+        path: project.managedDirectory,
+        removeOrphans: choice.removeOrphans,
+        removeVolumes: choice.removeVolumes,
+      );
+      return;
+    }
     await _compose.down(
-      file: file,
       projectName: project.name,
       removeOrphans: choice.removeOrphans,
+    );
+  }
+
+  Future<void> _buildServices(
+    ComposeBrowseProject project, {
+    String? serviceName,
+  }) async {
+    final source = project.source;
+    final directory = project.managedDirectory;
+    if (source == null || directory == null || _compose.running) return;
+    final choice = await showComposeBuildConfirmDialog(
+      context,
+      title: serviceName == null ? '构建 ${project.name}' : '构建服务 $serviceName',
+      message: serviceName == null
+          ? '确认构建 Compose 项目「${project.name}」的镜像？'
+          : '确认构建项目「${project.name}」中的服务 $serviceName？',
+    );
+    if (!mounted || choice == null) return;
+    await _compose.buildServices(
+      source,
+      path: directory,
+      services: serviceName == null ? const [] : [serviceName],
+      noCache: choice.noCache,
+      pull: choice.pull,
+    );
+  }
+
+  Future<void> _pullServices(
+    ComposeBrowseProject project, {
+    String? serviceName,
+  }) async {
+    final source = project.source;
+    final directory = project.managedDirectory;
+    if (source == null || directory == null || _compose.running) return;
+    final choice = await showComposePullConfirmDialog(
+      context,
+      title: serviceName == null ? '拉取 ${project.name}' : '拉取服务 $serviceName',
+      message: serviceName == null
+          ? '确认拉取 Compose 项目「${project.name}」的服务镜像？'
+          : '确认拉取项目「${project.name}」中服务 $serviceName 的镜像？',
+    );
+    if (!mounted || choice == null) return;
+    await _compose.pullServices(
+      source,
+      path: directory,
+      services: serviceName == null ? const [] : [serviceName],
+      policy: choice.policy,
+      ignorePullFailures: choice.ignorePullFailures,
+    );
+  }
+
+  Future<void> _restartServices(
+    ComposeBrowseProject project, {
+    String? serviceName,
+  }) async {
+    final source = project.source;
+    final directory = project.managedDirectory;
+    if (source == null || directory == null || _compose.running) return;
+    final confirmed = await showComposeActionConfirmDialog(
+      context,
+      title: serviceName == null ? '重启 ${project.name}' : '重启服务 $serviceName',
+      message: serviceName == null
+          ? '确认重启 Compose 项目「${project.name}」的全部 ${project.services.length} 个服务？'
+          : '确认重启项目「${project.name}」中的服务 $serviceName？',
+      confirmLabel: '确认重启',
+    );
+    if (!mounted || !confirmed) return;
+    await _compose.restartServices(
+      source,
+      path: directory,
+      services: serviceName == null ? const [] : [serviceName],
     );
   }
 
@@ -783,6 +970,14 @@ class _ComposePageState extends State<ComposePage> {
                   busy: _compose.running,
                   onStart: () => _startService(project, service.serviceName),
                   onStop: () => _stopService(project, service.serviceName),
+                  onRestart: () => _restartServices(
+                    project,
+                    serviceName: service.serviceName,
+                  ),
+                  onBuild: () =>
+                      _buildServices(project, serviceName: service.serviceName),
+                  onPull: () =>
+                      _pullServices(project, serviceName: service.serviceName),
                   onLogs: () => _openServiceLogs(service.serviceName),
                   onExec: () => _openExecDialog(project, service.serviceName),
                 ),
@@ -798,13 +993,20 @@ class _ComposePageState extends State<ComposePage> {
     ComposeBrowseProject project, {
     required bool showBack,
   }) {
-    final projectTasks = _compose.tasks
-        .where(
-          (t) =>
-              t.projectIdentity == null ||
-              t.projectIdentity == project.identity,
-        )
-        .toList();
+    final canManage =
+        project.source != null && project.managedDirectory != null;
+    final allProjectTasks = _compose.tasks.where((t) {
+      if (t.projectIdentity != null) {
+        return t.projectIdentity == project.identity;
+      }
+      if (t.projectName != null) {
+        return t.projectName == project.name;
+      }
+      return true;
+    }).toList();
+    final visibleTasks = _includeCompletedTasks
+        ? allProjectTasks
+        : allProjectTasks.where((t) => !t.isTerminal).toList();
     return DetailTabScaffold(
       key: ValueKey(project.identity),
       title: project.name,
@@ -814,18 +1016,78 @@ class _ComposePageState extends State<ComposePage> {
       onBack: _backToList,
       backLabel: '返回列表',
       selectedIndex: _detailTab,
-      onTabChanged: (index) => setState(() => _detailTab = index),
+      onTabChanged: (index) {
+        setState(() => _detailTab = index);
+        if (index == 5) {
+          _compose.syncTasks(includeCompleted: _includeCompletedTasks);
+        }
+      },
       headerBottom: _compose.running ? const LinearProgressIndicator() : null,
       actions: [
         OutlinedButton(
+          style: OutlinedButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            minimumSize: const Size(0, 30),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+          ),
           onPressed: _compose.running
               ? null
               : () => _openUpDialog(project: project),
           child: const Text('up 选项'),
         ),
+        Tooltip(
+          message: canManage ? '构建项目服务镜像' : '需先核实管理目录与配置来源',
+          child: OutlinedButton(
+            style: OutlinedButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              minimumSize: const Size(0, 30),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+            ),
+            onPressed: _compose.running || !canManage
+                ? null
+                : () => _buildServices(project),
+            child: const Text('构建'),
+          ),
+        ),
+        Tooltip(
+          message: canManage ? '拉取项目服务镜像' : '需先核实管理目录与配置来源',
+          child: OutlinedButton(
+            style: OutlinedButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              minimumSize: const Size(0, 30),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+            ),
+            onPressed: _compose.running || !canManage
+                ? null
+                : () => _pullServices(project),
+            child: const Text('拉取'),
+          ),
+        ),
+        Tooltip(
+          message: canManage ? '重启项目服务' : '需先核实管理目录与配置来源',
+          child: OutlinedButton(
+            style: OutlinedButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              minimumSize: const Size(0, 30),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+            ),
+            onPressed: _compose.running || !canManage
+                ? null
+                : () => _restartServices(project),
+            child: const Text('重启'),
+          ),
+        ),
         OutlinedButton(
           style: OutlinedButton.styleFrom(
             foregroundColor: GcmColors.destructive(context),
+            visualDensity: VisualDensity.compact,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            minimumSize: const Size(0, 30),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
           ),
           onPressed: _compose.running ? null : () => _confirmDown(project),
           child: const Text('down'),
@@ -865,10 +1127,17 @@ class _ComposePageState extends State<ComposePage> {
         ),
         DetailTab(
           label: '任务',
-          badge: projectTasks.where((t) => !t.isTerminal).length,
+          badge: allProjectTasks.where((t) => !t.isTerminal).length,
           child: ComposeTasksTab(
             project: project,
-            tasks: projectTasks,
+            tasks: visibleTasks,
+            includeCompleted: _includeCompletedTasks,
+            onIncludeCompletedChanged: (value) {
+              setState(() => _includeCompletedTasks = value);
+              _compose.syncTasks(includeCompleted: value);
+            },
+            onRefreshList: () =>
+                _compose.syncTasks(includeCompleted: _includeCompletedTasks),
             onSubmitTask: (submission) =>
                 _compose.submitTask(project, submission),
             onLookupTask: (taskId) =>

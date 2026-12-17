@@ -7,6 +7,7 @@ library;
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -20,11 +21,17 @@ import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/desktop_layout.dart';
 import '../../ui/motion.dart';
-import '../../ui/text.dart';
+import '../../ui/text.dart' hide formatBytes;
 import '../resource_browser.dart';
 import '../system/readiness_controller.dart';
 import 'container_detail.dart';
 import 'container_dialogs.dart';
+
+export 'container_dialogs.dart'
+    show
+        ContainerCreateDraft,
+        showContainerCreateDialog,
+        showCreateContainerDialog;
 
 /// 容器列表页：工具栏（搜索/计数/刷新）+ 表头 + 行列表。
 class ContainersPage extends StatefulWidget {
@@ -39,6 +46,8 @@ class ContainersPage extends StatefulWidget {
     this.onOpenCompose,
     this.onOpenProtection,
     this.managePolling = false,
+    this.selectContainerId,
+    this.runImageRequest,
   });
 
   final ContainerService service;
@@ -49,6 +58,12 @@ class ContainersPage extends StatefulWidget {
   final VoidCallback? onOpenCompose;
   final ValueChanged<String>? onOpenProtection;
   final bool managePolling;
+
+  /// Optional external request selecting a container by `dockerId` or `id`.
+  final ValueListenable<String?>? selectContainerId;
+
+  /// Optional external request opening the create dialog with a prefilled image.
+  final ValueListenable<String?>? runImageRequest;
 
   /// 「打开引导检查」次按钮（跳到运行时页），与占位页语义一致。
   final VoidCallback onOpenRuntime;
@@ -74,6 +89,13 @@ class _ContainersPageState extends State<ContainersPage> {
   bool _rawView = false;
   Map<String, String> _owners = const {};
   bool _ownershipError = false;
+  bool _multiSelect = false;
+  bool _batchBusy = false;
+  final Set<String> _selectedBatchIds = <String>{};
+  String? _pendingSelectContainerId;
+  String? _pendingRunImage;
+  String? _lastHandledRunImage;
+  bool _createDialogOpen = false;
 
   String _identity(ContainerSnapshotInfo row) => row.dockerId ?? row.id;
   StreamSubscription<List<ContainerSnapshotInfo>>? _sub;
@@ -86,12 +108,42 @@ class _ContainersPageState extends State<ContainersPage> {
   void initState() {
     super.initState();
     widget.controller.addListener(_syncWithReadiness);
+    widget.selectContainerId?.addListener(_handleSelectContainerRequest);
+    widget.runImageRequest?.addListener(_handleRunImageRequest);
+    _pendingSelectContainerId = widget.selectContainerId?.value?.trim();
+    if (_pendingSelectContainerId?.isEmpty ?? false) {
+      _pendingSelectContainerId = null;
+    }
+    final initialRunImage = widget.runImageRequest?.value?.trim();
+    if (initialRunImage != null && initialRunImage.isNotEmpty) {
+      _pendingRunImage = initialRunImage;
+    }
     _syncWithReadiness();
+  }
+
+  @override
+  void didUpdateWidget(covariant ContainersPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selectContainerId != widget.selectContainerId) {
+      oldWidget.selectContainerId?.removeListener(
+        _handleSelectContainerRequest,
+      );
+      widget.selectContainerId?.addListener(_handleSelectContainerRequest);
+      _handleSelectContainerRequest();
+    }
+    if (oldWidget.runImageRequest != widget.runImageRequest) {
+      oldWidget.runImageRequest?.removeListener(_handleRunImageRequest);
+      _lastHandledRunImage = null;
+      widget.runImageRequest?.addListener(_handleRunImageRequest);
+      _handleRunImageRequest();
+    }
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_syncWithReadiness);
+    widget.selectContainerId?.removeListener(_handleSelectContainerRequest);
+    widget.runImageRequest?.removeListener(_handleRunImageRequest);
     _teardown();
     _search.dispose();
     _searchFocus.dispose();
@@ -113,10 +165,65 @@ class _ContainersPageState extends State<ContainersPage> {
         );
       }
       _refresh();
+      _tryApplyPendingRunImage();
     } else if (!_ready && _sub != null) {
       _teardown();
     }
     if (mounted) setState(() {});
+  }
+
+  void _handleSelectContainerRequest() {
+    final target = widget.selectContainerId?.value?.trim();
+    if (target == null || target.isEmpty) {
+      _pendingSelectContainerId = null;
+      return;
+    }
+    _pendingSelectContainerId = target;
+    _tryApplyPendingSelect();
+  }
+
+  void _tryApplyPendingSelect() {
+    final target = _pendingSelectContainerId;
+    if (target == null || !mounted) return;
+    for (final row in _snapshot) {
+      if (_identity(row) == target || row.id == target) {
+        _pendingSelectContainerId = null;
+        setState(() {
+          if (_query.isNotEmpty && !_matches(row)) {
+            _search.clear();
+            _searchVisible = false;
+          }
+          _selectedIdentity = _identity(row);
+        });
+        return;
+      }
+    }
+  }
+
+  void _handleRunImageRequest() {
+    final image = widget.runImageRequest?.value?.trim();
+    if (image == null || image.isEmpty) {
+      _lastHandledRunImage = null;
+      _pendingRunImage = null;
+      return;
+    }
+    if (image == _lastHandledRunImage) return;
+    _pendingRunImage = image;
+    _tryApplyPendingRunImage();
+  }
+
+  void _tryApplyPendingRunImage() {
+    final image = _pendingRunImage;
+    if (image == null || !_ready || _createDialogOpen || !mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_ready || _createDialogOpen) return;
+      final pending = _pendingRunImage;
+      if (pending == null) return;
+      _pendingRunImage = null;
+      _lastHandledRunImage = pending;
+      unawaited(_createContainer(initialImage: pending));
+    });
+    WidgetsBinding.instance.scheduleFrame();
   }
 
   void _teardown() {
@@ -144,7 +251,10 @@ class _ContainersPageState extends State<ContainersPage> {
       _error = null;
       // 选中项被外部删除时退回列表（service 层 hint 语义）。
       if (_selected == null) _selectedIdentity = null;
+      _pruneBatchSelection();
     });
+    _tryApplyPendingSelect();
+    _tryApplyPendingRunImage();
   }
 
   Future<void> _refresh() async {
@@ -173,35 +283,45 @@ class _ContainersPageState extends State<ContainersPage> {
       setState(() {
         _owners = owners;
         _ownershipError = false;
+        _pruneBatchSelection();
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _owners = const {};
         _ownershipError = true;
+        _pruneBatchSelection();
       });
     }
   }
 
-  Future<void> _createContainer() async {
+  Future<void> _createContainer({String? initialImage}) async {
+    if (_createDialogOpen) return;
+    _createDialogOpen = true;
     String? createdId;
-    final draft = await showContainerCreateDialog(
-      context,
-      loadLocalImages: widget.service.listLocalImages,
-      onSubmit: (draft) async {
-        createdId = await widget.service.create(
-          id: draft.id,
-          image: draft.image,
-          command: draft.command,
-          env: draft.env,
-          ports: draft.ports,
-          network: draft.network,
-          mounts: draft.mounts,
-          labels: draft.labels,
-          start: draft.start,
-        );
-      },
-    );
+    ContainerCreateDraft? draft;
+    try {
+      draft = await showContainerCreateDialog(
+        context,
+        initialImage: initialImage,
+        loadLocalImages: widget.service.listLocalImages,
+        onSubmit: (draft) async {
+          createdId = await widget.service.create(
+            id: draft.id,
+            image: draft.image,
+            command: draft.command,
+            env: draft.env,
+            ports: draft.ports,
+            network: draft.network,
+            mounts: draft.mounts,
+            labels: draft.labels,
+            start: draft.start,
+          );
+        },
+      );
+    } finally {
+      _createDialogOpen = false;
+    }
     if (draft == null || !mounted || draft.start || createdId == null) return;
     for (final row in widget.service.currentContainers) {
       if (row.id == createdId) {
@@ -226,6 +346,9 @@ class _ContainersPageState extends State<ContainersPage> {
       case 'terminal':
         _showDetail(container, tab: 3);
         return;
+      case 'copy-id':
+        unawaited(_copyContainerId(container.dockerId ?? container.id));
+        return;
     }
     if (container.kubernetesManaged) return;
     final id = container.id;
@@ -238,6 +361,23 @@ class _ContainersPageState extends State<ContainersPage> {
       );
       return;
     }
+    if (action == 'rename') {
+      final newName = await showContainerRenameDialog(context, container);
+      if (!mounted || newName == null || !_stillPresent(container)) return;
+      await _runAction(() async {
+        await widget.service.rename(id, newName, dockerId: dockerId);
+        if (mounted && dockerId == null && _selectedIdentity == id) {
+          setState(() => _selectedIdentity = newName);
+        }
+      });
+      return;
+    }
+    if (action == 'kill') {
+      final signal = await showContainerKillDialog(context, container);
+      if (!mounted || signal == null || !_stillPresent(container)) return;
+      await _runAction(() => widget.service.kill(id, signal: signal));
+      return;
+    }
     if (action == 'delete') {
       final force = await showContainerDeleteConfirmation(context, container);
       if (!mounted || force == null || !_stillPresent(container)) return;
@@ -246,15 +386,23 @@ class _ContainersPageState extends State<ContainersPage> {
       );
       return;
     }
-    final (title, message, confirmText) = switch (action) {
-      'start' => ('启动容器', '确定启动容器「${container.id}」吗？', '启动'),
+    final (title, message, confirmText, destructive) = switch (action) {
+      'start' => ('启动容器', '确定启动容器「${container.id}」吗？', '启动', false),
       'stop' => (
         '停止容器',
         '将先优雅停止「${container.id}」，5 秒后仍未退出会由 runtime 发送 SIGKILL。',
         '停止',
+        true,
       ),
-      'restart' => ('重启容器', '将先停止再启动「${container.id}」，该合成操作不是原子操作。', '重启'),
-      _ => ('', '', ''),
+      'restart' => (
+        '重启容器',
+        '将先停止再启动「${container.id}」，该合成操作不是原子操作。',
+        '重启',
+        false,
+      ),
+      'pause' => ('暂停容器', '确定暂停容器「${container.id}」内的所有进程吗？', '暂停', false),
+      'unpause' => ('恢复容器', '确定恢复已暂停的容器「${container.id}」吗？', '恢复', false),
+      _ => ('', '', '', false),
     };
     if (title.isEmpty) return;
     final confirmed = await showContainerConfirmation(
@@ -262,6 +410,7 @@ class _ContainersPageState extends State<ContainersPage> {
       title: title,
       message: message,
       confirmText: confirmText,
+      destructive: destructive,
     );
     if (!mounted || !confirmed || !_stillPresent(container)) return;
     await _runAction(
@@ -269,9 +418,148 @@ class _ContainersPageState extends State<ContainersPage> {
         'start' => widget.service.start(id, dockerId: dockerId),
         'stop' => _stopContainer(id, dockerId),
         'restart' => widget.service.restart(id, dockerId: dockerId),
+        'pause' => widget.service.pause(id, dockerId: dockerId),
+        'unpause' => widget.service.unpause(id, dockerId: dockerId),
         _ => Future<void>.value(),
       },
     );
+  }
+
+  Future<void> _copyContainerId(String value) async {
+    await Clipboard.setData(ClipboardData(text: value));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('已复制容器 ID'),
+          duration: Duration(seconds: 1),
+        ),
+      );
+  }
+
+  Future<void> _pruneStopped() async {
+    final choice = await showContainerPruneDialog(context);
+    if (!mounted || choice == null) return;
+    try {
+      final result = await widget.service.pruneStopped(
+        labelFilter: choice.labelFilter,
+      );
+      if (!mounted) return;
+      final reclaimed = result.reclaimedBytes == null
+          ? ''
+          : '，释放 ${formatBytes(result.reclaimedBytes)}';
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('已清理 ${result.deletedIds.length} 个已停止容器$reclaimed'),
+          ),
+        );
+      unawaited(_refresh());
+    } catch (error) {
+      _showActionError(error);
+    }
+  }
+
+  bool _isBatchEligible(ContainerSnapshotInfo row) {
+    if (row.kubernetesManaged) return false;
+    if (_groupOf(row).$1 != 'standalone') return false;
+    if (row.labels['com.ghost233.resource.role']?.isNotEmpty == true) {
+      return false;
+    }
+    if (widget.directoryRegistry != null && _ownershipError) return false;
+    if (row.dockerId != null && _owners.containsKey(row.dockerId)) return false;
+    if (_activities.containsKey(row.id) ||
+        row.state == ContainerState.stopping) {
+      return false;
+    }
+    return true;
+  }
+
+  void _pruneBatchSelection() {
+    if (_selectedBatchIds.isEmpty) return;
+    final eligible = {
+      for (final row in _snapshot)
+        if (_isBatchEligible(row)) _identity(row),
+    };
+    _selectedBatchIds.retainAll(eligible);
+  }
+
+  void _toggleMultiSelect() {
+    setState(() {
+      _multiSelect = !_multiSelect;
+      _selectedBatchIds.clear();
+    });
+  }
+
+  Future<void> _runBatchAction(String action) async {
+    if (_batchBusy || _selectedBatchIds.isEmpty) return;
+    final targets = _snapshot
+        .where(
+          (row) =>
+              _selectedBatchIds.contains(_identity(row)) &&
+              _isBatchEligible(row),
+        )
+        .toList(growable: false);
+    if (targets.isEmpty) return;
+    final (title, confirmText, destructive, allowForce) = switch (action) {
+      'start' => ('批量启动容器', '启动 (${targets.length})', false, false),
+      'stop' => ('批量停止容器', '停止 (${targets.length})', true, false),
+      'delete' => ('批量删除容器', '删除 (${targets.length})', true, true),
+      _ => ('', '', false, false),
+    };
+    if (title.isEmpty) return;
+    final choice = await showContainerBatchConfirmDialog(
+      context,
+      title: title,
+      confirmText: confirmText,
+      containers: targets,
+      destructive: destructive,
+      allowForce: allowForce,
+    );
+    if (!mounted || choice == null) return;
+    setState(() => _batchBusy = true);
+    var succeeded = 0;
+    final failures = <String>[];
+    for (final row in targets) {
+      if (!_snapshot.any((c) => _identity(c) == _identity(row))) {
+        failures.add('${row.id}：容器已变化');
+        continue;
+      }
+      try {
+        switch (action) {
+          case 'start':
+            await widget.service.start(row.id, dockerId: row.dockerId);
+          case 'stop':
+            await _stopContainer(row.id, row.dockerId);
+          case 'delete':
+            await widget.service.delete(
+              row.id,
+              force: choice.force,
+              dockerId: row.dockerId,
+            );
+        }
+        succeeded++;
+        _selectedBatchIds.remove(_identity(row));
+      } catch (error) {
+        failures.add('${row.id}：$error');
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _batchBusy = false;
+      if (failures.isEmpty) {
+        _multiSelect = false;
+        _selectedBatchIds.clear();
+      }
+    });
+    final summary = failures.isEmpty
+        ? '$title完成：成功 $succeeded 项'
+        : '$title完成：成功 $succeeded 项，失败 ${failures.length} 项（${failures.first}）';
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(summary)));
   }
 
   bool _stillPresent(ContainerSnapshotInfo container) {
@@ -422,6 +710,8 @@ class _ContainersPageState extends State<ContainersPage> {
                   ownershipUnknown: _ownershipError,
                   onOpenKubernetes: widget.onOpenKubernetes,
                   onOpenProtection: widget.onOpenProtection,
+                  onAction: (action) =>
+                      _handleContainerAction(selected, action),
                   onBack: _closeDetail,
                 );
           final width = _layout.listWidth('containers');
@@ -522,7 +812,7 @@ class _ContainersPageState extends State<ContainersPage> {
                 onPressed: _refresh,
               ),
               SizedBox(
-                width: 34,
+                width: 30,
                 child: PopupMenuButton<bool>(
                   tooltip: '容器视图',
                   padding: EdgeInsets.zero,
@@ -539,6 +829,29 @@ class _ContainersPageState extends State<ContainersPage> {
                       checked: _rawView,
                       child: const Text('原始容器'),
                     ),
+                  ],
+                ),
+              ),
+              SizedBox(
+                width: 30,
+                child: PopupMenuButton<String>(
+                  key: const Key('containers-toolbar-more'),
+                  tooltip: '更多操作',
+                  padding: EdgeInsets.zero,
+                  icon: const Icon(Icons.more_horiz, size: 17),
+                  onSelected: (value) {
+                    if (value == 'toggle-multi') {
+                      _toggleMultiSelect();
+                    } else if (value == 'prune') {
+                      unawaited(_pruneStopped());
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      value: 'toggle-multi',
+                      child: Text(_multiSelect ? '退出批量选择' : '批量选择'),
+                    ),
+                    const PopupMenuItem(value: 'prune', child: Text('清理已停止容器')),
                   ],
                 ),
               ),
@@ -571,7 +884,72 @@ class _ContainersPageState extends State<ContainersPage> {
               color: GcmColors.textSecondary(context),
             ),
           ),
+          if (_multiSelect) ...[
+            const SizedBox(height: 6),
+            _buildBatchBar(context),
+          ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildBatchBar(BuildContext context) {
+    final theme = Theme.of(context);
+    final hasSelection = _selectedBatchIds.isNotEmpty;
+    final eligibleVisible = _snapshot
+        .where((row) => _matches(row) && _isBatchEligible(row))
+        .toList(growable: false);
+    return Material(
+      color: theme.colorScheme.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        child: Wrap(
+          spacing: 4,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+              '已选 ${_selectedBatchIds.length} 项',
+              style: theme.textTheme.bodySmall,
+            ),
+            TextButton(
+              onPressed: _batchBusy || eligibleVisible.isEmpty
+                  ? null
+                  : () => setState(() {
+                      for (final row in eligibleVisible) {
+                        _selectedBatchIds.add(_identity(row));
+                      }
+                    }),
+              child: const Text('全选可选'),
+            ),
+            TextButton(
+              onPressed: _batchBusy || !hasSelection
+                  ? null
+                  : () => _runBatchAction('start'),
+              child: const Text('启动'),
+            ),
+            TextButton(
+              onPressed: _batchBusy || !hasSelection
+                  ? null
+                  : () => _runBatchAction('stop'),
+              child: const Text('停止'),
+            ),
+            TextButton(
+              style: TextButton.styleFrom(
+                foregroundColor: GcmColors.destructive(context),
+              ),
+              onPressed: _batchBusy || !hasSelection
+                  ? null
+                  : () => _runBatchAction('delete'),
+              child: const Text('删除'),
+            ),
+            TextButton(
+              onPressed: _batchBusy ? null : _toggleMultiSelect,
+              child: const Text('完成'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -590,7 +968,7 @@ class _ContainersPageState extends State<ContainersPage> {
       onPressed: onPressed,
       focusNode: focusNode,
       padding: EdgeInsets.zero,
-      constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+      constraints: const BoxConstraints.tightFor(width: 30, height: 32),
     );
   }
 
@@ -827,13 +1205,33 @@ class _ContainersPageState extends State<ContainersPage> {
   }
 
   Widget _buildRow(ContainerSnapshotInfo row, {bool nested = false}) {
+    final identity = _identity(row);
+    final eligible = _isBatchEligible(row);
+    final checked = _selectedBatchIds.contains(identity);
+    void toggleChecked() {
+      if (!eligible) return;
+      setState(() {
+        if (checked) {
+          _selectedBatchIds.remove(identity);
+        } else {
+          _selectedBatchIds.add(identity);
+        }
+      });
+    }
+
     return _ContainerRow(
-      key: Key('container-row-${_identity(row)}'),
+      key: Key('container-row-$identity'),
       container: row,
       activity: _activities[row.id],
-      selected: _selectedIdentity == _identity(row),
+      selected: _selectedIdentity == identity,
       nested: nested,
-      onTap: () => _showDetail(row, toggle: true),
+      multiSelect: _multiSelect,
+      batchEligible: eligible,
+      batchChecked: checked,
+      onToggleBatch: toggleChecked,
+      onTap: _multiSelect
+          ? toggleChecked
+          : () => _showDetail(row, toggle: true),
       onAction: (action) => _handleContainerAction(row, action),
     );
   }
@@ -851,12 +1249,20 @@ class _ContainerRow extends StatelessWidget {
     required this.onAction,
     this.selected = false,
     this.nested = false,
+    this.multiSelect = false,
+    this.batchEligible = false,
+    this.batchChecked = false,
+    this.onToggleBatch,
   });
 
   final ContainerSnapshotInfo container;
   final ContainerActivity? activity;
   final bool selected;
   final bool nested;
+  final bool multiSelect;
+  final bool batchEligible;
+  final bool batchChecked;
+  final VoidCallback? onToggleBatch;
   final VoidCallback onTap;
   final ValueChanged<String> onAction;
 
@@ -867,12 +1273,15 @@ class _ContainerRow extends StatelessWidget {
       activity != null || container.state == ContainerState.stopping;
 
   String get _status =>
-      activity?.label ?? container.failure ?? container.state.label;
+      activity?.label ??
+      container.failure ??
+      (container.paused ? '已暂停' : container.state.label);
 
   String get _stateName {
     final current = activity;
     if (current == null) {
-      return container.failure == null ? container.state.wireName : 'failed';
+      if (container.failure != null) return 'failed';
+      return container.paused ? 'paused' : container.state.wireName;
     }
     return switch (current) {
       ContainerActivity.creating || ContainerActivity.starting => 'starting',
@@ -902,144 +1311,251 @@ class _ContainerRow extends StatelessWidget {
     final secondaryText = container.publishedPorts.isEmpty
         ? imageName
         : '$imageName · $_ports';
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(6),
-      focusColor: scheme.primary.withValues(alpha: 0.18),
-      highlightColor: scheme.primaryContainer.withValues(alpha: 0.35),
-      splashColor: scheme.primaryContainer.withValues(alpha: 0.5),
-      child: Container(
-        constraints: const BoxConstraints(minHeight: 56),
-        padding: EdgeInsets.fromLTRB(nested ? 28 : 14, 6, 6, 6),
-        decoration: BoxDecoration(
-          color: selected ? GcmColors.selectedRowSurface(context) : null,
-          border: Border(
-            left: BorderSide(
-              width: 2,
-              color: selected ? scheme.primary : Colors.transparent,
-            ),
-          ),
+    final identity = container.dockerId ?? container.id;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final showExtraInline = !multiSelect && constraints.maxWidth >= 320;
+        final canQuickToggle =
+            !_busy &&
+            !container.kubernetesManaged &&
+            (container.state == ContainerState.running ||
+                container.state == ContainerState.stopped);
+        return InkWell(
+          onTap: onTap,
           borderRadius: BorderRadius.circular(6),
-        ),
-        child: Row(
-          children: [
-            SizedBox(width: 22, child: StateDot(state: stateName, size: 8)),
-            Expanded(
-              flex: 8,
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
+          focusColor: scheme.primary.withValues(alpha: 0.18),
+          highlightColor: scheme.primaryContainer.withValues(alpha: 0.35),
+          splashColor: scheme.primaryContainer.withValues(alpha: 0.5),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 56),
+            padding: EdgeInsets.fromLTRB(nested ? 22 : 10, 6, 4, 6),
+            decoration: BoxDecoration(
+              color: selected ? GcmColors.selectedRowSurface(context) : null,
+              border: Border(
+                left: BorderSide(
+                  width: 2,
+                  color: selected
+                      ? scheme.primary
+                      : scheme.primary.withValues(alpha: 0),
+                ),
+              ),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Row(
+              children: [
+                if (multiSelect)
+                  Tooltip(
+                    message: batchEligible ? '选择此容器' : '受保护或非独立容器不可批量操作',
+                    child: SizedBox(
+                      width: 28,
+                      height: 28,
+                      child: Checkbox(
+                        key: Key('container-batch-$identity'),
+                        value: batchChecked,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                        onChanged: batchEligible
+                            ? (_) => onToggleBatch?.call()
+                            : null,
+                      ),
+                    ),
+                  ),
+                SizedBox(width: 18, child: StateDot(state: stateName, size: 8)),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Flexible(
-                        child: Tooltip(
-                          message: container.id,
-                          child: Text(
-                            container.id,
-                            style: theme.textTheme.bodyMedium,
-                            overflow: TextOverflow.ellipsis,
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Tooltip(
+                              message: container.id,
+                              child: Text(
+                                container.id,
+                                style: theme.textTheme.bodyMedium,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
                           ),
+                          if (_ownedByApp) ...[
+                            const SizedBox(width: 6),
+                            const Flexible(child: AppOwnedTag()),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Tooltip(
+                        message: '${container.image} · 端口 $_ports',
+                        child: Text(
+                          secondaryText,
+                          style: secondaryStyle,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      if (_ownedByApp) ...[
-                        const SizedBox(width: 6),
-                        const Flexible(child: AppOwnedTag()),
-                      ],
                     ],
                   ),
-                  const SizedBox(height: 4),
-                  Tooltip(
-                    message: '${container.image} · 端口 $_ports',
+                ),
+                const SizedBox(width: 4),
+                SizedBox(
+                  width: 54,
+                  child: Tooltip(
+                    message: _status,
                     child: Text(
-                      secondaryText,
-                      style: secondaryStyle,
+                      _status,
+                      key: Key('container-status-$identity'),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: stateColor,
+                      ),
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                ],
-              ),
-            ),
-            SizedBox(
-              width: 64,
-              child: Tooltip(
-                message: _status,
-                child: Text(
-                  _status,
-                  key: Key(
-                    'container-status-${container.dockerId ?? container.id}',
-                  ),
-                  style: theme.textTheme.bodySmall?.copyWith(color: stateColor),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
                 ),
-              ),
-            ),
-            if (!_busy &&
-                !container.kubernetesManaged &&
-                (container.state == ContainerState.running ||
-                    container.state == ContainerState.stopped))
-              IconButton(
-                constraints: const BoxConstraints.tightFor(
-                  width: 32,
-                  height: 32,
-                ),
-                padding: EdgeInsets.zero,
-                tooltip: container.state == ContainerState.running
-                    ? '停止 ${container.id}'
-                    : '启动 ${container.id}',
-                onPressed: () => onAction(
-                  container.state == ContainerState.running
-                      ? 'quick-stop'
-                      : 'quick-start',
-                ),
-                icon: Icon(
-                  container.state == ContainerState.running
-                      ? Icons.stop_outlined
-                      : Icons.play_arrow_outlined,
-                  size: 17,
-                ),
-              )
-            else
-              const SizedBox(width: 32),
-            SizedBox(
-              width: 36,
-              child: PopupMenuButton<String>(
-                key: Key(
-                  'container-actions-${container.dockerId ?? container.id}',
-                ),
-                tooltip: _busy ? _status : '容器操作',
-                enabled: !_busy,
-                icon: _busy ? const GcmInlineSpinner() : null,
-                onSelected: onAction,
-                itemBuilder: (context) => [
-                  const PopupMenuItem(value: 'inspect', child: Text('检查')),
-                  const PopupMenuItem(value: 'logs', child: Text('查看日志')),
-                  if (!container.kubernetesManaged) ...[
-                    const PopupMenuItem(value: 'terminal', child: Text('打开终端')),
-                    PopupMenuItem(
-                      value: 'start',
-                      enabled:
-                          container.state == ContainerState.stopped ||
-                          container.state == ContainerState.unknown,
-                      child: const Text('启动'),
+                if (!multiSelect) ...[
+                  if (canQuickToggle)
+                    IconButton(
+                      constraints: const BoxConstraints.tightFor(
+                        width: 24,
+                        height: 28,
+                      ),
+                      padding: EdgeInsets.zero,
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      tooltip: container.state == ContainerState.running
+                          ? '停止 ${container.id}'
+                          : '启动 ${container.id}',
+                      onPressed: () => onAction(
+                        container.state == ContainerState.running
+                            ? 'stop'
+                            : 'quick-start',
+                      ),
+                      icon: Icon(
+                        container.state == ContainerState.running
+                            ? Icons.stop_outlined
+                            : Icons.play_arrow_outlined,
+                        size: 15,
+                      ),
+                    )
+                  else
+                    const SizedBox(width: 24),
+                  if (showExtraInline &&
+                      !_busy &&
+                      !container.kubernetesManaged) ...[
+                    IconButton(
+                      constraints: const BoxConstraints.tightFor(
+                        width: 24,
+                        height: 28,
+                      ),
+                      padding: EdgeInsets.zero,
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      tooltip: '重启 ${container.id}',
+                      onPressed: () => onAction('restart'),
+                      icon: const Icon(Icons.restart_alt, size: 15),
                     ),
-                    PopupMenuItem(
-                      value: 'stop',
-                      enabled:
-                          container.state == ContainerState.running ||
-                          container.state == ContainerState.unknown,
-                      child: const Text('停止'),
+                    IconButton(
+                      constraints: const BoxConstraints.tightFor(
+                        width: 24,
+                        height: 28,
+                      ),
+                      padding: EdgeInsets.zero,
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      tooltip: '删除 ${container.id}',
+                      color: GcmColors.destructive(context),
+                      onPressed: () => onAction('delete'),
+                      icon: const Icon(Icons.delete_outline, size: 15),
                     ),
-                    const PopupMenuItem(value: 'restart', child: Text('重启')),
-                    const PopupMenuItem(value: 'delete', child: Text('删除')),
                   ],
+                  SizedBox(
+                    width: 28,
+                    height: 28,
+                    child: PopupMenuButton<String>(
+                      key: Key('container-actions-$identity'),
+                      tooltip: _busy ? _status : '容器操作',
+                      padding: EdgeInsets.zero,
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      enabled: !_busy,
+                      icon: _busy
+                          ? const GcmInlineSpinner()
+                          : const Icon(Icons.more_vert, size: 16),
+                      onSelected: onAction,
+                      itemBuilder: (context) => [
+                        const PopupMenuItem(
+                          value: 'inspect',
+                          child: Text('检查'),
+                        ),
+                        const PopupMenuItem(value: 'logs', child: Text('查看日志')),
+                        const PopupMenuItem(
+                          value: 'copy-id',
+                          child: Text('复制 ID'),
+                        ),
+                        if (!container.kubernetesManaged) ...[
+                          const PopupMenuItem(
+                            value: 'terminal',
+                            child: Text('打开终端'),
+                          ),
+                          PopupMenuItem(
+                            value: 'start',
+                            enabled:
+                                container.state == ContainerState.stopped ||
+                                container.state == ContainerState.unknown,
+                            child: const Text('启动'),
+                          ),
+                          PopupMenuItem(
+                            value: 'stop',
+                            enabled:
+                                container.state == ContainerState.running ||
+                                container.state == ContainerState.unknown,
+                            child: const Text('停止'),
+                          ),
+                          const PopupMenuItem(
+                            value: 'restart',
+                            child: Text('重启'),
+                          ),
+                          PopupMenuItem(
+                            value: container.paused ? 'unpause' : 'pause',
+                            enabled:
+                                container.state == ContainerState.running ||
+                                container.paused,
+                            child: Text(container.paused ? '恢复' : '暂停'),
+                          ),
+                          const PopupMenuItem(
+                            value: 'rename',
+                            child: Text('重命名'),
+                          ),
+                          PopupMenuItem(
+                            value: 'kill',
+                            enabled:
+                                container.state == ContainerState.running ||
+                                container.state == ContainerState.unknown,
+                            child: const Text('发送信号 (kill)'),
+                          ),
+                          const PopupMenuDivider(),
+                          const PopupMenuItem(
+                            value: 'delete',
+                            child: Text('删除'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 ],
-              ),
+              ],
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }
@@ -1065,9 +1581,14 @@ extension ContainerActivityLabel on ContainerActivity {
 
 /// 生命周期状态点（语义色经 GcmColors 映射，配文字标签使用）。
 class ContainerStateDot extends StatelessWidget {
-  const ContainerStateDot({super.key, required this.state});
+  const ContainerStateDot({
+    super.key,
+    required this.state,
+    this.paused = false,
+  });
 
   final ContainerState state;
+  final bool paused;
 
   @override
   Widget build(BuildContext context) {
@@ -1075,7 +1596,10 @@ class ContainerStateDot extends StatelessWidget {
       width: 8,
       height: 8,
       decoration: BoxDecoration(
-        color: GcmColors.stateColorOf(context, state.wireName),
+        color: GcmColors.stateColorOf(
+          context,
+          paused ? 'paused' : state.wireName,
+        ),
         shape: BoxShape.circle,
       ),
     );

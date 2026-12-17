@@ -1,6 +1,8 @@
 import 'package:fl_chart/fl_chart.dart';
+import 'package:flutter/material.dart';
 
 import '../../services/container_models.dart';
+import '../../ui/colors.dart';
 
 /// 将统计样本转换为以 Unix 毫秒为 x 轴的图表点。
 List<FlSpot> statsChartSpots(
@@ -50,4 +52,253 @@ List<List<FlSpot>> splitStatsChartSpots(
   }
   segments.add(current);
   return segments;
+}
+
+/// Theme-derived series colors for container resource charts (no raw colors).
+class StatsChartPalette {
+  const StatsChartPalette({
+    required this.cpu,
+    required this.memory,
+    required this.networkRx,
+    required this.networkTx,
+    required this.diskRead,
+    required this.diskWrite,
+    required this.grid,
+    required this.axisLabel,
+  });
+
+  factory StatsChartPalette.of(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return StatsChartPalette(
+      cpu: GcmColors.stateColorOf(context, 'running'),
+      memory: scheme.primary,
+      networkRx: GcmColors.stateColorOf(context, 'starting'),
+      networkTx: scheme.secondary,
+      diskRead: GcmColors.stateFailed(context),
+      diskWrite: scheme.tertiary,
+      grid: scheme.outlineVariant.withValues(alpha: 0.45),
+      axisLabel: GcmColors.textSecondary(context),
+    );
+  }
+
+  final Color cpu;
+  final Color memory;
+  final Color networkRx;
+  final Color networkTx;
+  final Color diskRead;
+  final Color diskWrite;
+  final Color grid;
+  final Color axisLabel;
+}
+
+/// Single named line series plotted inside [StatsChartPanel].
+class StatsChartSeries {
+  const StatsChartSeries({
+    required this.label,
+    required this.current,
+    required this.spots,
+    required this.color,
+    this.fillArea = false,
+  });
+
+  final String label;
+  final String current;
+  final List<FlSpot> spots;
+  final Color color;
+  final bool fillArea;
+}
+
+/// Single resource chart card with theme colors, legend, Y-axis and time ticks.
+class StatsChartPanel extends StatelessWidget {
+  const StatsChartPanel({
+    super.key,
+    required this.title,
+    required this.current,
+    required this.series,
+    required this.cutoff,
+    required this.end,
+    required this.formatY,
+  });
+
+  final String title;
+  final String current;
+  final List<StatsChartSeries> series;
+  final DateTime cutoff;
+  final DateTime end;
+  final String Function(double value) formatY;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final palette = StatsChartPalette.of(context);
+    final bars = <LineChartBarData>[];
+    var maxY = 0.0;
+    for (final item in series) {
+      for (final spot in item.spots) {
+        if (spot.y > maxY) maxY = spot.y;
+      }
+      for (final segment in splitStatsChartSpots(item.spots)) {
+        if (segment.length < 2) continue;
+        bars.add(
+          LineChartBarData(
+            spots: segment,
+            isCurved: true,
+            preventCurveOverShooting: true,
+            color: item.color,
+            barWidth: 2,
+            dotData: const FlDotData(show: false),
+            belowBarData: BarAreaData(
+              show: item.fillArea,
+              color: item.color.withValues(alpha: 0.12),
+            ),
+          ),
+        );
+      }
+    }
+    final chartMaxY = maxY <= 0 ? 1.0 : maxY * 1.15;
+    final yInterval = chartMaxY / 2;
+    final window = end.difference(cutoff);
+    final tickInterval = window == const Duration(minutes: 5)
+        ? const Duration(minutes: 2)
+        : const Duration(minutes: 5);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 2,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+              title,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: palette.axisLabel,
+              ),
+            ),
+            Text(current, style: theme.textTheme.titleMedium),
+          ],
+        ),
+        if (series.length > 1) ...[
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 12,
+            runSpacing: 2,
+            children: [
+              for (final item in series)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        color: item.color,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      '${item.label} ${item.current}',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: palette.axisLabel,
+                      ),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 8),
+        SizedBox(
+          height: 92,
+          child: bars.isEmpty
+              ? Center(
+                  child: Text(
+                    '数据不足',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: palette.axisLabel,
+                    ),
+                  ),
+                )
+              : LineChart(
+                  LineChartData(
+                    minX: cutoff.millisecondsSinceEpoch.toDouble(),
+                    maxX: end.millisecondsSinceEpoch.toDouble(),
+                    minY: 0,
+                    maxY: chartMaxY,
+                    gridData: FlGridData(
+                      show: true,
+                      drawVerticalLine: false,
+                      horizontalInterval: yInterval,
+                      getDrawingHorizontalLine: (_) =>
+                          FlLine(color: palette.grid, strokeWidth: 1),
+                    ),
+                    titlesData: FlTitlesData(
+                      show: true,
+                      topTitles: const AxisTitles(
+                        sideTitles: SideTitles(showTitles: false),
+                      ),
+                      rightTitles: const AxisTitles(
+                        sideTitles: SideTitles(showTitles: false),
+                      ),
+                      leftTitles: AxisTitles(
+                        sideTitles: SideTitles(
+                          showTitles: true,
+                          reservedSize: 48,
+                          interval: yInterval,
+                          getTitlesWidget: (value, meta) {
+                            if (value < 0 || value > chartMaxY * 0.99) {
+                              return const SizedBox.shrink();
+                            }
+                            return SideTitleWidget(
+                              meta: meta,
+                              space: 4,
+                              child: Text(
+                                formatY(value),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: palette.axisLabel,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                      bottomTitles: AxisTitles(
+                        sideTitles: SideTitles(
+                          showTitles: true,
+                          reservedSize: 22,
+                          interval: tickInterval.inMilliseconds.toDouble(),
+                          getTitlesWidget: (value, meta) => SideTitleWidget(
+                            meta: meta,
+                            space: 4,
+                            child: Text(
+                              formatStatsTimeTick(value),
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: palette.axisLabel,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    borderData: FlBorderData(show: false),
+                    lineTouchData: const LineTouchData(enabled: false),
+                    lineBarsData: bars,
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Formats a Unix-millisecond chart tick as `HH:mm`.
+String formatStatsTimeTick(double milliseconds) {
+  final time = DateTime.fromMillisecondsSinceEpoch(milliseconds.toInt());
+  final hour = time.hour.toString().padLeft(2, '0');
+  final minute = time.minute.toString().padLeft(2, '0');
+  return '$hour:$minute';
 }

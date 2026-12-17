@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
@@ -22,7 +23,18 @@ class _VolumeBridge extends FakeContainerBridge {
     Duration? timeout,
   }) async {
     final String? output = switch (arguments) {
-      ['volume', 'ls', '--quiet'] => 'detached_cache\n',
+      ['volume', 'ls', '--quiet'] =>
+        volumes.isEmpty ? 'detached_cache\n' : '${volumes.keys.join('\n')}\n',
+      ['volume', 'inspect', ...final names] when volumes.isNotEmpty =>
+        jsonEncode([
+          for (final name in names)
+            volumes[name] ??
+                {
+                  'Name': name,
+                  'Mountpoint': '/volumes/$name',
+                  'Driver': 'local',
+                },
+        ]),
       ['volume', 'inspect', 'detached_cache'] => jsonEncode([
         {
           'Name': 'detached_cache',
@@ -53,7 +65,11 @@ void main() {
     fake = FakeContainerBridge();
   });
 
-  Future<void> pump(WidgetTester tester, {bool listVolumes = false}) async {
+  Future<void> pump(
+    WidgetTester tester, {
+    bool listVolumes = false,
+    ValueChanged<String>? onOpenContainer,
+  }) async {
     final readiness = await _readyReadiness(fake);
     await tester.pumpWidget(
       MaterialApp(
@@ -65,6 +81,7 @@ void main() {
             ),
             controller: readiness,
             onOpenRuntime: () {},
+            onOpenContainer: onOpenContainer,
           ),
         ),
       ),
@@ -96,20 +113,22 @@ void main() {
     );
   });
 
-  testWidgets('ready：聚合表列出来源与使用方，无任何写入口', (tester) async {
+  testWidgets('ready：聚合表列出来源与使用方，绑定挂载显示访达入口并可跳转容器', (tester) async {
+    String? openedContainer;
     fake.containers = [
       payloadWithMounts('web', [
         virtiofsMount('/Users/x/site', '/usr/share', readOnly: true),
       ]),
     ];
-    await pump(tester);
+    await pump(tester, onOpenContainer: (id) => openedContainer = id);
 
     expect(find.text('挂载'), findsOneWidget);
     expect(find.text('使用中'), findsOneWidget);
+    expect(find.text('新建卷'), findsOneWidget);
+    expect(find.text('清理未使用卷'), findsOneWidget);
     await tester.tap(find.text('/Users/x/site'));
     await tester.pumpAndSettle();
     expect(find.byType(SectionCard), findsOneWidget);
-    // 卡片化后标题与「主机路径」CopyValue 均显示来源路径。
     expect(
       find.descendant(
         of: find.byType(SectionCard),
@@ -117,19 +136,79 @@ void main() {
       ),
       findsNWidgets(2),
     );
-    // 主机路径、容器 ID、容器内目标路径均可复制。
     expect(find.byType(CopyValue), findsNWidgets(3));
     expect(find.text('只读'), findsOneWidget);
-    // 使用方分行显示（容器 ID + 目的地 + ro 标记）。
     expect(find.text('web'), findsOneWidget);
     expect(find.text('/usr/share'), findsOneWidget);
     expect(find.text('ro'), findsOneWidget);
-    // 只读红线：没有任何新增/删除/编辑按钮。
-    expect(find.text('新建'), findsNothing);
-    expect(find.text('删除'), findsNothing);
-    expect(find.byIcon(Icons.add), findsNothing);
-    expect(find.byIcon(Icons.delete), findsNothing);
-    expect(find.byIcon(Icons.edit), findsNothing);
+    expect(find.text('在访达中显示'), findsOneWidget);
+    expect(find.text('删除卷'), findsNothing);
+    await tester.tap(find.byTooltip('打开容器 web'));
+    expect(openedContainer, 'web');
+  });
+
+  testWidgets('支持创建、检查、删除（取消默认聚焦）与清理命名卷', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final bridge = _VolumeBridge()
+      ..volumes['detached_cache'] = {
+        'Name': 'detached_cache',
+        'Driver': 'local',
+        'Scope': 'local',
+        'Mountpoint': '/volumes/cache',
+        'Labels': {'env': 'test'},
+        'Options': {'type': 'tmpfs'},
+      };
+    fake = bridge;
+    await pump(tester, listVolumes: true);
+
+    // Create volume.
+    await tester.tap(find.text('新建卷'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('create-volume-name')),
+      'app_data',
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '创建'));
+    await tester.pumpAndSettle();
+    expect(bridge.volumeCreateRequests.single['name'], 'app_data');
+
+    // Inspect volume labels/options and delete with cancel autofocus.
+    await tester.tap(find.text('detached_cache'));
+    await tester.pumpAndSettle();
+    expect(find.text('env'), findsOneWidget);
+    expect(find.text('在访达中显示'), findsNothing);
+    await tester.tap(find.text('删除卷'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(bridge.deletedVolumes, isEmpty);
+
+    await tester.tap(find.text('删除卷'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '确认删除'));
+    await tester.pumpAndSettle();
+    expect(bridge.deletedVolumes.single.name, 'detached_cache');
+
+    // Prune volumes with cancel autofocus.
+    await tester.tap(find.text('清理未使用卷'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '确认清理'));
+    await tester.pumpAndSettle();
+    expect(bridge.volumePruneRequests.single['all'], isFalse);
   });
 
   testWidgets('无容器引用的命名卷仍可查，原始视图保留容器挂载', (tester) async {

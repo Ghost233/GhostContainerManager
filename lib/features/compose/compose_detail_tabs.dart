@@ -21,8 +21,10 @@ class ComposeTaskRecord {
     required this.taskId,
     required this.state,
     this.projectIdentity,
+    this.projectName,
     this.serviceName,
     this.containerId,
+    this.createdAt,
     this.exitCode,
     this.stdout,
     this.stderr,
@@ -34,13 +36,16 @@ class ComposeTaskRecord {
   factory ComposeTaskRecord.fromPayload(
     Map<String, Object?> payload, {
     String? projectIdentity,
+    String? projectName,
     String? serviceName,
   }) => ComposeTaskRecord(
     taskId: (payload['taskId'] ?? '').toString(),
     state: (payload['state'] ?? 'unknown').toString(),
     projectIdentity: projectIdentity,
-    serviceName: serviceName,
+    projectName: projectName ?? payload['project'] as String?,
+    serviceName: serviceName ?? payload['service'] as String?,
     containerId: payload['containerId'] as String?,
+    createdAt: payload['createdAt'] as String?,
     exitCode: payload['exitCode'] as int?,
     stdout: payload['stdout'] as String?,
     stderr: payload['stderr'] as String?,
@@ -52,8 +57,10 @@ class ComposeTaskRecord {
   final String taskId;
   final String state;
   final String? projectIdentity;
+  final String? projectName;
   final String? serviceName;
   final String? containerId;
+  final String? createdAt;
   final int? exitCode;
   final String? stdout;
   final String? stderr;
@@ -106,6 +113,9 @@ class ComposeServiceRow extends StatelessWidget {
     this.busy = false,
     this.onStart,
     this.onStop,
+    this.onRestart,
+    this.onBuild,
+    this.onPull,
     this.onLogs,
     this.onExec,
   });
@@ -116,6 +126,9 @@ class ComposeServiceRow extends StatelessWidget {
   final bool busy;
   final VoidCallback? onStart;
   final VoidCallback? onStop;
+  final VoidCallback? onRestart;
+  final VoidCallback? onBuild;
+  final VoidCallback? onPull;
   final VoidCallback? onLogs;
   final VoidCallback? onExec;
 
@@ -183,6 +196,21 @@ class ComposeServiceRow extends StatelessWidget {
                     ),
                     onPressed: actionEnabled ? onStop : null,
                     child: const Text('停止'),
+                  ),
+                if (onRestart != null)
+                  TextButton(
+                    onPressed: actionEnabled ? onRestart : null,
+                    child: const Text('重启'),
+                  ),
+                if (onBuild != null)
+                  TextButton(
+                    onPressed: actionEnabled ? onBuild : null,
+                    child: const Text('构建'),
+                  ),
+                if (onPull != null)
+                  TextButton(
+                    onPressed: actionEnabled ? onPull : null,
+                    child: const Text('拉取'),
                   ),
                 if (onLogs != null)
                   TextButton(
@@ -866,6 +894,9 @@ class ComposeTasksTab extends StatefulWidget {
     required this.onLookupTask,
     required this.onRefreshTask,
     required this.onCancelTask,
+    this.onRefreshList,
+    this.includeCompleted = true,
+    this.onIncludeCompletedChanged,
   });
 
   final ComposeBrowseProject project;
@@ -874,6 +905,9 @@ class ComposeTasksTab extends StatefulWidget {
   final Future<String?> Function(String taskId) onLookupTask;
   final Future<String?> Function(String taskId) onRefreshTask;
   final Future<String?> Function(String taskId) onCancelTask;
+  final VoidCallback? onRefreshList;
+  final bool includeCompleted;
+  final ValueChanged<bool>? onIncludeCompletedChanged;
 
   @override
   State<ComposeTasksTab> createState() => _ComposeTasksTabState();
@@ -1009,6 +1043,20 @@ class _ComposeTasksTabState extends State<ComposeTasksTab> {
                 onPressed: _busy ? null : _doLookup,
                 child: const Text('查询'),
               ),
+              if (widget.onIncludeCompletedChanged case final onToggle?)
+                FilterChip(
+                  key: const Key('compose-tasks-include-completed'),
+                  label: const Text('显示已完成'),
+                  selected: widget.includeCompleted,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: _busy ? null : onToggle,
+                ),
+              if (widget.onRefreshList case final onRefresh?)
+                IconButton(
+                  tooltip: '刷新任务列表',
+                  onPressed: _busy ? null : onRefresh,
+                  icon: const Icon(Icons.refresh, size: 18),
+                ),
             ],
           ),
         ),
@@ -1026,9 +1074,7 @@ class _ComposeTasksTabState extends State<ComposeTasksTab> {
               ? const Padding(
                   padding: EdgeInsets.all(16),
                   child: Center(
-                    child: Text(
-                      '暂无已跟踪的后台任务。可在此提交当前项目的一次性任务，或输入任务 ID 查询状态（ComposeService 暂未暴露全局任务枚举接口）。',
-                    ),
+                    child: Text('暂无后台任务。可在此提交当前项目的一次性任务，或输入任务 ID 查询状态。'),
                   ),
                 )
               : ListView.separated(
@@ -1104,6 +1150,12 @@ class _ComposeTasksTabState extends State<ComposeTasksTab> {
                               ],
                             ),
                           ),
+                          if (task.createdAt case final rawTime?)
+                            if (DateTime.tryParse(rawTime) case final created?)
+                              KeyValueRow(
+                                label: '创建时间',
+                                value: formatDateTime(created.toLocal()),
+                              ),
                           if (task.containerId case final cid?)
                             KeyValueRow(
                               label: '容器 ID',
