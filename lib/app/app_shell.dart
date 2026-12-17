@@ -13,7 +13,6 @@ import '../features/mounts/mounts_page.dart';
 import '../features/networks/networks_page.dart';
 import '../features/projects/directory_cleanup_preview_dialog.dart';
 import '../features/projects/management_directories_page.dart';
-import '../features/projects/projects_page.dart';
 import '../features/projects/reclamation_page.dart';
 import '../features/settings/mcp_settings_controller.dart';
 import '../features/settings/settings_page.dart';
@@ -523,6 +522,7 @@ class _AppShellState extends State<AppShell> {
           service: widget.kubernetes,
           containers: widget.containers,
           layout: _layout,
+          onOpenContainer: (_) => _selectRoute(GcmRoute.containers),
         );
       case GcmRoute.compose:
         return ComposePage(
@@ -569,14 +569,10 @@ class _AppShellState extends State<AppShell> {
           service: widget.projects,
           layout: _layout,
           kubernetes: widget.kubernetes,
-          legacyProjects: ProjectsPage(
-            service: widget.projects,
-            containerService: widget.containers,
-            imageService: widget.images,
-            kubernetes: widget.kubernetes,
-            controller: widget.readiness,
-            onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
-          ),
+          containerService: widget.containers,
+          imageService: widget.images,
+          onRegisterDirectory: widget.projects.registerDirectory,
+          onUnregisterDirectory: widget.projects.unregisterDirectory,
         );
       case GcmRoute.runtime:
         return RuntimePage(controller: widget.readiness);
