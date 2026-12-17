@@ -15,6 +15,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart' hide ImageInfo;
 
 import '../../app/placeholders.dart';
+import '../../app/section_widgets.dart';
 import '../../services/errors.dart';
 import '../../services/image_deletion_audit.dart';
 import '../../services/image_models.dart';
@@ -55,10 +56,12 @@ class _ImagesPageState extends State<ImagesPage> {
   List<ImageInfo> _images = const [];
   bool _loading = true;
   Object? _error;
+  GcmException? _protectionError;
   Map<ResourceKey, ResourceProtection> _protection = const {};
   bool _refreshing = false;
   final Set<String> _deleting = <String>{};
   bool _importing = false;
+  Map<String, Object?>? _lastExportReceipt;
 
   bool get _ready => widget.controller.readiness?.ready ?? false;
 
@@ -85,16 +88,36 @@ class _ImagesPageState extends State<ImagesPage> {
 
   Future<void> _refresh() async {
     if (_refreshing) return;
-    setState(() => _refreshing = true);
+    setState(() {
+      _refreshing = true;
+      _protectionError = null;
+    });
     try {
       final images = await widget.service.listImages();
-      final protection = await widget.readProtection?.call('image');
+      Map<ResourceKey, ResourceProtection>? protection;
+      GcmException? protectionError;
+      if (widget.readProtection case final read?) {
+        try {
+          protection = await read('image');
+        } on GcmException catch (e) {
+          protectionError = e;
+        } catch (e) {
+          protectionError = GcmException(
+            GcmErrorCode.internal,
+            '无法读取镜像保护状态',
+            cause: e,
+          );
+        }
+      }
       if (!mounted) return;
       setState(() {
         _images = images;
         _loading = false;
         _error = null;
-        _protection = protection ?? const {};
+        _protectionError = protectionError;
+        if (protection != null) {
+          _protection = protection;
+        }
       });
     } catch (e) {
       if (mounted) {
@@ -126,7 +149,10 @@ class _ImagesPageState extends State<ImagesPage> {
       if (file == null || !mounted) return;
       final checksum = await showDialog<String>(
         context: context,
-        builder: (context) => _ImageArchiveImportDialog(fileName: file.name),
+        builder: (context) => _ImageArchiveImportDialog(
+          fileName: file.name,
+          computeChecksum: () => widget.service.archives.checksum(file.path),
+        ),
       );
       if (checksum == null || !mounted) return;
       final receipt = await widget.service.archives.load(
@@ -244,6 +270,13 @@ class _ImagesPageState extends State<ImagesPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildToolbar(context),
+        if (_protectionError case final error?)
+          SectionErrorBanner(error: error, onRetry: _refresh),
+        if (_lastExportReceipt case final receipt?)
+          _ExportReceiptBanner(
+            receipt: receipt,
+            onDismiss: () => setState(() => _lastExportReceipt = null),
+          ),
         Expanded(child: _buildBody(context)),
       ],
     );
@@ -338,6 +371,9 @@ class _ImagesPageState extends State<ImagesPage> {
               service: widget.service,
               reference: image.reference,
               expectedId: image.digest,
+              onExported: (receipt) {
+                if (mounted) setState(() => _lastExportReceipt = receipt);
+              },
             ),
             '引用与保护': ResourceProtectionDetail(row: row),
             '镜像标签': ListView(
@@ -496,20 +532,26 @@ class _ImageDetailView extends StatefulWidget {
     required this.service,
     required this.reference,
     required this.expectedId,
+    this.onExported,
   });
 
   final ImageService service;
   final String reference;
   final String? expectedId;
+  final ValueChanged<Map<String, Object?>>? onExported;
 
   @override
   State<_ImageDetailView> createState() => _ImageDetailViewState();
 }
 
-class _ImageDetailViewState extends State<_ImageDetailView> {
+class _ImageDetailViewState extends State<_ImageDetailView>
+    with AutomaticKeepAliveClientMixin {
   ImageInspection? _inspection;
   Object? _error;
   bool _exporting = false;
+
+  @override
+  bool get wantKeepAlive => true;
 
   Future<void> _exportArchive() async {
     setState(() => _exporting = true);
@@ -529,6 +571,7 @@ class _ImageDetailViewState extends State<_ImageDetailView> {
         widget.reference,
         path,
       );
+      widget.onExported?.call(receipt);
       if (!mounted) return;
       await showDialog<void>(
         context: context,
@@ -583,6 +626,7 @@ class _ImageDetailViewState extends State<_ImageDetailView> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final theme = Theme.of(context);
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 12, 24, 16),
@@ -884,8 +928,8 @@ class _PullDialogState extends State<_PullDialog> {
               Text(
                 progress == null
                     ? '正在连接镜像仓库…'
-                    : '${progress.description ?? '下载中'} · '
-                          '${formatImageSize(progress.completedBytes)}'
+                    : '${progress.description ?? '下载中'}'
+                          '${progress.completedBytes > 0 || progress.totalBytes != null ? ' · ${formatImageSize(progress.completedBytes)}' : ''}'
                           '${progress.totalBytes != null ? ' / ${formatImageSize(progress.totalBytes!)}' : ''}',
                 style: theme.textTheme.bodySmall,
               ),
@@ -963,9 +1007,53 @@ Future<void> _showArchiveError(
   ),
 );
 
+class _ExportReceiptBanner extends StatelessWidget {
+  const _ExportReceiptBanner({required this.receipt, required this.onDismiss});
+
+  final Map<String, Object?> receipt;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final path = receipt['path'] as String? ?? '';
+    final sha256 = receipt['sha256'] as String? ?? '';
+    return Material(
+      color: theme.colorScheme.secondaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Row(
+          children: [
+            const Icon(Icons.check_circle_outline, size: 18),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('镜像已导出：$path', style: theme.textTheme.bodySmall),
+                  if (sha256.isNotEmpty) CopyValue(value: sha256),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: '关闭',
+              onPressed: onDismiss,
+              icon: const Icon(Icons.close, size: 16),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _ImageArchiveImportDialog extends StatefulWidget {
-  const _ImageArchiveImportDialog({required this.fileName});
+  const _ImageArchiveImportDialog({
+    required this.fileName,
+    this.computeChecksum,
+  });
   final String fileName;
+  final Future<String> Function()? computeChecksum;
 
   @override
   State<_ImageArchiveImportDialog> createState() =>
@@ -973,8 +1061,48 @@ class _ImageArchiveImportDialog extends StatefulWidget {
 }
 
 class _ImageArchiveImportDialogState extends State<_ImageArchiveImportDialog> {
+  final _checksumController = TextEditingController();
   String _checksum = '';
   bool _confirm = false;
+  bool _computing = false;
+  String? _computeError;
+
+  @override
+  void initState() {
+    super.initState();
+    final compute = widget.computeChecksum;
+    if (compute != null) {
+      _computing = true;
+      unawaited(
+        compute().then(
+          (digest) {
+            if (!mounted) return;
+            final normalized = digest.trim().toLowerCase();
+            setState(() {
+              _computing = false;
+              if (_checksumController.text.trim().isEmpty) {
+                _checksumController.text = normalized;
+                _checksum = normalized;
+              }
+            });
+          },
+          onError: (Object error) {
+            if (!mounted) return;
+            setState(() {
+              _computing = false;
+              _computeError = error is GcmException ? error.message : '$error';
+            });
+          },
+        ),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _checksumController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -988,12 +1116,34 @@ class _ImageArchiveImportDialogState extends State<_ImageArchiveImportDialog> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(widget.fileName),
-            const Text('粘贴导出时显示的 SHA-256。校验不符不会导入。'),
+            Text(
+              _computing
+                  ? '正在计算归档 SHA-256…'
+                  : '已自动计算或粘贴导出时显示的 SHA-256。校验不符不会导入。',
+            ),
             TextField(
-              decoration: const InputDecoration(labelText: 'SHA-256'),
+              controller: _checksumController,
+              decoration: InputDecoration(
+                labelText: 'SHA-256',
+                suffixIcon: _computing
+                    ? const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: GcmInlineSpinner(),
+                      )
+                    : null,
+              ),
               onChanged: (value) =>
                   setState(() => _checksum = value.trim().toLowerCase()),
             ),
+            if (_computeError != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  '自动计算校验和失败，请手动输入：$_computeError',
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
             CheckboxListTile(
               value: _confirm,
               onChanged: (value) => setState(() => _confirm = value == true),

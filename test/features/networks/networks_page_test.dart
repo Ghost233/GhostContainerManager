@@ -103,6 +103,10 @@ void main() {
   testWidgets('ready：网络表含子网/模式/容器数，内建标记，无写入口', (tester) async {
     await pump(tester);
     expect(find.text('内置资源'), findsOneWidget);
+    // 内置资源默认折叠，展开后可见 bridge。
+    expect(find.text('bridge'), findsNothing);
+    await tester.tap(find.text('内置资源'));
+    await tester.pumpAndSettle();
 
     expect(find.text('网络'), findsOneWidget);
     expect(find.text('bridge'), findsOneWidget);
@@ -117,6 +121,8 @@ void main() {
   testWidgets('行展开按需加载成员容器', (tester) async {
     await pump(tester);
 
+    await tester.tap(find.text('内置资源'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('bridge'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('关联容器'));
@@ -134,8 +140,6 @@ void main() {
     await pump(tester, layout: layout);
     final builtin = find.text('内置资源');
     final bridge = find.widgetWithText(ListTile, 'bridge');
-    await tester.tap(builtin);
-    await tester.pumpAndSettle();
     expect(bridge, findsNothing);
     expect(find.text('1 项 · 1 项待核实'), findsWidgets);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
@@ -143,7 +147,7 @@ void main() {
     await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
     final search = find.byType(EditableText);
     expect(tester.widget<EditableText>(search).focusNode.hasFocus, isTrue);
-    await tester.enterText(find.byType(TextField), 'bridge');
+    await tester.enterText(find.byType(TextField), '192.168.64.0');
     await tester.pumpAndSettle();
     expect(builtin, findsOneWidget);
     expect(bridge, findsOneWidget);
@@ -194,7 +198,7 @@ void main() {
     await tester.pumpAndSettle();
     final resizedX = tester.getCenter(divider).dx;
     expect(resizedX, greaterThan(defaultX));
-    await tester.tap(find.text('内置资源'));
+    await tester.tap(find.text('待确认'));
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
     first.dispose();
@@ -203,11 +207,11 @@ void main() {
     await second.restore();
     await pump(tester, layout: second);
     expect(tester.getCenter(divider).dx, resizedX);
-    expect(find.widgetWithText(ListTile, 'bridge'), findsNothing);
+    expect(find.widgetWithText(ListTile, 'backend'), findsNothing);
     second.reset();
     await tester.pumpAndSettle();
     expect(tester.getCenter(divider).dx, defaultX);
-    expect(find.widgetWithText(ListTile, 'bridge'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, 'backend'), findsOneWidget);
   });
 
   testWidgets('按目录筛选时区分无归属与未核实', (tester) async {

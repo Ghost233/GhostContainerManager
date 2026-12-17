@@ -4,6 +4,7 @@ library;
 import 'package:flutter/material.dart' hide ImageInfo;
 
 import '../../services/container_models.dart';
+import '../../services/errors.dart';
 import '../../services/image_models.dart';
 
 class ContainerCreateDraft {
@@ -33,11 +34,14 @@ class ContainerCreateDraft {
 Future<ContainerCreateDraft?> showContainerCreateDialog(
   BuildContext context, {
   required Future<List<ImageInfo>> Function() loadLocalImages,
+  Future<void> Function(ContainerCreateDraft draft)? onSubmit,
 }) {
   return showDialog<ContainerCreateDraft>(
     context: context,
-    builder: (context) =>
-        _CreateContainerDialog(loadLocalImages: loadLocalImages),
+    builder: (context) => _CreateContainerDialog(
+      loadLocalImages: loadLocalImages,
+      onSubmit: onSubmit,
+    ),
   );
 }
 
@@ -140,9 +144,10 @@ class _DeleteContainerDialogState extends State<_DeleteContainerDialog> {
 }
 
 class _CreateContainerDialog extends StatefulWidget {
-  const _CreateContainerDialog({required this.loadLocalImages});
+  const _CreateContainerDialog({required this.loadLocalImages, this.onSubmit});
 
   final Future<List<ImageInfo>> Function() loadLocalImages;
+  final Future<void> Function(ContainerCreateDraft draft)? onSubmit;
 
   @override
   State<_CreateContainerDialog> createState() => _CreateContainerDialogState();
@@ -160,6 +165,8 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
   late Future<List<ImageInfo>> _localImages;
   String? _imageReference;
   bool _start = false;
+  bool _submitting = false;
+  String? _submitError;
 
   @override
   void initState() {
@@ -333,23 +340,48 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
     }
   }
 
-  void _submit() {
+  Future<void> _submit() async {
+    if (_submitting) return;
     if (!(_formKey.currentState?.validate() ?? false)) return;
     final name = _name.text.trim();
     final network = _network.text.trim();
-    Navigator.of(context).pop(
-      ContainerCreateDraft(
-        id: name.isEmpty ? null : name,
-        image: _imageReference!,
-        command: _parseCommand(_command.text),
-        env: _lines(_env.text),
-        ports: _portEntries(_ports.text),
-        network: network.isEmpty ? null : network,
-        mounts: _parseMounts(_mounts.text),
-        labels: _parseLabels(_labels.text),
-        start: _start,
-      ),
+    final draft = ContainerCreateDraft(
+      id: name.isEmpty ? null : name,
+      image: _imageReference!,
+      command: _parseCommand(_command.text),
+      env: _lines(_env.text),
+      ports: _portEntries(_ports.text),
+      network: network.isEmpty ? null : network,
+      mounts: _parseMounts(_mounts.text),
+      labels: _parseLabels(_labels.text),
+      start: _start,
     );
+    final onSubmit = widget.onSubmit;
+    if (onSubmit == null) {
+      Navigator.of(context).pop(draft);
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _submitError = null;
+    });
+    try {
+      await onSubmit(draft);
+      if (mounted) Navigator.of(context).pop(draft);
+    } on GcmException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _submitError =
+            '${error.message}${error.hint == null ? '' : '\n${error.hint}'}';
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _submitError = '$error';
+      });
+    }
   }
 
   Widget _sectionTitle(String title) {
@@ -425,117 +457,146 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('新建容器'),
-      content: SizedBox(
-        width: 560,
-        child: SingleChildScrollView(
-          child: Form(
-            key: _formKey,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _sectionTitle('镜像与名称'),
-                _imagePicker(),
-                const SizedBox(height: 12),
-                TextFormField(
-                  key: const Key('create-name-field'),
-                  controller: _name,
-                  decoration: const InputDecoration(
-                    labelText: '名称（可选）',
-                    hintText: '省略时自动生成；最长 63 字符',
-                  ),
-                ),
-                _sectionTitle('网络与挂载'),
-                TextFormField(
-                  key: const Key('create-ports-field'),
-                  controller: _ports,
-                  maxLines: 2,
-                  autovalidateMode: AutovalidateMode.onUserInteraction,
-                  validator: _validatePorts,
-                  decoration: const InputDecoration(
-                    labelText: '端口映射（逗号或每行分隔）',
-                    hintText: '8080:80/tcp',
-                    helperText: '仅 host:container[/tcp|udp]，范围 1–65535',
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextFormField(
-                  key: const Key('create-network-field'),
-                  controller: _network,
-                  decoration: const InputDecoration(labelText: '网络（可选）'),
-                ),
-                const SizedBox(height: 12),
-                TextFormField(
-                  key: const Key('create-mounts-field'),
-                  controller: _mounts,
-                  maxLines: 3,
-                  minLines: 2,
-                  validator: _validateMounts,
-                  decoration: const InputDecoration(
-                    labelText: '挂载（每行 source:target[:ro]）',
-                    hintText: '/tmp/data:/data:ro',
-                  ),
-                ),
-                _sectionTitle('进程与环境'),
-                TextFormField(
-                  key: const Key('create-env-field'),
-                  controller: _env,
-                  maxLines: 3,
-                  minLines: 2,
-                  decoration: const InputDecoration(
-                    labelText: '环境变量（每行 KEY=VALUE）',
-                    hintText: 'MODE=production',
-                    helperText: '仅按行分隔；值中的逗号会保留',
-                  ),
-                ),
-                ExpansionTile(
-                  title: const Text('高级'),
-                  tilePadding: EdgeInsets.zero,
-                  childrenPadding: const EdgeInsets.only(top: 8),
-                  children: [
-                    TextFormField(
-                      key: const Key('create-command-field'),
-                      controller: _command,
-                      validator: _validateCommand,
-                      decoration: const InputDecoration(
-                        labelText: '启动命令（支持单引号和双引号）',
-                        hintText: '留空使用镜像默认命令',
+    final theme = Theme.of(context);
+    return PopScope(
+      canPop: !_submitting,
+      child: AlertDialog(
+        title: const Text('新建容器'),
+        content: SizedBox(
+          width: 560,
+          child: SingleChildScrollView(
+            child: Form(
+              key: _formKey,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_submitError != null) ...[
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.errorContainer,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        _submitError!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onErrorContainer,
+                        ),
                       ),
                     ),
+                    const SizedBox(height: 12),
                   ],
-                ),
-                _sectionTitle('标签与启动'),
-                TextFormField(
-                  key: const Key('create-labels-field'),
-                  controller: _labels,
-                  maxLines: 3,
-                  minLines: 2,
-                  validator: _validateLabels,
-                  decoration: const InputDecoration(
-                    labelText: '标签（每行 KEY=VALUE）',
-                    hintText: 'com.example.role=web',
+                  _sectionTitle('镜像与名称'),
+                  _imagePicker(),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('create-name-field'),
+                    controller: _name,
+                    decoration: const InputDecoration(
+                      labelText: '名称（可选）',
+                      hintText: '省略时自动生成；最长 63 字符',
+                    ),
                   ),
-                ),
-                CheckboxListTile(
-                  value: _start,
-                  onChanged: (value) => setState(() => _start = value ?? false),
-                  title: const Text('创建后立即启动'),
-                  controlAffinity: ListTileControlAffinity.leading,
-                  contentPadding: EdgeInsets.zero,
-                ),
-              ],
+                  _sectionTitle('网络与挂载'),
+                  TextFormField(
+                    key: const Key('create-ports-field'),
+                    controller: _ports,
+                    maxLines: 2,
+                    autovalidateMode: AutovalidateMode.onUserInteraction,
+                    validator: _validatePorts,
+                    decoration: const InputDecoration(
+                      labelText: '端口映射（逗号或每行分隔）',
+                      hintText: '8080:80/tcp',
+                      helperText: '仅 host:container[/tcp|udp]，范围 1–65535',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('create-network-field'),
+                    controller: _network,
+                    decoration: const InputDecoration(labelText: '网络（可选）'),
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const Key('create-mounts-field'),
+                    controller: _mounts,
+                    maxLines: 3,
+                    minLines: 2,
+                    validator: _validateMounts,
+                    decoration: const InputDecoration(
+                      labelText: '挂载（每行 source:target[:ro]）',
+                      hintText: '/tmp/data:/data:ro',
+                    ),
+                  ),
+                  _sectionTitle('进程与环境'),
+                  TextFormField(
+                    key: const Key('create-env-field'),
+                    controller: _env,
+                    maxLines: 3,
+                    minLines: 2,
+                    decoration: const InputDecoration(
+                      labelText: '环境变量（每行 KEY=VALUE）',
+                      hintText: 'MODE=production',
+                      helperText: '仅按行分隔；值中的逗号会保留',
+                    ),
+                  ),
+                  ExpansionTile(
+                    title: const Text('高级'),
+                    tilePadding: EdgeInsets.zero,
+                    childrenPadding: const EdgeInsets.only(top: 8),
+                    children: [
+                      TextFormField(
+                        key: const Key('create-command-field'),
+                        controller: _command,
+                        validator: _validateCommand,
+                        decoration: const InputDecoration(
+                          labelText: '启动命令（支持单引号和双引号）',
+                          hintText: '留空使用镜像默认命令',
+                        ),
+                      ),
+                    ],
+                  ),
+                  _sectionTitle('标签与启动'),
+                  TextFormField(
+                    key: const Key('create-labels-field'),
+                    controller: _labels,
+                    maxLines: 3,
+                    minLines: 2,
+                    validator: _validateLabels,
+                    decoration: const InputDecoration(
+                      labelText: '标签（每行 KEY=VALUE）',
+                      hintText: 'com.example.role=web',
+                    ),
+                  ),
+                  CheckboxListTile(
+                    value: _start,
+                    onChanged: (value) =>
+                        setState(() => _start = value ?? false),
+                    title: const Text('创建后立即启动'),
+                    controlAffinity: ListTileControlAffinity.leading,
+                    contentPadding: EdgeInsets.zero,
+                  ),
+                ],
+              ),
             ),
           ),
         ),
+        actions: [
+          TextButton(
+            onPressed: _submitting ? null : () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: _submitting ? null : _submit,
+            child: _submitting
+                ? const SizedBox.square(
+                    dimension: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Text('创建'),
+          ),
+        ],
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        FilledButton(onPressed: _submit, child: const Text('创建')),
-      ],
     );
   }
 }

@@ -34,16 +34,27 @@ class NetworksController extends ChangeNotifier {
   bool _disposed = false;
   bool loading = false;
   GcmException? lastError;
+  GcmException? protectionError;
 
   Future<void> refresh() async {
     if (loading) return;
     loading = true;
     lastError = null;
-    protections = const {};
+    protectionError = null;
     notifyListeners();
     try {
       networks = await _service.listNetworks();
-      protections = await readProtection?.call('network') ?? const {};
+      try {
+        protections = await readProtection?.call('network') ?? const {};
+      } on GcmException catch (error) {
+        protectionError = error;
+      } catch (error) {
+        protectionError = GcmException(
+          GcmErrorCode.internal,
+          '无法读取网络保护状态',
+          cause: error,
+        );
+      }
     } on GcmException catch (error) {
       lastError = error;
       networks = const [];
@@ -138,6 +149,8 @@ class _NetworksPageState extends State<NetworksPage> {
               onRefresh: _networks.refresh,
             ),
             if (_networks.lastError case final error?)
+              SectionErrorBanner(error: error, onRetry: _networks.refresh)
+            else if (_networks.protectionError case final error?)
               SectionErrorBanner(error: error, onRetry: _networks.refresh),
             Expanded(
               child: switch ((
@@ -185,7 +198,7 @@ class _NetworksPageState extends State<NetworksPage> {
                     children: [
                       if (network.nativeId case final id?)
                         _KvRow('原生 ID', id, mono: true),
-                      _KvRow('模式', network.mode),
+                      _KvRow('作用域', network.mode),
                       _KvRow('驱动', network.plugin),
                       _KvRow('子网', network.subnet ?? '无子网', mono: true),
                       if (network.gateway case final gateway?)
@@ -213,6 +226,13 @@ class _NetworksPageState extends State<NetworksPage> {
       id: id,
       name: network.id,
       type: network.plugin.isEmpty ? '驱动未知' : network.plugin,
+      searchTerms: [
+        network.mode,
+        network.plugin,
+        ?network.subnet,
+        ?network.gateway,
+        ?network.nativeId,
+      ],
       protection:
           evidence ??
           ResourceProtection(
@@ -248,8 +268,12 @@ class _NetworkMembers extends StatefulWidget {
   State<_NetworkMembers> createState() => _NetworkMembersState();
 }
 
-class _NetworkMembersState extends State<_NetworkMembers> {
+class _NetworkMembersState extends State<_NetworkMembers>
+    with AutomaticKeepAliveClientMixin {
   late Future<NetworkDetail> _detail = _load();
+
+  @override
+  bool get wantKeepAlive => true;
 
   @override
   void didUpdateWidget(covariant _NetworkMembers oldWidget) {
@@ -268,43 +292,48 @@ class _NetworkMembersState extends State<_NetworkMembers> {
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder(
-    future: _detail,
-    builder: (context, snapshot) {
-      if (snapshot.hasError) {
-        return Center(
-          child: TextButton(
-            onPressed: () => setState(() => _detail = _load()),
-            child: Text('无法核实关联容器 · 重试\n${snapshot.error}'),
-          ),
-        );
-      }
-      final detail = snapshot.connectionState == ConnectionState.done
-          ? snapshot.data
-          : null;
-      if (detail == null) {
-        return const Center(child: CircularProgressIndicator());
-      }
-      if (detail.containers.isEmpty) return const Center(child: Text('没有关联容器'));
-      return ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          for (final member in detail.containers)
-            SectionCard(
-              title: member.hostname,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  CopyValue(value: member.containerId),
-                  if (member.address.isNotEmpty)
-                    CopyValue(value: member.address),
-                ],
-              ),
+  Widget build(BuildContext context) {
+    super.build(context);
+    return FutureBuilder(
+      future: _detail,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Center(
+            child: TextButton(
+              onPressed: () => setState(() => _detail = _load()),
+              child: Text('无法核实关联容器 · 重试\n${snapshot.error}'),
             ),
-        ],
-      );
-    },
-  );
+          );
+        }
+        final detail = snapshot.connectionState == ConnectionState.done
+            ? snapshot.data
+            : null;
+        if (detail == null) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (detail.containers.isEmpty) {
+          return const Center(child: Text('没有关联容器'));
+        }
+        return ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            for (final member in detail.containers)
+              SectionCard(
+                title: member.hostname,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    CopyValue(value: member.containerId),
+                    if (member.address.isNotEmpty)
+                      CopyValue(value: member.address),
+                  ],
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
 }
 
 class _KvRow extends StatelessWidget {

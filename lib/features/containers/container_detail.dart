@@ -1,9 +1,13 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../services/compose_service.dart';
 import '../../services/container_logs_parser.dart';
@@ -27,6 +31,8 @@ class ContainerDetailView extends StatefulWidget {
     this.dockerId,
     this.snapshot,
     this.initialTab = 0,
+    this.tabRequest = 0,
+    this.showBack = true,
     this.registeredDirectory,
     this.ownershipUnknown = false,
     this.onOpenKubernetes,
@@ -39,6 +45,8 @@ class ContainerDetailView extends StatefulWidget {
   final String? dockerId;
   final ContainerSnapshotInfo? snapshot;
   final int initialTab;
+  final int tabRequest;
+  final bool showBack;
   final String? registeredDirectory;
   final bool ownershipUnknown;
   final VoidCallback? onOpenKubernetes;
@@ -48,18 +56,66 @@ class ContainerDetailView extends StatefulWidget {
   State<ContainerDetailView> createState() => _ContainerDetailViewState();
 }
 
-class _ContainerDetailViewState extends State<ContainerDetailView> {
+class _ContainerDetailViewState extends State<ContainerDetailView>
+    with TickerProviderStateMixin {
+  static Object? _activeStatsToken;
+  final Object _statsToken = Object();
+
   String get _reference => widget.dockerId ?? widget.containerId;
-  late final Future<ContainerSnapshotInfo> _detail = widget.service.inspect(
-    _reference,
-  );
+  int _detailRevision = 0;
+  late Future<ContainerSnapshotInfo> _detail;
   late final StreamSubscription<Map<String, ContainerActivity>>
   _activitySubscription;
   ContainerActivity? _activity;
+  late TabController _tabController;
+  bool _managedTabs = false;
+
+  int _tabCount(bool managed) => managed ? 4 : 5;
+
+  Future<ContainerSnapshotInfo> _fetchDetail() {
+    final revision = ++_detailRevision;
+    final ref = _reference;
+    return widget.service.inspect(ref).then((info) {
+      if (mounted &&
+          revision == _detailRevision &&
+          info.kubernetesManaged != _managedTabs) {
+        _rebuildTabController(
+          info.kubernetesManaged,
+          targetIndex: _tabController.index,
+        );
+      }
+      return info;
+    });
+  }
+
+  void _reloadDetail() {
+    setState(() {
+      _detail = _fetchDetail();
+    });
+  }
+
+  void _rebuildTabController(bool managed, {int? targetIndex}) {
+    final count = _tabCount(managed);
+    final nextIndex = (targetIndex ?? 0).clamp(0, count - 1);
+    _tabController.dispose();
+    _managedTabs = managed;
+    _tabController = TabController(
+      length: count,
+      vsync: this,
+      initialIndex: nextIndex,
+    );
+  }
 
   @override
   void initState() {
     super.initState();
+    _managedTabs = widget.snapshot?.kubernetesManaged ?? false;
+    _tabController = TabController(
+      length: _tabCount(_managedTabs),
+      vsync: this,
+      initialIndex: widget.initialTab.clamp(0, _tabCount(_managedTabs) - 1),
+    );
+    _detail = _fetchDetail();
     _activity = widget.service.currentActivities[widget.containerId];
     _activitySubscription = widget.service.activityChanges.listen((activities) {
       final next = activities[widget.containerId];
@@ -67,13 +123,50 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
       setState(() => _activity = next);
     });
     // 进入详情即把该容器设为前台 stats 采样目标（task-40 接缝）。
+    _activeStatsToken = _statsToken;
     widget.service.setStatsTarget(_reference);
+  }
+
+  @override
+  void didUpdateWidget(covariant ContainerDetailView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldRef = oldWidget.dockerId ?? oldWidget.containerId;
+    if (oldRef != _reference) {
+      _activeStatsToken = _statsToken;
+      widget.service.setStatsTarget(_reference);
+    }
+    final managed = widget.snapshot?.kubernetesManaged ?? _managedTabs;
+    if (managed != _managedTabs) {
+      _rebuildTabController(
+        managed,
+        targetIndex: widget.tabRequest != oldWidget.tabRequest
+            ? widget.initialTab
+            : _tabController.index,
+      );
+    } else if (widget.tabRequest != oldWidget.tabRequest ||
+        widget.initialTab != oldWidget.initialTab) {
+      _tabController.animateTo(
+        widget.initialTab.clamp(0, _tabCount(_managedTabs) - 1),
+      );
+    }
+    final stateChanged =
+        widget.snapshot?.state != oldWidget.snapshot?.state ||
+        widget.snapshot?.startedAt != oldWidget.snapshot?.startedAt ||
+        widget.snapshot?.failure != oldWidget.snapshot?.failure ||
+        oldRef != _reference;
+    if (stateChanged) {
+      _detail = _fetchDetail();
+    }
   }
 
   @override
   void dispose() {
     unawaited(_activitySubscription.cancel());
-    widget.service.setStatsTarget(null);
+    _tabController.dispose();
+    if (identical(_activeStatsToken, _statsToken)) {
+      _activeStatsToken = null;
+      widget.service.setStatsTarget(null);
+    }
     super.dispose();
   }
 
@@ -90,6 +183,7 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
           dockerId: widget.dockerId,
         );
       }
+      if (mounted) _reloadDetail();
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -108,123 +202,126 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
         final running = info?.state == ContainerState.running;
         final activity = _activity;
         final busy = activity != null || info?.state == ContainerState.stopping;
-        final managed = info?.kubernetesManaged ?? false;
+        final managed = _managedTabs;
         final tabHeight = MediaQuery.textScalerOf(context).scale(13) + 15;
         final tabs = [
-          for (final title in ['概览', '统计', '日志', if (!managed) '终端'])
+          for (final title in ['概览', '统计', '日志', if (!managed) '终端', 'Inspect'])
             Tab(text: title, height: tabHeight),
         ];
-        return DefaultTabController(
-          length: tabs.length,
-          initialIndex: widget.initialTab.clamp(0, tabs.length - 1),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-                child: Row(
-                  children: [
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: Row(
+                children: [
+                  if (widget.showBack)
                     IconButton(
                       onPressed: widget.onBack,
                       tooltip: '返回容器列表',
                       icon: const Icon(Icons.chevron_left, size: 20),
                     ),
-                    if (info != null) ...[
-                      ContainerStateDot(state: info.state),
-                      const SizedBox(width: 8),
-                    ],
-                    Expanded(
-                      child: Tooltip(
-                        message: widget.containerId,
-                        child: Text(
-                          widget.containerId,
-                          style: theme.textTheme.titleMedium,
-                          overflow: TextOverflow.ellipsis,
-                        ),
+                  if (info != null) ...[
+                    ContainerStateDot(state: info.state),
+                    const SizedBox(width: 8),
+                  ],
+                  Expanded(
+                    child: Tooltip(
+                      message: widget.containerId,
+                      child: Text(
+                        widget.containerId,
+                        style: theme.textTheme.titleMedium,
+                        overflow: TextOverflow.ellipsis,
                       ),
                     ),
-                    if (info != null && !managed) ...[
-                      const SizedBox(width: 8),
-                      IconButton.filledTonal(
-                        key: const Key('container-detail-toggle'),
-                        tooltip: activity?.label ?? (running ? '停止容器' : '启动容器'),
-                        onPressed: busy ? null : () => _toggle(info),
-                        icon: busy
-                            ? const GcmInlineSpinner()
-                            : Icon(
-                                running
-                                    ? Icons.stop_outlined
-                                    : Icons.play_arrow_outlined,
-                                size: 18,
-                              ),
-                      ),
-                    ],
+                  ),
+                  IconButton(
+                    tooltip: '刷新详情',
+                    onPressed: _reloadDetail,
+                    icon: const Icon(Icons.refresh, size: 18),
+                  ),
+                  if (info != null && !managed) ...[
+                    const SizedBox(width: 4),
+                    IconButton.filledTonal(
+                      key: const Key('container-detail-toggle'),
+                      tooltip: activity?.label ?? (running ? '停止容器' : '启动容器'),
+                      onPressed: busy ? null : () => _toggle(info),
+                      icon: busy
+                          ? const GcmInlineSpinner()
+                          : Icon(
+                              running
+                                  ? Icons.stop_outlined
+                                  : Icons.play_arrow_outlined,
+                              size: 18,
+                            ),
+                    ),
                   ],
-                ),
+                ],
               ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 300),
-                    child: Material(
-                      color: theme.colorScheme.surfaceContainerLow,
-                      borderRadius: BorderRadius.circular(8),
-                      child: TabBar(
-                        isScrollable: true,
-                        tabAlignment: TabAlignment.center,
-                        labelPadding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                        ),
-                        dividerHeight: 0,
-                        padding: const EdgeInsets.all(2),
-                        indicatorSize: TabBarIndicatorSize.tab,
-                        indicator: BoxDecoration(
-                          color: theme.colorScheme.primary,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        labelStyle: theme.textTheme.bodyMedium,
-                        labelColor: theme.colorScheme.onPrimary,
-                        tabs: tabs,
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 360),
+                  child: Material(
+                    color: theme.colorScheme.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(8),
+                    child: TabBar(
+                      controller: _tabController,
+                      isScrollable: true,
+                      tabAlignment: TabAlignment.center,
+                      labelPadding: const EdgeInsets.symmetric(horizontal: 11),
+                      dividerHeight: 0,
+                      padding: const EdgeInsets.all(2),
+                      indicatorSize: TabBarIndicatorSize.tab,
+                      indicator: BoxDecoration(
+                        color: theme.colorScheme.primary,
+                        borderRadius: BorderRadius.circular(6),
                       ),
+                      labelStyle: theme.textTheme.bodyMedium,
+                      labelColor: theme.colorScheme.onPrimary,
+                      tabs: tabs,
                     ),
                   ),
                 ),
               ),
-              Expanded(
-                child: TabBarView(
-                  physics: const NeverScrollableScrollPhysics(),
-                  children: [
-                    _OverviewTab(
-                      detail: _detail,
-                      registeredDirectory: widget.registeredDirectory,
-                      ownershipUnknown: widget.ownershipUnknown,
-                      onOpenKubernetes: widget.onOpenKubernetes,
-                      onOpenProtection: widget.onOpenProtection,
-                    ),
-                    ListView(
-                      padding: const EdgeInsets.all(16),
-                      children: [
-                        _StatsChartsCard(
-                          service: widget.service,
-                          containerId: _reference,
-                        ),
-                      ],
-                    ),
-                    ContainerLogTab(
-                      service: widget.service,
-                      containerId: _reference,
-                    ),
-                    if (!managed)
-                      _ContainerTerminalTab(
+            ),
+            Expanded(
+              child: TabBarView(
+                controller: _tabController,
+                physics: const NeverScrollableScrollPhysics(),
+                children: [
+                  _OverviewTab(
+                    detail: _detail,
+                    registeredDirectory: widget.registeredDirectory,
+                    ownershipUnknown: widget.ownershipUnknown,
+                    onOpenKubernetes: widget.onOpenKubernetes,
+                    onOpenProtection: widget.onOpenProtection,
+                  ),
+                  ListView(
+                    padding: const EdgeInsets.all(16),
+                    children: [
+                      _StatsChartsCard(
                         service: widget.service,
                         containerId: _reference,
                       ),
-                  ],
-                ),
+                    ],
+                  ),
+                  ContainerLogTab(
+                    service: widget.service,
+                    containerId: _reference,
+                  ),
+                  if (!managed)
+                    _ContainerTerminalTab(
+                      service: widget.service,
+                      containerId: _reference,
+                    ),
+                  _InspectJsonTab(detail: _detail),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         );
       },
     );
@@ -305,6 +402,7 @@ class _OverviewTab extends StatelessWidget {
             ],
             _ImageCard(info: info),
             _ProcessCard(info: info),
+            _MountsCard(info: info),
             _NetworkCard(info: info),
             _LabelsCard(info: info),
             _EnvironmentCard(info: info),
@@ -509,11 +607,64 @@ class _ProcessCard extends StatelessWidget {
   }
 }
 
+/// Mounts 卡：展示 rawConfiguration['mounts']。
+class _MountsCard extends StatelessWidget {
+  const _MountsCard({required this.info});
+
+  final ContainerSnapshotInfo info;
+
+  @override
+  Widget build(BuildContext context) {
+    final raw = info.rawConfiguration['mounts'];
+    final mounts = raw is List ? raw.whereType<Map>().toList() : const <Map>[];
+    return _DetailSection(
+      title: '挂载',
+      child: mounts.isEmpty
+          ? Text(
+              '—',
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: GcmColors.textSecondary(context)),
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [for (final mount in mounts) _mountRow(context, mount)],
+            ),
+    );
+  }
+
+  Widget _mountRow(BuildContext context, Map<dynamic, dynamic> mount) {
+    final type = '${mount['type'] ?? mount['Type'] ?? 'bind'}';
+    final source =
+        '${mount['source'] ?? mount['Source'] ?? mount['Name'] ?? ''}';
+    final target =
+        '${mount['destination'] ?? mount['Destination'] ?? mount['target'] ?? ''}';
+    final readOnly = mount['readOnly'] == true || mount['RW'] == false;
+    final access = readOnly ? 'ro' : 'rw';
+    final value = source.isEmpty
+        ? '$target ($access)'
+        : '$source → $target ($access)';
+    return _KvRow(type, value, valueWidget: CopyValue(value: value));
+  }
+}
+
 /// Network 卡：网络附件 + 端口映射。
 class _NetworkCard extends StatelessWidget {
   const _NetworkCard({required this.info});
 
   final ContainerSnapshotInfo info;
+
+  Future<void> _openPort(BuildContext context, int port) async {
+    final url = 'http://127.0.0.1:$port';
+    if (!Platform.isMacOS) return;
+    try {
+      await Process.run('open', [url]);
+    } catch (error) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('无法打开 $url：$error')));
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -530,19 +681,30 @@ class _NetworkCard extends StatelessWidget {
               if (network.gateway.isNotEmpty)
                 _KvRow('网关', network.gateway, mono: true),
             ],
-          _KvRow(
-            '端口映射',
-            info.publishedPorts.isEmpty
-                ? '—'
-                : info.publishedPorts
-                      .map(
-                        (p) =>
-                            '${p.hostAddress}:${p.hostPort}→'
-                            '${p.containerPort}/${p.proto}',
-                      )
-                      .join('\n'),
-            mono: true,
-          ),
+          if (info.publishedPorts.isEmpty)
+            _KvRow('端口映射', '—', mono: true)
+          else
+            for (final port in info.publishedPorts)
+              _KvRow(
+                '端口',
+                '${port.hostAddress}:${port.hostPort}→${port.containerPort}/${port.proto}',
+                valueWidget: Row(
+                  children: [
+                    Expanded(
+                      child: CopyValue(
+                        value:
+                            '${port.hostAddress}:${port.hostPort}→${port.containerPort}/${port.proto}',
+                      ),
+                    ),
+                    if (port.hostPort > 0 && port.proto.toLowerCase() == 'tcp')
+                      IconButton(
+                        tooltip: '打开 http://127.0.0.1:${port.hostPort}',
+                        icon: const Icon(Icons.open_in_new, size: 16),
+                        onPressed: () => _openPort(context, port.hostPort),
+                      ),
+                  ],
+                ),
+              ),
         ],
       ),
     );
@@ -606,9 +768,14 @@ class _EnvironmentCard extends StatelessWidget {
   }
 }
 
-/// 单条环境变量：KEY=VALUE 拆分，VALUE 用 MaskedValue 打码。
+/// 单条环境变量：KEY=VALUE 拆分，仅对敏感键名用 MaskedValue 打码。
 class _EnvRow extends StatelessWidget {
   const _EnvRow({required this.entry});
+
+  static final RegExp _secretKeyPattern = RegExp(
+    r'(SECRET|TOKEN|PASSWORD|PASS|KEY|AUTH|CREDENTIAL|PRIVATE|DSN|COOKIE)',
+    caseSensitive: false,
+  );
 
   final String entry;
 
@@ -617,7 +784,14 @@ class _EnvRow extends StatelessWidget {
     final separator = entry.indexOf('=');
     final key = separator < 0 ? entry : entry.substring(0, separator);
     final value = separator < 0 ? '' : entry.substring(separator + 1);
-    return _KvRow(key, value, valueWidget: MaskedValue(value: value));
+    final isSecret = _secretKeyPattern.hasMatch(key);
+    return _KvRow(
+      key,
+      value,
+      valueWidget: isSecret
+          ? MaskedValue(value: value)
+          : CopyValue(value: value),
+    );
   }
 }
 
@@ -693,7 +867,7 @@ class _StatsChartsCardState extends State<_StatsChartsCard> {
                             ? '—'
                             : '${latest!.cpuPercent!.toStringAsFixed(1)}%',
                         spots: _spots(visible, (s) => s.cpuPercent),
-                        color: GcmColors.stateRunning,
+                        color: GcmColors.stateColorOf(context, 'running'),
                         cutoff: cutoff,
                         end: now,
                       ),
@@ -729,7 +903,7 @@ class _StatsChartsCardState extends State<_StatsChartsCard> {
                           visible,
                           (s) => s.networkRxBytes?.toDouble(),
                         ),
-                        color: GcmColors.stateTransition,
+                        color: GcmColors.stateColorOf(context, 'starting'),
                         cutoff: cutoff,
                         end: now,
                       ),
@@ -1173,6 +1347,82 @@ List<String> _parseArgv(String input) {
   return List<String>.unmodifiable(arguments);
 }
 
+enum _LogEntryKind { data, error, eof }
+
+class _LogEntry {
+  const _LogEntry({
+    required this.source,
+    required this.text,
+    required this.kind,
+    this.timestamp,
+  });
+
+  final String source;
+  final String text;
+  final _LogEntryKind kind;
+  final String? timestamp;
+}
+
+class _InspectJsonTab extends StatelessWidget {
+  const _InspectJsonTab({required this.detail});
+
+  final Future<ContainerSnapshotInfo> detail;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<ContainerSnapshotInfo>(
+      future: detail,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Center(child: Text('Inspect 加载失败：${snapshot.error}'));
+        }
+        final info = snapshot.data;
+        if (info == null) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        const encoder = JsonEncoder.withIndent('  ');
+        final formatted = encoder.convert(info.rawConfiguration);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 8, 24, 4),
+              child: Row(
+                children: [
+                  Text(
+                    'Inspect JSON',
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: GcmColors.textSecondary(context)),
+                  ),
+                  const Spacer(),
+                  TextButton.icon(
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: formatted));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('已复制 Inspect JSON')),
+                      );
+                    },
+                    icon: const Icon(Icons.copy_all, size: 16),
+                    label: const Text('复制'),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: SelectionArea(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(24, 4, 24, 16),
+                  child: Text(formatted, style: monoTextStyle(context)),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
 /// 日志标签页：stdio/boot 双源实时滚动；上滚暂停跟随，回到底部恢复。
 class ContainerLogTab extends StatefulWidget {
   const ContainerLogTab({
@@ -1191,12 +1441,24 @@ class ContainerLogTab extends StatefulWidget {
 class _ContainerLogTabState extends State<ContainerLogTab>
     with AutomaticKeepAliveClientMixin {
   static const int _maxLogLines = 5000;
+  static const Duration _batchInterval = Duration(milliseconds: 100);
+  static final RegExp _isoTimestampPrefix = RegExp(
+    r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\s+(.*)$',
+  );
 
-  final List<Widget> _lines = [];
+  final ListQueue<_LogEntry> _entries = ListQueue<_LogEntry>();
+  final List<_LogEntry> _pending = [];
   final ScrollController _scroll = ScrollController();
+  final TextEditingController _searchController = TextEditingController();
   StreamSubscription<ContainerLogEvent>? _sub;
+  Timer? _batchTimer;
   bool _follow = true;
   bool _ended = false;
+  bool _programmaticScroll = false;
+  String _streamFilter = 'all';
+  bool _showTimestamps = false;
+  bool _wrapLines = true;
+  String _searchQuery = '';
 
   @override
   bool get wantKeepAlive => true;
@@ -1209,42 +1471,66 @@ class _ContainerLogTabState extends State<ContainerLogTab>
 
   @override
   void dispose() {
+    _batchTimer?.cancel();
     _sub?.cancel();
     _scroll.dispose();
+    _searchController.dispose();
     super.dispose();
   }
 
   void _onEvent(ContainerLogEvent event) {
     if (!mounted) return;
-    setState(() {
-      switch (event.kind) {
-        case 'data':
+    switch (event.kind) {
+      case 'data':
+        for (final rawLine in event.text.split('\n')) {
+          if (rawLine.isEmpty) continue;
+          final match = _isoTimestampPrefix.firstMatch(rawLine);
+          final timestamp = match?.group(1);
+          final body = match?.group(2) ?? rawLine;
           final prefix = event.source == 'boot' ? '[boot] ' : '';
-          for (final line in event.text.split('\n')) {
-            if (line.isEmpty) continue;
-            _lines.add(Text('$prefix$line', style: monoTextStyle(context)));
-          }
-        case 'error':
-          _lines.add(
-            Text(
-              '日志流错误：${event.message}',
-              style: monoTextStyle(context)
-                  ?.copyWith(color: Theme.of(context).colorScheme.error),
+          _pending.add(
+            _LogEntry(
+              source: event.source,
+              text: '$prefix$body',
+              kind: _LogEntryKind.data,
+              timestamp: timestamp,
             ),
           );
-        case 'eof':
-          _ended = true;
-          _lines.add(
-            Text(
-              '— 日志流已结束 —',
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: Theme.of(context).colorScheme.outline),
-            ),
-          );
+        }
+      case 'error':
+        _pending.add(
+          _LogEntry(
+            source: event.source,
+            text: '日志流错误：${event.message}',
+            kind: _LogEntryKind.error,
+          ),
+        );
+      case 'eof':
+        _ended = true;
+        _pending.add(
+          const _LogEntry(
+            source: 'system',
+            text: '— 日志流已结束 —',
+            kind: _LogEntryKind.eof,
+          ),
+        );
+    }
+    if (_pending.isNotEmpty &&
+        (_batchTimer == null || !_batchTimer!.isActive)) {
+      _batchTimer = Timer(_batchInterval, _flushPending);
+    }
+  }
+
+  void _flushPending() {
+    if (!mounted || _pending.isEmpty) return;
+    setState(() {
+      for (final entry in _pending) {
+        _entries.addLast(entry);
+        while (_entries.length > _maxLogLines) {
+          _entries.removeFirst();
+        }
       }
-      if (_lines.length > _maxLogLines) {
-        _lines.removeRange(0, _lines.length - _maxLogLines);
-      }
+      _pending.clear();
     });
     if (_follow) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToLatest());
@@ -1253,21 +1539,25 @@ class _ContainerLogTabState extends State<ContainerLogTab>
 
   void _scrollToLatest() {
     if (!mounted || !_scroll.hasClients) return;
+    _programmaticScroll = true;
     unawaited(
-      _scroll.animateTo(
-        _scroll.position.maxScrollExtent,
-        duration: GcmMotion.scrollFollowDuration,
-        curve: GcmMotion.scrollFollowCurve,
-      ),
+      _scroll
+          .animateTo(
+            _scroll.position.maxScrollExtent,
+            duration: GcmMotion.scrollFollowDuration,
+            curve: GcmMotion.scrollFollowCurve,
+          )
+          .whenComplete(() {
+            _programmaticScroll = false;
+          }),
     );
   }
 
   bool _onScroll(ScrollNotification notification) {
-    if (notification is ScrollUpdateNotification &&
-        notification.dragDetails != null) {
+    if (!_programmaticScroll && notification is ScrollUpdateNotification) {
       final atBottom =
           notification.metrics.pixels >=
-          notification.metrics.maxScrollExtent - 40;
+          notification.metrics.maxScrollExtent - 24;
       if (_follow != atBottom) {
         setState(() => _follow = atBottom);
       }
@@ -1275,20 +1565,214 @@ class _ContainerLogTabState extends State<ContainerLogTab>
     return false;
   }
 
+  List<_LogEntry> _filteredEntries() {
+    final query = _searchQuery.toLowerCase();
+    return _entries
+        .where((entry) {
+          if (_streamFilter == 'stdout' && entry.source == 'stderr') {
+            return false;
+          }
+          if (_streamFilter == 'stderr' && entry.source != 'stderr') {
+            return false;
+          }
+          if (query.isNotEmpty) {
+            final line = _displayLine(entry).toLowerCase();
+            if (!line.contains(query)) return false;
+          }
+          return true;
+        })
+        .toList(growable: false);
+  }
+
+  String _displayLine(_LogEntry entry) {
+    if (_showTimestamps && entry.timestamp != null) {
+      return '${entry.timestamp} ${entry.text}';
+    }
+    return entry.text;
+  }
+
+  int _countMatches(List<_LogEntry> entries) {
+    final query = _searchQuery.toLowerCase();
+    if (query.isEmpty) return 0;
+    var count = 0;
+    for (final entry in entries) {
+      final text = _displayLine(entry).toLowerCase();
+      var start = 0;
+      while (true) {
+        final idx = text.indexOf(query, start);
+        if (idx < 0) break;
+        count++;
+        start = idx + query.length;
+      }
+    }
+    return count;
+  }
+
+  Widget _buildLogLine(
+    BuildContext context,
+    _LogEntry entry,
+    TextStyle? baseStyle,
+    Color highlightBg,
+  ) {
+    final theme = Theme.of(context);
+    final line = _displayLine(entry);
+    final style = switch (entry.kind) {
+      _LogEntryKind.error => baseStyle?.copyWith(
+        color: theme.colorScheme.error,
+      ),
+      _LogEntryKind.eof => theme.textTheme.bodySmall?.copyWith(
+        color: theme.colorScheme.outline,
+      ),
+      _LogEntryKind.data when entry.source == 'stderr' => baseStyle?.copyWith(
+        color: theme.colorScheme.error,
+      ),
+      _LogEntryKind.data => baseStyle,
+    };
+    if (_searchQuery.isEmpty || entry.kind == _LogEntryKind.eof) {
+      return Text(
+        line,
+        style: style,
+        softWrap: _wrapLines,
+        overflow: _wrapLines ? TextOverflow.clip : TextOverflow.visible,
+      );
+    }
+    final query = _searchQuery.toLowerCase();
+    final lower = line.toLowerCase();
+    final spans = <InlineSpan>[];
+    var cursor = 0;
+    while (true) {
+      final idx = lower.indexOf(query, cursor);
+      if (idx < 0) {
+        if (cursor < line.length) {
+          spans.add(TextSpan(text: line.substring(cursor)));
+        }
+        break;
+      }
+      if (idx > cursor) {
+        spans.add(TextSpan(text: line.substring(cursor, idx)));
+      }
+      spans.add(
+        TextSpan(
+          text: line.substring(idx, idx + query.length),
+          style: TextStyle(backgroundColor: highlightBg),
+        ),
+      );
+      cursor = idx + query.length;
+    }
+    return Text.rich(
+      TextSpan(style: style, children: spans),
+      softWrap: _wrapLines,
+      overflow: _wrapLines ? TextOverflow.clip : TextOverflow.visible,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
     final theme = Theme.of(context);
+    final visible = _filteredEntries();
+    final matchCount = _countMatches(visible);
+    final baseStyle = monoTextStyle(context);
+    final highlightBg = theme.colorScheme.tertiaryContainer;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 4),
-          child: Text(
-            'Docker 日志 · 实时滚动${_ended ? ' · 已结束' : ''}',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: GcmColors.textSecondary(context),
-            ),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                'Docker 日志 · 实时滚动${_ended ? ' · 已结束' : ''}',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: GcmColors.textSecondary(context),
+                ),
+              ),
+              SizedBox(
+                width: 180,
+                child: TextField(
+                  controller: _searchController,
+                  decoration: InputDecoration(
+                    hintText: '搜索日志',
+                    isDense: true,
+                    prefixIcon: const Icon(Icons.search, size: 16),
+                    suffixIcon: _searchQuery.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: '清空搜索',
+                            icon: const Icon(Icons.close, size: 14),
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() => _searchQuery = '');
+                            },
+                          ),
+                    border: const OutlineInputBorder(),
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
+                  ),
+                  style: theme.textTheme.bodySmall,
+                  onChanged: (value) =>
+                      setState(() => _searchQuery = value.trim()),
+                ),
+              ),
+              if (_searchQuery.isNotEmpty)
+                Text(
+                  '$matchCount 处匹配',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: GcmColors.textSecondary(context),
+                  ),
+                ),
+              for (final option in const [
+                ('all', '全部'),
+                ('stdout', 'stdout'),
+                ('stderr', 'stderr'),
+              ])
+                ChoiceChip(
+                  label: Text(option.$2),
+                  selected: _streamFilter == option.$1,
+                  onSelected: (_) => setState(() => _streamFilter = option.$1),
+                  visualDensity: VisualDensity.compact,
+                ),
+              FilterChip(
+                label: const Text('时间戳'),
+                selected: _showTimestamps,
+                onSelected: (v) => setState(() => _showTimestamps = v),
+                visualDensity: VisualDensity.compact,
+              ),
+              FilterChip(
+                label: const Text('自动换行'),
+                selected: _wrapLines,
+                onSelected: (v) => setState(() => _wrapLines = v),
+                visualDensity: VisualDensity.compact,
+              ),
+              IconButton(
+                tooltip: '复制全部',
+                icon: const Icon(Icons.copy_all, size: 16),
+                onPressed: visible.isEmpty
+                    ? null
+                    : () {
+                        final text = visible.map(_displayLine).join('\n');
+                        Clipboard.setData(ClipboardData(text: text));
+                        ScaffoldMessenger.of(
+                          context,
+                        ).showSnackBar(const SnackBar(content: Text('已复制日志')));
+                      },
+              ),
+              IconButton(
+                tooltip: '清空',
+                icon: const Icon(Icons.delete_sweep_outlined, size: 16),
+                onPressed: _entries.isEmpty
+                    ? null
+                    : () => setState(() {
+                        _entries.clear();
+                        _pending.clear();
+                      }),
+              ),
+            ],
           ),
         ),
         Expanded(
@@ -1296,17 +1780,25 @@ class _ContainerLogTabState extends State<ContainerLogTab>
             children: [
               NotificationListener<ScrollNotification>(
                 onNotification: _onScroll,
-                child: _lines.isEmpty
+                child: visible.isEmpty
                     ? Center(
                         child: Text(
-                          '等待日志输出…',
+                          _entries.isEmpty ? '等待日志输出…' : '没有匹配的日志',
                           style: theme.textTheme.bodySmall,
                         ),
                       )
-                    : ListView(
-                        controller: _scroll,
-                        padding: const EdgeInsets.fromLTRB(24, 4, 24, 16),
-                        children: _lines,
+                    : SelectionArea(
+                        child: ListView.builder(
+                          controller: _scroll,
+                          padding: const EdgeInsets.fromLTRB(24, 4, 24, 16),
+                          itemCount: visible.length,
+                          itemBuilder: (context, index) => _buildLogLine(
+                            context,
+                            visible[index],
+                            baseStyle,
+                            highlightBg,
+                          ),
+                        ),
                       ),
               ),
               if (!_follow)
@@ -1319,7 +1811,7 @@ class _ContainerLogTabState extends State<ContainerLogTab>
                       _scrollToLatest();
                     },
                     icon: const Icon(Icons.arrow_downward, size: 16),
-                    label: const Text('回到底部并跟随'),
+                    label: const Text('回到底部'),
                   ),
                 ),
             ],

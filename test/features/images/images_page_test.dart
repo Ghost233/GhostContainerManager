@@ -98,7 +98,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('镜像标签'));
       await tester.pumpAndSettle();
-      expect(find.text('demo:two'), findsOneWidget);
+      expect(find.widgetWithText(CopyValue, 'demo:two'), findsOneWidget);
     });
 
     testWidgets('展示镜像行、悬空标记与计数', (tester) async {
@@ -196,9 +196,8 @@ void main() {
       expect(find.text('com.ghost233.project'), findsOneWidget);
       expect(find.text('demo'), findsOneWidget);
 
-      await tester.tap(find.text('返回镜像列表'));
-      await tester.pumpAndSettle();
-      expect(find.text('共 1 个镜像（悬空 0）'), findsOneWidget);
+      // 宽屏（1200x900 >= 720）隐藏返回按钮。
+      expect(find.text('返回镜像列表'), findsNothing);
     });
   });
 

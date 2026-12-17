@@ -110,7 +110,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(SectionCard), findsOneWidget);
     // 卡片化后标题与「主机路径」CopyValue 均显示来源路径。
-    expect(find.text('/Users/x/site'), findsNWidgets(2));
+    expect(
+      find.descendant(
+        of: find.byType(SectionCard),
+        matching: find.text('/Users/x/site'),
+      ),
+      findsNWidgets(2),
+    );
     // 主机路径、容器 ID、容器内目标路径均可复制。
     expect(find.byType(CopyValue), findsNWidgets(3));
     expect(find.text('只读'), findsOneWidget);
