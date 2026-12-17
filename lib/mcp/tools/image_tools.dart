@@ -59,11 +59,12 @@ void registerImageTools(ToolRegistrar service, ImageService imageService) {
     service,
     'image_inspect',
     callback: (args, extra) => guardToolCall(() async {
-      final inspection = await imageService.inspect(
-        args['reference'] as String,
-      );
+      final reference = args['reference'] as String;
+      final normalized = validateImageReference(reference).reference;
+      final raw = await imageService.inspectImage(reference);
+      final inspection = _inspectionFromRaw(normalized, raw);
       return (
-        data: <String, Object?>{'image': inspection.toJson()},
+        data: <String, Object?>{'image': inspection.toJson(), 'raw': raw},
         summary:
             '镜像 ${inspection.reference}：${inspection.layers} 层，'
             '平台 ${inspection.platforms.join('、')}，'
@@ -97,40 +98,8 @@ void registerImageTools(ToolRegistrar service, ImageService imageService) {
   registerCatalogTool(
     service,
     'image_delete_audit',
-    callback: (args, extra) => guardToolCall(() async {
-      final since = _auditTime(args['since'] as String?);
-      final until = _auditTime(args['until'] as String?);
-      if (since != null && until != null && since.isAfter(until)) {
-        throw const GcmException(
-          GcmErrorCode.invalidArgument,
-          'since 必须早于或等于 until。',
-        );
-      }
-      final page = listPageArguments(args);
-      final result =
-          imageService.deletionAudit?.query(
-            since: since,
-            until: until,
-            project: args['project'] as String?,
-            reference: args['reference'] as String?,
-            imageId: args['imageId'] as String?,
-            result: args['result'] as String?,
-            limit: page.limit,
-            offset: page.offset,
-          ) ??
-          (entries: <Map<String, Object?>>[], total: 0);
-      return (
-        data: <String, Object?>{
-          'entries': result.entries,
-          ...listPageEnvelope(
-            total: result.total,
-            returned: result.entries.length,
-            offset: page.offset,
-          ),
-        },
-        summary: '共 ${result.total} 条镜像删除审计，本页 ${result.entries.length} 条。',
-      );
-    }),
+    callback: (args, extra) =>
+        guardToolCall(() async => _queryDeletionAudit(imageService, args)),
   );
 
   registerCatalogTool(
@@ -252,6 +221,248 @@ void registerImageTools(ToolRegistrar service, ImageService imageService) {
       );
     }),
   );
+
+  registerCatalogTool(
+    service,
+    'image_build',
+    callback: (args, extra) => guardToolCall(() async {
+      extra.signal.throwIfAborted();
+      final timeoutSeconds = args['timeoutSeconds'] as int?;
+      final buildArgs =
+          (args['buildArgs'] as Map?)?.map(
+            (key, value) => MapEntry(key as String, value as String),
+          ) ??
+          const <String, String>{};
+      final result = await imageService.buildImage(
+        contextDir: args['contextDir'] as String,
+        dockerfile: args['dockerfile'] as String?,
+        tag: args['tag'] as String?,
+        buildArgs: buildArgs,
+        target: args['target'] as String?,
+        noCache: args['noCache'] == true,
+        platform: args['platform'] as String?,
+        timeout: timeoutSeconds == null
+            ? null
+            : Duration(seconds: timeoutSeconds),
+      );
+      return (
+        data: result.toJson(),
+        summary:
+            '镜像构建完成${result.tag != null ? '（${result.tag}）' : ''}'
+            '，exit ${result.exitCode}'
+            '${result.truncated ? '，输出已截断' : ''}。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'image_tag',
+    callback: (args, extra) => guardToolCall(() async {
+      final source = args['source'] as String;
+      final target = args['target'] as String;
+      await imageService.tagImage(source, target);
+      final normalizedSource = validateImageReference(source).reference;
+      final normalizedTarget = validateImageReference(target).reference;
+      return (
+        data: <String, Object?>{
+          'source': normalizedSource,
+          'target': normalizedTarget,
+          'tagged': true,
+        },
+        summary: '已将镜像 $normalizedSource 标记为 $normalizedTarget。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'image_push',
+    callback: (args, extra) => guardToolCall(() async {
+      extra.signal.throwIfAborted();
+      final timeoutSeconds = args['timeoutSeconds'] as int?;
+      final result = await imageService.pushImage(
+        args['reference'] as String,
+        timeout: timeoutSeconds == null
+            ? null
+            : Duration(seconds: timeoutSeconds),
+      );
+      return (
+        data: result.toJson(),
+        summary:
+            '镜像 ${result.reference} 推送完成（exit ${result.exitCode}）'
+            '${result.truncated ? '，输出已截断' : ''}。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'image_history',
+    callback: (args, extra) => guardToolCall(() async {
+      final reference = args['reference'] as String;
+      final normalized = validateImageReference(reference).reference;
+      final layers = await imageService.historyImage(reference);
+      return (
+        data: <String, Object?>{
+          'reference': normalized,
+          'layers': layers.map((l) => l.toJson()).toList(growable: false),
+        },
+        summary: '镜像 $normalized 共 ${layers.length} 层构建历史。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'image_prune',
+    callback: (args, extra) => guardToolCall(() async {
+      final ImagePruneResult result;
+      try {
+        result = await imageService.pruneImages(
+          all: args['all'] == true,
+          filters:
+              (args['filters'] as List?)?.cast<String>() ?? const <String>[],
+        );
+      } on ImageDeletionBlocked catch (blocked) {
+        throw _ImagePruneBlockedException(blocked);
+      }
+      return (
+        data: result.toJson(),
+        summary:
+            '镜像清理完成：取消标签 ${result.untagged.length} 项，删除 ${result.deleted.length} 项'
+            '${result.reclaimedBytes != null ? '，回收 ${result.reclaimedBytes} 字节' : ''}。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'image_deletion_audit',
+    callback: (args, extra) => guardToolCall(
+      () async => _queryDeletionAudit(imageService, args, extended: true),
+    ),
+  );
+}
+
+({Map<String, Object?> data, String summary}) _queryDeletionAudit(
+  ImageService imageService,
+  Map<String, Object?> args, {
+  bool extended = false,
+}) {
+  final since = _auditTime(args['since'] as String?);
+  final until = _auditTime(args['until'] as String?);
+  ImageDeletionSource? source;
+  if (extended) {
+    final sourceArg = args['source'] as String?;
+    if (sourceArg != null) {
+      source = ImageDeletionSource.values.asNameMap()[sourceArg];
+      if (source == null) {
+        throw GcmException(
+          GcmErrorCode.invalidArgument,
+          '未知的删除审计来源：$sourceArg。',
+        );
+      }
+    }
+  }
+  final page = listPageArguments(args);
+  final result = imageService.queryDeletionAudit(
+    since: since,
+    until: until,
+    project: args['project'] as String?,
+    reference: args['reference'] as String?,
+    imageId: args['imageId'] as String?,
+    result: args['result'] as String?,
+    source: source,
+    includeEngineId: extended && args['includeEngineId'] == true,
+    limit: page.limit,
+    offset: page.offset,
+  );
+  return (
+    data: <String, Object?>{
+      'entries': result.entries,
+      ...listPageEnvelope(
+        total: result.total,
+        returned: result.entries.length,
+        offset: page.offset,
+      ),
+    },
+    summary: '共 ${result.total} 条镜像删除审计，本页 ${result.entries.length} 条。',
+  );
+}
+
+ImageInspection _inspectionFromRaw(String reference, Map<String, Object?> raw) {
+  final isDockerShape =
+      raw.containsKey('Id') ||
+      raw.containsKey('Config') ||
+      raw.containsKey('RootFS') ||
+      raw.containsKey('Size') ||
+      raw.containsKey('Os') ||
+      raw.containsKey('Architecture');
+  if (!isDockerShape && raw.containsKey('reference')) {
+    return ImageInspection.fromMap(raw);
+  }
+  final config = raw['Config'] is Map
+      ? (raw['Config']! as Map).cast<String, Object?>()
+      : const <String, Object?>{};
+  final rootFs = raw['RootFS'] is Map
+      ? (raw['RootFS']! as Map).cast<String, Object?>()
+      : const <String, Object?>{};
+  final os = raw['Os'] as String?;
+  final arch = raw['Architecture'] as String?;
+  final platforms = <String>[
+    if (os != null && os.isNotEmpty && arch != null && arch.isNotEmpty)
+      '$os/$arch'
+    else if (os != null && os.isNotEmpty)
+      os
+    else if (arch != null && arch.isNotEmpty)
+      arch,
+  ];
+  final exposed = config['ExposedPorts'] is Map
+      ? (config['ExposedPorts']! as Map).keys
+            .map((k) => '$k')
+            .toList(growable: false)
+      : const <String>[];
+  return ImageInspection.fromMap(<String, Object?>{
+    'reference': reference,
+    'digest': raw['Id'] ?? raw['digest'],
+    'sizeBytes': raw['Size'] ?? raw['sizeBytes'],
+    'layers': rootFs['Layers'] is List
+        ? (rootFs['Layers']! as List).length
+        : (raw['layers'] ?? 0),
+    'platforms': platforms.isNotEmpty ? platforms : raw['platforms'],
+    'config': <String, Object?>{
+      'env': config['Env'] ?? const <Object?>[],
+      'entrypoint': config['Entrypoint'] ?? const <Object?>[],
+      'cmd': config['Cmd'] ?? const <Object?>[],
+      'exposedPorts': exposed,
+      'labels': config['Labels'] ?? const <String, Object?>{},
+    },
+  });
+}
+
+class _ImagePruneBlockedException extends GcmException {
+  _ImagePruneBlockedException(ImageDeletionBlocked blocked)
+    : reason = blocked.reason,
+      super(
+        blocked.code,
+        blocked.message,
+        hint: blocked.hint,
+        source: blocked.source,
+        cause: blocked,
+        auditStatus: blocked.auditStatus,
+      );
+
+  final String reason;
+
+  @override
+  Map<String, Object?> toWire() {
+    final wire = super.toWire();
+    (wire['error']! as Map<String, Object?>)['details'] = <String, Object?>{
+      'reason': reason,
+    };
+    return wire;
+  }
 }
 
 DateTime? _auditTime(String? input) {

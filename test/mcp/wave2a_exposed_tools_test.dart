@@ -345,6 +345,14 @@ void main() {
       final text = (status.content.single as TextContent).text;
       expect(text, contains('engine-abc-123'));
 
+      bridge.diskUsageResult = const BridgeCommandResult(
+        exitCode: 0,
+        stdout:
+            '{"Type":"Images","Size":"100MB","Reclaimable":"20MB"}\n'
+            '{"Type":"Local Volumes","Size":"50MB","Reclaimable":"0B"}\n'
+            '{"Type":"Containers","Size":"10MB","Reclaimable":"5MB"}\n',
+        stderr: '',
+      );
       final df = await queryTool('system_df');
       expect(df.isError, isNot(true));
       final dfData = df.structuredContent!;
@@ -354,7 +362,7 @@ void main() {
       expect(dfData['volumesBytes'], isA<int>());
       expect(dfData['totalBytes'], greaterThan(0));
 
-      projectCli.dfResult = const BridgeCommandResult(
+      bridge.diskUsageResult = const BridgeCommandResult(
         exitCode: 1,
         stdout: 'not json',
         stderr: 'boom',

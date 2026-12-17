@@ -428,15 +428,24 @@ final List<ToolCatalogEntry> composeCatalog = <ToolCatalogEntry>[
     domain: 'compose',
     title: 'Compose Down',
     description:
-        '运行 container compose down，停止并移除项目的容器与其创建的网络'
+        '运行 docker compose down，停止并移除项目的容器与其创建的网络'
         '（removeOrphans 可同时删除孤立容器）。file 与 projectName 至少提供一项；'
-        '输出为人类可读文本原样透传。',
+        '输出为人类可读文本原样透传。'
+        '警告：removeVolumes=true（默认 false，且必须提供 file）会传入 --volumes，'
+        '永久删除 Compose 文件声明的命名卷及关联匿名卷数据，无法恢复，调用前须与用户明确确认。',
     inputSchema: const JsonObject(
       properties: <String, JsonSchema>{
-        'file': JsonString(description: 'compose 文件绝对路径（与 projectName 至少一项）'),
+        'file': JsonString(
+          description:
+              'compose 文件绝对路径（与 projectName 至少一项；启用 removeVolumes 时必填）',
+        ),
         'projectName': JsonString(description: '项目名（与 file 至少一项）'),
         'removeOrphans': JsonBoolean(
           description: '删除项目中未声明的孤立容器',
+          defaultValue: false,
+        ),
+        'removeVolumes': JsonBoolean(
+          description: '警告（破坏性）：删除 Compose 文件声明的命名卷及关联匿名卷（--volumes），会永久丢失数据；默认 false，启用时须提供 file',
           defaultValue: false,
         ),
       },
@@ -464,5 +473,232 @@ final List<ToolCatalogEntry> composeCatalog = <ToolCatalogEntry>[
       additionalProperties: false,
     ),
     annotations: readOnlyAnnotations('Detect Compose Plugin'),
+  ),
+  ToolCatalogEntry(
+    name: 'compose_build',
+    domain: 'compose',
+    title: 'Build Compose Services',
+    description:
+        '运行 docker compose build 构建或重建 Compose 服务镜像。'
+        '接受与 compose_up 相同的项目选项（须提供 file 或 files）；可选指定 path 以核对已登记管理目录。'
+        '输出保留尾部，超长时标记 truncated。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        ...composeProjectInputProperties,
+        'path': JsonString(description: '可选已登记的绝对管理目录路径', minLength: 1),
+        'services': JsonArray(
+          description: '可选要构建的 Compose 服务名列表；省略时构建全部含 build 的服务',
+          items: JsonString(minLength: 1),
+          minItems: 1,
+        ),
+        'noCache': JsonBoolean(
+          description: '是否禁用构建缓存（--no-cache）',
+          defaultValue: false,
+        ),
+        'pull': JsonBoolean(
+          description: '构建前是否始终尝试拉取更新的基础镜像（--pull）',
+          defaultValue: false,
+        ),
+        'buildArgs': JsonObject(
+          description: '可选构建参数键值对象（--build-arg KEY=VALUE）',
+          additionalProperties: JsonString(),
+        ),
+        'timeoutSeconds': JsonInteger(
+          description: '可选构建超时秒数（默认 1200 秒）',
+          minimum: 1,
+          maximum: 7200,
+        ),
+      },
+      additionalProperties: false,
+    ),
+    outputSchema: _composeRunOutput(),
+    annotations: catalogAnnotations(
+      'Build Compose Services',
+      idempotent: false,
+    ),
+  ),
+  ToolCatalogEntry(
+    name: 'compose_pull',
+    domain: 'compose',
+    title: 'Pull Compose Services',
+    description:
+        '运行 docker compose pull 拉取 Compose 服务关联镜像。'
+        '须提供 file 或 files；可选指定 path 核对管理目录、services 缩小范围或 policy（missing/always）。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        ...composeProjectInputProperties,
+        'path': JsonString(description: '可选已登记的绝对管理目录路径', minLength: 1),
+        'services': JsonArray(
+          description: '可选要拉取的 Compose 服务名列表',
+          items: JsonString(minLength: 1),
+          minItems: 1,
+        ),
+        'ignorePullFailures': JsonBoolean(
+          description: '是否忽略可拉取失败的镜像（--ignore-pull-failures）',
+          defaultValue: false,
+        ),
+        'policy': JsonString(
+          description: '镜像拉取策略（--policy）',
+          enumValues: ['missing', 'always'],
+        ),
+        'timeoutSeconds': JsonInteger(
+          description: '可选拉取超时秒数（默认 1200 秒）',
+          minimum: 1,
+          maximum: 7200,
+        ),
+      },
+      additionalProperties: false,
+    ),
+    outputSchema: _composeRunOutput(),
+    annotations: catalogAnnotations('Pull Compose Services', idempotent: true),
+  ),
+  ToolCatalogEntry(
+    name: 'compose_restart',
+    domain: 'compose',
+    title: 'Restart Compose Services',
+    description:
+        '运行 docker compose restart 重启 Compose 服务容器（须提供 file 或 files）。'
+        '每次调用都会执行一轮新的重启周期（非幂等）。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        ...composeProjectInputProperties,
+        'path': JsonString(description: '可选已登记的绝对管理目录路径', minLength: 1),
+        'services': JsonArray(
+          description: '可选要重启的 Compose 服务名列表',
+          items: JsonString(minLength: 1),
+          minItems: 1,
+        ),
+        'timeoutSeconds': JsonInteger(
+          description: '停止阶段的优雅等待秒数（--timeout，0..3600）',
+          minimum: 0,
+          maximum: 3600,
+        ),
+        'noDeps': JsonBoolean(
+          description: '不重启关联依赖服务（--no-deps）',
+          defaultValue: false,
+        ),
+      },
+      additionalProperties: false,
+    ),
+    outputSchema: _composeRunOutput(),
+    annotations: catalogAnnotations(
+      'Restart Compose Services',
+      idempotent: false,
+    ),
+  ),
+  ToolCatalogEntry(
+    name: 'compose_ps',
+    domain: 'compose',
+    title: 'List Compose Service Containers',
+    description:
+        '只读运行 docker compose ps --format json 列出指定 Compose 项目的服务容器状态'
+        '（id/name/service/project/image/state/status/health/exitCode/ports）。'
+        '须提供 file 或 files；支持 limit/offset 分页。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        ...composeProjectInputProperties,
+        'path': JsonString(description: '可选已登记的绝对管理目录路径', minLength: 1),
+        'services': JsonArray(
+          description: '可选要查询的 Compose 服务名列表',
+          items: JsonString(minLength: 1),
+          minItems: 1,
+        ),
+        'all': JsonBoolean(
+          description: '是否包含已停止容器（--all，默认 true）',
+          defaultValue: true,
+        ),
+        ...listPageInputProperties,
+      },
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'containers': JsonArray(
+          items: JsonObject(
+            properties: <String, JsonSchema>{
+              'id': JsonString(),
+              'name': JsonString(),
+              'service': JsonString(),
+              'project': JsonString(),
+              'image': JsonString(),
+              'state': JsonString(),
+              'status': JsonString(),
+              'health': JsonString(),
+              'exitCode': JsonInteger(),
+              'ports': JsonArray(
+                items: JsonObject(
+                  properties: <String, JsonSchema>{
+                    'hostAddress': JsonString(),
+                    'hostPort': JsonInteger(),
+                    'containerPort': JsonInteger(),
+                    'proto': JsonString(),
+                  },
+                ),
+              ),
+              'portsText': JsonString(),
+            },
+            required: [
+              'id',
+              'name',
+              'service',
+              'project',
+              'image',
+              'state',
+              'status',
+              'ports',
+            ],
+          ),
+        ),
+        ...listPageOutputProperties,
+      },
+      required: ['containers', ...listPageRequired],
+      additionalProperties: false,
+    ),
+    annotations: readOnlyAnnotations('List Compose Service Containers'),
+  ),
+  ToolCatalogEntry(
+    name: 'compose_task_list',
+    domain: 'compose',
+    title: 'List Compose Tasks',
+    description:
+        '只读列出当前 GCM 实例内存中的后台 compose_run 任务（按最新提交倒序，不发起 Docker CLI 调用）。'
+        '可按 project 筛选，默认包含已完成任务；支持 limit/offset 分页。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'project': JsonString(description: '可选按 Compose 项目名精确筛选', minLength: 1),
+        'includeCompleted': JsonBoolean(
+          description: '是否包含已退出或失败的任务（默认 true）',
+          defaultValue: true,
+        ),
+        ...listPageInputProperties,
+      },
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'tasks': JsonArray(
+          items: JsonObject(
+            properties: <String, JsonSchema>{
+              'taskId': JsonString(),
+              'service': JsonString(),
+              'project': JsonString(),
+              'state': JsonString(),
+              'containerId': JsonString(),
+              'createdAt': JsonString(),
+              'completed': JsonBoolean(),
+              'exitCode': JsonInteger(),
+              'removed': JsonBoolean(),
+              'resourceWarning': JsonString(),
+              'error': JsonObject(),
+            },
+            required: ['taskId', 'service', 'state', 'createdAt', 'completed'],
+          ),
+        ),
+        ...listPageOutputProperties,
+      },
+      required: ['tasks', ...listPageRequired],
+      additionalProperties: false,
+    ),
+    annotations: readOnlyAnnotations('List Compose Tasks'),
   ),
 ];

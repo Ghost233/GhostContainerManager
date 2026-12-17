@@ -53,8 +53,8 @@ void main() {
   });
 
   group('tool catalog', () {
-    test('91 entries across nine domains', () {
-      expect(kToolCatalog, hasLength(91));
+    test('124 entries across nine domains', () {
+      expect(kToolCatalog, hasLength(124));
       expect(kToolCatalog, <ToolCatalogEntry>[
         ...systemCatalog,
         ...containerCatalog,
@@ -66,7 +66,7 @@ void main() {
         ...registryCatalog,
         ...kubernetesCatalog,
       ]);
-      expect(kToolCatalog.map((e) => e.name).toSet(), hasLength(91));
+      expect(kToolCatalog.map((e) => e.name).toSet(), hasLength(124));
       for (final entry in kToolCatalog) {
         expect(identical(catalogEntryByName(entry.name), entry), isTrue);
       }
@@ -82,13 +82,13 @@ void main() {
         'registry',
         'kubernetes',
       ]);
-      expect(byDomain['system'], hasLength(4));
-      expect(byDomain['container'], hasLength(11));
-      expect(byDomain['image'], hasLength(8));
-      expect(byDomain['mount'], hasLength(3));
-      expect(byDomain['network'], hasLength(2));
-      expect(byDomain['compose'], hasLength(13));
-      expect(byDomain['project'], hasLength(24));
+      expect(byDomain['system'], hasLength(8));
+      expect(byDomain['container'], hasLength(18));
+      expect(byDomain['image'], hasLength(14));
+      expect(byDomain['mount'], hasLength(7));
+      expect(byDomain['network'], hasLength(7));
+      expect(byDomain['compose'], hasLength(18));
+      expect(byDomain['project'], hasLength(26));
       expect(byDomain['registry'], hasLength(3));
       expect(byDomain['kubernetes'], hasLength(23));
     });
@@ -144,6 +144,8 @@ void main() {
     test('entry domain matches the tool name prefix', () {
       const explicitDomainExceptions = <String, String>{
         'directory_list': 'project',
+        'directory_register': 'project',
+        'directory_unregister': 'project',
         'resource_protection_list': 'project',
       };
       for (final entry in kToolCatalog) {
@@ -204,6 +206,10 @@ void main() {
         'system_start': true,
         'system_stop': true,
         'system_df': true,
+        'system_info': true,
+        'system_context_list': true,
+        'system_prune': false,
+        'system_builder_prune': false,
         'container_list': true,
         'container_inspect': true,
         'container_logs': true,
@@ -215,6 +221,13 @@ void main() {
         'container_kill': true,
         'container_delete': true,
         'container_exec': false,
+        'container_pause': true,
+        'container_unpause': true,
+        'container_rename': false,
+        'container_cp': false,
+        'container_prune': false,
+        'container_top': true,
+        'container_diff': true,
         'image_list': true,
         'image_inspect': true,
         'image_delete': true,
@@ -223,11 +236,26 @@ void main() {
         'image_save': false,
         'image_load': false,
         'image_archive_checksum': true,
+        'image_build': false,
+        'image_tag': true,
+        'image_push': true,
+        'image_history': true,
+        'image_prune': false,
+        'image_deletion_audit': true,
         'mount_list': true,
         'mount_inspect': true,
         'mount_volume_list': true,
+        'mount_volume_create': false,
+        'mount_volume_inspect': true,
+        'mount_volume_delete': false,
+        'mount_volume_prune': false,
         'network_list': true,
         'network_get': true,
+        'network_create': false,
+        'network_delete': false,
+        'network_connect': false,
+        'network_disconnect': false,
+        'network_prune': false,
         'compose_list': true,
         'compose_events': true,
         'compose_config': true,
@@ -241,6 +269,11 @@ void main() {
         'compose_stop': true,
         'compose_down': true,
         'compose_detect': true,
+        'compose_build': false,
+        'compose_pull': true,
+        'compose_restart': false,
+        'compose_ps': true,
+        'compose_task_list': true,
         'project_list': true,
         'project_get': true,
         'project_init': false,
@@ -262,6 +295,8 @@ void main() {
         'project_restore': true,
         'project_cleanup_preview': true,
         'directory_list': true,
+        'directory_register': true,
+        'directory_unregister': true,
         'resource_protection_list': true,
         'project_image_history': true,
         'project_build_logs': true,
@@ -321,11 +356,18 @@ void main() {
           'system_status',
           'system_start',
           'system_stop',
+          'system_df',
+          'system_info',
+          'system_context_list',
+          'system_prune',
+          'system_builder_prune',
           'container_list',
           'container_exec',
+          'container_pause',
+          'container_diff',
         ]),
       );
-      expect(registry.callbacks, hasLength(14));
+      expect(registry.callbacks, hasLength(26));
       expect(registry.callbacks.containsKey('image_list'), isFalse);
     });
   });
@@ -337,7 +379,7 @@ void main() {
         systemService: SystemService(bridge: bridge),
         containerService: ContainerService(bridge: bridge),
       );
-      expect(registry.tools, hasLength(14));
+      expect(registry.tools, hasLength(26));
       for (final snapshot in registry.tools.values) {
         final entry = catalogEntryByName(snapshot.name);
         expect(entry, isNotNull, reason: snapshot.name);
@@ -476,11 +518,11 @@ void main() {
       return body['result'] as Map<String, dynamic>;
     }
 
-    test('gcm_help 只列出已接线的 14 个工具，未接线域不出现', () async {
+    test('gcm_help 只列出已接线的 26 个工具，未接线域不出现', () async {
       await initialize();
       final result = await callTool('gcm_help', <String, dynamic>{});
       final structured = result['structuredContent'] as Map<String, dynamic>;
-      expect(structured['totalTools'], 14);
+      expect(structured['totalTools'], 26);
       expect((structured['domains'] as Map<String, dynamic>).keys, <String>[
         'system',
         'container',

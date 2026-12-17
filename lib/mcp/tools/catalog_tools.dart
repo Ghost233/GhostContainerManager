@@ -62,13 +62,24 @@ ToolCallbackRegistry buildBusinessToolRegistry({
     systemService,
     containerService: containerService,
     composeService: composeService,
-    projectService: projectService,
   );
   registerContainerTools(registry, containerService);
   final image = imageService;
   if (image != null) registerImageTools(registry, image);
   final mount = mountService;
-  if (mount != null) registerMountTools(registry, mount);
+  if (mount != null) {
+    final project = projectService;
+    registerMountTools(
+      registry,
+      mount,
+      readProtection: project == null
+          ? null
+          : (kind) => project.readResourceProtection(
+              kind,
+              kubernetes: kubernetesService,
+            ),
+    );
+  }
   final network = networkService;
   if (network != null) registerNetworkTools(registry, network);
   final compose = composeService;
