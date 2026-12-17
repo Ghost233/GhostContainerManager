@@ -116,7 +116,30 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       expect(references(), ['recent:latest']);
     } finally {
-      audit.stopMaintenance();
+      audit.dispose();
     }
+  });
+
+  test('reuses single connection with WAL and closes cleanly on dispose', () {
+    final scratch = Directory.systemTemp.createTempSync('gcm-audit-wal-');
+    addTearDown(() => scratch.deleteSync(recursive: true));
+    final file = File('${scratch.path}/audit.sqlite3');
+    final audit = ImageDeletionAudit(file);
+    expect(
+      audit.record(
+        source: ImageDeletionSource.ui,
+        project: 'demo',
+        reference: 'app:v1',
+        imageId: 'sha256:${'b' * 64}',
+        reason: 'eligible',
+        result: ImageDeletionResult.deleted,
+      ),
+      ImageDeletionAuditStatus.recorded,
+    );
+    expect(audit.query(limit: 10, offset: 0).total, 1);
+    audit.close();
+    // Re-opening after close still works.
+    expect(audit.query(limit: 10, offset: 0).total, 1);
+    audit.dispose();
   });
 }

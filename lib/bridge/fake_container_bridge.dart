@@ -185,8 +185,10 @@ class FakeContainerBridge implements ContainerBridge {
   }
 
   @override
-  Stream<BridgeLogEvent> containerLogs(String id) {
-    calls.add('containerLogs:$id');
+  Stream<BridgeLogEvent> containerLogs(String id) => streamLogs(id);
+
+  Stream<BridgeLogEvent> streamLogs(String id, {int? tail = 500}) {
+    calls.add('containerLogs:$id${tail != null ? ':tail=$tail' : ''}');
     final events = logResponses[id] ?? const <BridgeLogEvent>[];
     return Stream.fromIterable(events);
   }

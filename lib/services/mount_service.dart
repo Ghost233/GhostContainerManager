@@ -2,6 +2,8 @@ library;
 
 // ignore_for_file: prefer_initializing_formals
 
+import 'dart:convert';
+
 import '../bridge/container_bridge.dart';
 import 'container_service.dart';
 import 'docker_volume_identity.dart';
@@ -76,11 +78,15 @@ class MountService {
   MountService({
     required ContainerService containerService,
     ContainerBridge? bridge,
+    this.onChanged,
   }) : _containerService = containerService,
        _bridge = bridge;
 
   final ContainerService _containerService;
   final ContainerBridge? _bridge;
+  final void Function()? onChanged;
+
+  static const int _inspectBatchSize = 100;
 
   /// Desktop volume inventory includes volumes with no current mounts.
   Future<List<MountInfo>> listVolumes(List<MountInfo> mounts) async {
@@ -89,14 +95,15 @@ class MountService {
       return mounts.where((row) => row.type == 'volume').toList();
     }
     final engine = await _containerService.readEngineId();
-    final names = await readDockerVolumeNames(bridge.cliRun);
+    final names = (await readDockerVolumeNames(bridge.cliRun)).toList();
     final volumeMounts = {
       for (final mount in mounts)
         if (mount.type == 'volume') mount.name: mount,
     };
+    final inspected = await _inspectDockerVolumes(bridge.cliRun, names);
     final volumes = <MountInfo>[];
     for (final name in names) {
-      final row = await inspectDockerVolume(bridge.cliRun, name);
+      final row = inspected[name]!;
       volumes.add(
         MountInfo(
           name: name,
@@ -109,10 +116,47 @@ class MountService {
       );
     }
     if (engine != await _containerService.readEngineId() ||
-        !names.containsAll(volumeMounts.keys)) {
+        !names.toSet().containsAll(volumeMounts.keys)) {
       throw const GcmException(GcmErrorCode.conflict, 'Docker 卷清单已改变，请刷新。');
     }
     return volumes;
+  }
+
+  static Future<Map<String, Map<String, dynamic>>> _inspectDockerVolumes(
+    Future<BridgeCommandResult> Function(List<String>) run,
+    List<String> names,
+  ) async {
+    if (names.isEmpty) return const {};
+    final byName = <String, Map<String, dynamic>>{};
+    for (var i = 0; i < names.length; i += _inspectBatchSize) {
+      final chunk = names
+          .skip(i)
+          .take(_inspectBatchSize)
+          .toList(growable: false);
+      final result = await run(['volume', 'inspect', ...chunk]);
+      if (!result.ok || result.outputMayBeIncomplete) {
+        throw const FormatException('Docker volume inspect incomplete');
+      }
+      final decoded = jsonDecode(result.stdout);
+      if (decoded is! List || decoded.length != chunk.length) {
+        throw const FormatException('Docker volume inspect shape');
+      }
+      final expected = chunk.toSet();
+      for (final entry in decoded) {
+        if (entry is! Map<String, dynamic>) {
+          throw const FormatException('Docker volume inspect shape');
+        }
+        final name = entry['Name'];
+        if (name is! String || !expected.remove(name)) {
+          throw const FormatException('Docker volume inspect shape');
+        }
+        byName[name] = entry;
+      }
+      if (expected.isNotEmpty) {
+        throw const FormatException('Docker volume inspect shape');
+      }
+    }
+    return byName;
   }
 
   /// All mounts aggregated by source, including stopped containers (mount

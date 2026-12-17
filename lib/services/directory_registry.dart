@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
-import 'dart:isolate';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
@@ -45,7 +44,7 @@ final class _MacFileLock {
         '__error',
       );
 
-  static int acquire(String path, {bool onlyIfIdle = false}) {
+  static int tryAcquire(String path, {bool onlyIfIdle = false}) {
     if (!Platform.isMacOS) {
       throw UnsupportedError('Directory registry locking requires macOS');
     }
@@ -61,10 +60,14 @@ final class _MacFileLock {
       // open's variadic O_CREAT mode argument has a different arm64 ABI.
       final fd = _open(name, 0x01000002);
       if (fd < 0) _throwError('Cannot open lock file', path);
-      if (_flock(fd, onlyIfIdle ? 6 : 2) != 0) {
+      while (_flock(fd, 6) != 0) {
         final error = _errno().value;
+        if (error == 4) continue; // EINTR
         _close(fd);
-        if (onlyIfIdle && error == 35) throw _composeBusy();
+        if (error == 35) {
+          if (onlyIfIdle) throw _composeBusy();
+          return -1;
+        }
         throw FileSystemException(
           'Cannot acquire lock',
           path,
@@ -352,6 +355,30 @@ class _RegistryData {
   final List<KubernetesServiceOwnership> kubernetesServices;
   int imageHistoryRevision;
 
+  _RegistryData clone() => _RegistryData(
+    {for (final e in entries.entries) e.key: List<String>.from(e.value)},
+    Map<String, CreationIntent>.from(intents),
+    Map<String, RetainedContainer>.from(retained),
+    {
+      for (final e in kubernetes.entries)
+        e.key: Map<String, String>.from(e.value),
+    },
+    Map<String, KubernetesTestRun>.from(testRuns),
+    Map<String, JointTestGroup>.from(jointTests),
+    {
+      for (final e in publicNamespaces.entries)
+        e.key: Map<String, String>.from(e.value),
+    },
+    Map<String, String>.from(directoryIdentities),
+    Map<String, _StoredCleanupPolicy>.from(cleanupPolicies),
+    Map<String, RetainedCleanupRecord>.from(retainedCleanup),
+    composeSources: Map<String, ComposeProjectInput>.from(composeSources),
+    kubernetesServices: List<KubernetesServiceOwnership>.from(
+      kubernetesServices,
+    ),
+    imageHistoryRevision: imageHistoryRevision,
+  );
+
   int get _version {
     if (publicNamespaces.isNotEmpty) return 6;
     if (jointTests.isNotEmpty) return 5;
@@ -457,6 +484,13 @@ class DirectoryRegistry {
 
   final File storage;
   static final Map<String, Future<void>> _locks = {};
+  static const Duration _identityCacheTtl = Duration(seconds: 2);
+
+  _RegistryData? _cachedData;
+  DateTime? _cachedModified;
+  int? _cachedSize;
+  final Map<String, ({String? identity, DateTime expiresAt})> _identityCache =
+      {};
 
   Future<String> canonicalPath(String path) async {
     if (!path.startsWith('/') || path.contains('\x00')) {
@@ -473,22 +507,42 @@ class DirectoryRegistry {
 
   /// Evidence of a directory lifetime, independent of mutable directory times.
   Future<String?> directoryIdentity(String canonical) async {
+    final now = DateTime.now();
+    final cached = _identityCache[canonical];
+    if (cached != null && now.isBefore(cached.expiresAt)) {
+      if (Directory(canonical).existsSync()) {
+        return cached.identity;
+      }
+      _identityCache.remove(canonical);
+      return null;
+    }
     try {
-      if (await canonicalPath(canonical) != canonical) return null;
+      if (await canonicalPath(canonical) != canonical) {
+        _identityCache.remove(canonical);
+        return null;
+      }
       final result = await Process.run('/usr/bin/stat', [
         '-f',
         '%d:%i:%.9FB',
         canonical,
       ]);
-      final identity = (result.stdout as String).trim();
-      return result.exitCode == 0 && _identityPattern.hasMatch(identity)
-          ? identity
+      final raw = (result.stdout as String).trim();
+      final identity = result.exitCode == 0 && _identityPattern.hasMatch(raw)
+          ? raw
           : null;
+      _identityCache[canonical] = (
+        identity: identity,
+        expiresAt: now.add(_identityCacheTtl),
+      );
+      return identity;
     } on ArgumentError {
+      _identityCache.remove(canonical);
       return null;
     } on FileSystemException {
+      _identityCache.remove(canonical);
       return null;
     } on ProcessException {
+      _identityCache.remove(canonical);
       return null;
     }
   }
@@ -512,7 +566,22 @@ class DirectoryRegistry {
     String? current,
   ) => current != null && data.directoryIdentities[key] == current;
 
-  Future<_RegistryData> _read() async {
+  Future<_RegistryData> _read({bool bypassCache = false}) async {
+    FileStat? stat;
+    try {
+      stat = storage.statSync();
+    } on FileSystemException {
+      stat = null;
+    }
+    if (!bypassCache &&
+        _lockDepth == 0 &&
+        stat != null &&
+        stat.type != FileSystemEntityType.notFound &&
+        _cachedData != null &&
+        _cachedModified == stat.modified &&
+        _cachedSize == stat.size) {
+      return _cachedData!.clone();
+    }
     // Only a genuinely absent file is an empty registry; unreadable files fail.
     String contents;
     try {
@@ -521,13 +590,24 @@ class DirectoryRegistry {
       if (error.osError?.errorCode == 2 &&
           await FileSystemEntity.type(storage.path, followLinks: false) ==
               FileSystemEntityType.notFound) {
+        _cachedData = null;
+        _cachedModified = null;
+        _cachedSize = null;
         return _RegistryData({}, {}, {}, {}, {}, {}, {}, {}, {}, {});
       }
+      _cachedData = null;
       rethrow;
     }
-    final data = jsonDecode(contents);
-    _rejectDuplicateKeys(contents);
+    final Object? data;
+    try {
+      data = jsonDecode(contents);
+      _rejectDuplicateKeys(contents);
+    } on Object {
+      _cachedData = null;
+      rethrow;
+    }
     if (data is! Map<String, dynamic>) {
+      _cachedData = null;
       throw const FormatException('Invalid registry');
     }
     final Map<String, dynamic> rawEntries;
@@ -745,7 +825,7 @@ class DirectoryRegistry {
       }
       return MapEntry(id, RetainedContainer.fromJson(id, value));
     });
-    return _RegistryData(
+    final parsed = _RegistryData(
       entries,
       intents,
       retained,
@@ -760,7 +840,16 @@ class DirectoryRegistry {
       kubernetesServices: kubernetesServices,
       imageHistoryRevision: imageHistoryRevision,
     );
+    if (stat != null && stat.type != FileSystemEntityType.notFound) {
+      _cachedData = parsed.clone();
+      _cachedModified = stat.modified;
+      _cachedSize = stat.size;
+    }
+    return parsed;
   }
+
+  int _lockDepth = 0;
+  final Set<String> _activeReclaims = <String>{};
 
   Future<String> _lockKey(String suffix) async =>
       '${await storage.parent.resolveSymbolicLinks()}/${storage.uri.pathSegments.last}$suffix';
@@ -781,14 +870,23 @@ class DirectoryRegistry {
       // Create without truncating; flock's open file description is separate.
       final file = await File(key).open(mode: FileMode.append);
       await file.close();
-      // flock may wait for another process or isolate. Never block the caller's
-      // event loop; the returned descriptor remains owned by this operation.
-      final fd = await Isolate.run(
-        () => _MacFileLock.acquire(key, onlyIfIdle: onlyIfIdle),
-      );
+      // Non-blocking flock + async backoff avoids spawning an Isolate per lock
+      // while remaining safe across isolates and processes.
+      int fd;
+      var delayMs = 10;
+      while (true) {
+        fd = _MacFileLock.tryAcquire(key, onlyIfIdle: onlyIfIdle);
+        if (fd >= 0) break;
+        await Future<void>.delayed(Duration(milliseconds: delayMs));
+        if (delayMs < 50) {
+          delayMs = min(50, delayMs + 10);
+        }
+      }
+      _lockDepth++;
       try {
         return await action();
       } finally {
+        _lockDepth--;
         _MacFileLock.release(fd, key);
       }
     } finally {
@@ -806,6 +904,12 @@ class DirectoryRegistry {
       final file = File('${temp.path}/registry');
       await file.writeAsString(jsonEncode(data.toJson()), flush: true);
       await file.rename(storage.path);
+      final stat = storage.statSync();
+      if (stat.type != FileSystemEntityType.notFound) {
+        _cachedData = data.clone();
+        _cachedModified = stat.modified;
+        _cachedSize = stat.size;
+      }
     } finally {
       await temp.delete(recursive: true);
     }
@@ -1038,40 +1142,58 @@ class DirectoryRegistry {
     String uid,
     String name, {
     required Future<void> Function() verify,
-  }) => _locked('.lock', () async {
+  }) async {
     if (targetId.isEmpty || uid.isEmpty || name.isEmpty) {
       throw const GcmException(GcmErrorCode.conflict, 'Kubernetes 归属身份已变更。');
     }
-    final data = await _read();
-    if (data.kubernetes[targetId]?.containsKey(uid) == true) {
-      throw const GcmException(
-        GcmErrorCode.conflict,
-        '该 Kubernetes 命名空间已归属工作区。',
-      );
-    }
-    final namespaces = data.publicNamespaces.putIfAbsent(targetId, () => {});
-    final existing = namespaces[uid];
-    if (existing != null && existing != name) {
-      throw const GcmException(
-        GcmErrorCode.conflict,
-        'Kubernetes 公共区命名空间身份已变更。',
-      );
-    }
-    // Verify the live identity while both ownership locks are held and before
-    // publishing the registration or member classifications to readers.
+    final alreadyRegistered = await _locked('.lock', () async {
+      final data = await _read();
+      if (data.kubernetes[targetId]?.containsKey(uid) == true) {
+        throw const GcmException(
+          GcmErrorCode.conflict,
+          '该 Kubernetes 命名空间已归属工作区。',
+        );
+      }
+      final existing = data.publicNamespaces[targetId]?[uid];
+      if (existing != null && existing != name) {
+        throw const GcmException(
+          GcmErrorCode.conflict,
+          'Kubernetes 公共区命名空间身份已变更。',
+        );
+      }
+      return existing == name;
+    });
     await verify();
-    if (existing == name) return;
-    namespaces[uid] = name;
-    _reclassifyPublicNamespaceMembers(
-      data,
-      targetId,
-      uid,
-      name,
-      from: JointTestOwnership.unassociated,
-      to: JointTestOwnership.public,
-    );
-    await _write(data);
-  });
+    if (alreadyRegistered) return;
+    await _locked('.lock', () async {
+      final data = await _read();
+      if (data.kubernetes[targetId]?.containsKey(uid) == true) {
+        throw const GcmException(
+          GcmErrorCode.conflict,
+          '该 Kubernetes 命名空间已归属工作区。',
+        );
+      }
+      final namespaces = data.publicNamespaces.putIfAbsent(targetId, () => {});
+      final existing = namespaces[uid];
+      if (existing != null && existing != name) {
+        throw const GcmException(
+          GcmErrorCode.conflict,
+          'Kubernetes 公共区命名空间身份已变更。',
+        );
+      }
+      if (existing == name) return;
+      namespaces[uid] = name;
+      _reclassifyPublicNamespaceMembers(
+        data,
+        targetId,
+        uid,
+        name,
+        from: JointTestOwnership.unassociated,
+        to: JointTestOwnership.public,
+      );
+      await _write(data);
+    });
+  }
 
   Future<void> unregisterKubernetesPublicNamespace(
     String targetId,
@@ -1140,6 +1262,68 @@ class DirectoryRegistry {
       await _write(data);
     }
     return group;
+  });
+
+  Future<bool> removeJointTestMember({
+    required String group,
+    required String directory,
+  }) => _locked('.lock', () async {
+    final data = await _read();
+    final existing = data.jointTests[group];
+    if (existing == null) return false;
+    final remaining = existing.members
+        .where((member) => member.directory != directory)
+        .toList(growable: false);
+    if (remaining.length == existing.members.length) return false;
+    if (remaining.isEmpty) {
+      data.jointTests.remove(group);
+    } else {
+      data.jointTests[group] = JointTestGroup(
+        existing.name,
+        existing.targetId,
+        remaining,
+      );
+    }
+    await _write(data);
+    return true;
+  });
+
+  Future<bool> deleteJointTestGroup(String group) => _locked('.lock', () async {
+    final data = await _read();
+    if (data.jointTests.remove(group) == null) return false;
+    await _write(data);
+    return true;
+  });
+
+  Future<bool> unregisterStaleKubernetesNamespace(
+    String directory, {
+    String? targetId,
+    String? namespaceUid,
+  }) => _locked('.lock', () async {
+    final data = await _read();
+    var removed = false;
+    final emptyTargets = <String>[];
+    for (final entry in data.kubernetes.entries) {
+      if (targetId != null && entry.key != targetId) continue;
+      final uidsToRemove = <String>[];
+      for (final ns in entry.value.entries) {
+        if (ns.value == directory &&
+            (namespaceUid == null || ns.key == namespaceUid)) {
+          uidsToRemove.add(ns.key);
+        }
+      }
+      for (final uid in uidsToRemove) {
+        entry.value.remove(uid);
+        data.directoryIdentities.remove(_namespaceKey(entry.key, uid));
+        removed = true;
+      }
+      if (entry.value.isEmpty) emptyTargets.add(entry.key);
+    }
+    for (final emptyTarget in emptyTargets) {
+      data.kubernetes.remove(emptyTarget);
+    }
+    if (removed) await _write(data);
+    return removed;
   });
 
   Future<T> withKubernetesWorkspaceLock<T>(
@@ -1246,9 +1430,26 @@ class DirectoryRegistry {
       retryPodCleanup: retryPodCleanup,
     );
     data.testRuns[id] = updated;
+    _pruneGoneTestRuns(data, updated.workspace);
     await _write(data);
     return updated;
   });
+
+  static void _pruneGoneTestRuns(_RegistryData data, String workspace) {
+    final goneKeys = <String>[];
+    for (final entry in data.testRuns.entries) {
+      if (entry.value.workspace == workspace &&
+          entry.value.cleanup == KubernetesTestCleanup.gone) {
+        goneKeys.add(entry.key);
+      }
+    }
+    final excess = goneKeys.length - 50;
+    if (excess > 0) {
+      for (var i = 0; i < excess; i++) {
+        data.testRuns.remove(goneKeys[i]);
+      }
+    }
+  }
 
   Future<void> registerKubernetesNamespace(
     String directory,
@@ -1484,64 +1685,78 @@ class DirectoryRegistry {
   Future<bool> confirmRetainedCleanupAbsent(
     RetainedCleanupRecord original,
     Future<bool> Function() verifyAbsence,
-  ) => _locked('.lock', () async {
+  ) async {
     final identity = original.directoryIdentity;
     if (identity == null) return false;
-    final data = await _read();
     final key = '${original.planId}:${original.id}';
     final resource = _cleanupRegistration(original.id, original.workspaceKind);
     final resourceKey = resource == null
         ? null
         : _resourceKey(original.path, resource);
-    final record = data.retainedCleanup[key];
-    final resources = data.entries[original.path];
-    if (record == null ||
-        !record.outcome.status.needsReadback ||
-        record.path != original.path ||
-        record.reference != original.reference ||
-        record.workspaceKind != original.workspaceKind ||
-        jsonEncode(record.kubernetesTarget) !=
-            jsonEncode(original.kubernetesTarget) ||
-        record.directoryIdentity != identity ||
-        record.engineId != original.engineId ||
-        jsonEncode(record.volumeTarget) != jsonEncode(original.volumeTarget) ||
-        (resourceKey != null &&
-            data.directoryIdentities[resourceKey] != identity) ||
-        (original.workspaceKind == null &&
-            data.retained[original.id]?.name != original.reference) ||
-        (resource != null && !_hasCleanupRegistration(resources, resource)) ||
-        await directoryIdentity(original.path) != identity ||
-        !await verifyAbsence() ||
-        await directoryIdentity(original.path) != identity) {
-      return false;
+
+    bool matchesRecord(_RegistryData data) {
+      final record = data.retainedCleanup[key];
+      final resources = data.entries[original.path];
+      return record != null &&
+          record.outcome.status.needsReadback &&
+          record.path == original.path &&
+          record.reference == original.reference &&
+          record.workspaceKind == original.workspaceKind &&
+          jsonEncode(record.kubernetesTarget) ==
+              jsonEncode(original.kubernetesTarget) &&
+          record.directoryIdentity == identity &&
+          record.engineId == original.engineId &&
+          jsonEncode(record.volumeTarget) ==
+              jsonEncode(original.volumeTarget) &&
+          (resourceKey == null ||
+              data.directoryIdentities[resourceKey] == identity) &&
+          (original.workspaceKind != null ||
+              data.retained[original.id]?.name == original.reference) &&
+          (resource == null || _hasCleanupRegistration(resources, resource));
     }
-    _removeCleanupRegistration(
-      data,
-      original.path,
-      original.id,
-      original.workspaceKind,
-    );
-    data.retainedCleanup[key] = RetainedCleanupRecord(
-      planId: record.planId,
-      path: record.path,
-      id: record.id,
-      reference: record.reference,
-      source: record.source,
-      time: record.time,
-      directoryIdentity: identity,
-      engineId: record.engineId,
-      workspaceKind: record.workspaceKind,
-      kubernetesTarget: record.kubernetesTarget,
-      workspaceVolumes: record.workspaceVolumes,
-      volumeTarget: record.volumeTarget,
-      outcome: (
-        status: RetainedCleanupStatus.alreadyAbsent,
-        reason: 'absenceVerified',
-      ),
-    );
-    await _write(data);
-    return true;
-  });
+
+    final validBefore = await _locked('.lock', () async {
+      final data = await _read();
+      return matchesRecord(data) &&
+          await directoryIdentity(original.path) == identity;
+    });
+    if (!validBefore || !await verifyAbsence()) return false;
+
+    return _locked('.lock', () async {
+      final data = await _read();
+      if (!matchesRecord(data) ||
+          await directoryIdentity(original.path) != identity) {
+        return false;
+      }
+      final record = data.retainedCleanup[key]!;
+      _removeCleanupRegistration(
+        data,
+        original.path,
+        original.id,
+        original.workspaceKind,
+      );
+      data.retainedCleanup[key] = RetainedCleanupRecord(
+        planId: record.planId,
+        path: record.path,
+        id: record.id,
+        reference: record.reference,
+        source: record.source,
+        time: record.time,
+        directoryIdentity: identity,
+        engineId: record.engineId,
+        workspaceKind: record.workspaceKind,
+        kubernetesTarget: record.kubernetesTarget,
+        workspaceVolumes: record.workspaceVolumes,
+        volumeTarget: record.volumeTarget,
+        outcome: (
+          status: RetainedCleanupStatus.alreadyAbsent,
+          reason: 'absenceVerified',
+        ),
+      );
+      await _write(data);
+      return true;
+    });
+  }
 
   /// Journals the submission under the same lock that protects registration.
   Future<Map<String, CreationIntent>> workspaceCreationIntents(
@@ -1576,8 +1791,12 @@ class DirectoryRegistry {
     )
     reclaim,
   }) async {
-    return _locked('.lock', () async {
-      final data = await _read();
+    final activeKey = '$path\x00$id';
+    while (_activeReclaims.contains(activeKey)) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    _activeReclaims.add(activeKey);
+    try {
       final key = '$planId:$id';
       final resource = _cleanupRegistration(id, workspaceKind);
       final resourceKey = resource == null
@@ -1585,7 +1804,11 @@ class DirectoryRegistry {
           : _resourceKey(path, resource);
       String? submittedEngineId;
       List<Map<String, Object?>>? observedVolumes;
-      Future<void> record(RetainedCleanupOutcome outcome) {
+
+      Future<void> recordInData(
+        _RegistryData data,
+        RetainedCleanupOutcome outcome,
+      ) {
         data.retainedCleanup[key] = RetainedCleanupRecord(
           planId: planId,
           path: path,
@@ -1604,105 +1827,142 @@ class DirectoryRegistry {
         return _write(data);
       }
 
-      Future<RetainedCleanupOutcome> skip(String reason) async {
-        final outcome = (status: RetainedCleanupStatus.skipped, reason: reason);
-        await record(outcome);
-        return outcome;
-      }
-
-      if ((resourceKey != null &&
-              data.directoryIdentities[resourceKey] !=
-                  expectedDirectoryIdentity) ||
-          await directoryIdentity(path) != expectedDirectoryIdentity) {
-        return skip('ownerChanged');
-      }
-      if (workspaceAuthorization != null &&
-          !workspaceAuthorization.sameWorkspaceAuthorization(
-            await _effectivePolicy(data, path, expectedDirectoryIdentity),
-          )) {
-        return skip('workspacePolicyChanged');
-      }
-      if (batchPolicy != null) {
-        final current = await _effectivePolicy(
-          data,
-          path,
-          expectedDirectoryIdentity,
-        );
-        if (batchPolicy.directoryIdentity != current.directoryIdentity ||
-            batchPolicy.imageHistoryGlobalRevision !=
-                current.imageHistoryGlobalRevision ||
-            batchPolicy.imageHistoryRevision != current.imageHistoryRevision) {
-          return skip('historyPolicyChanged');
+      final precheck = await _locked('.lock', () async {
+        final data = await _read();
+        Future<
+          ({
+            RetainedCleanupOutcome? skip,
+            RetainedContainer? row,
+            List<RetainedContainer> retained,
+          })
+        >
+        skip(String reason) async {
+          final outcome = (
+            status: RetainedCleanupStatus.skipped,
+            reason: reason,
+          );
+          await recordInData(data, outcome);
+          return (
+            skip: outcome,
+            row: null,
+            retained: const <RetainedContainer>[],
+          );
         }
-      }
-      if (volumeTarget != null &&
-          (await _effectivePolicy(
+
+        if ((resourceKey != null &&
+                data.directoryIdentities[resourceKey] !=
+                    expectedDirectoryIdentity) ||
+            await directoryIdentity(path) != expectedDirectoryIdentity) {
+          return skip('ownerChanged');
+        }
+        if (workspaceAuthorization != null &&
+            !workspaceAuthorization.sameWorkspaceAuthorization(
+              await _effectivePolicy(data, path, expectedDirectoryIdentity),
+            )) {
+          return skip('workspacePolicyChanged');
+        }
+        if (batchPolicy != null) {
+          final current = await _effectivePolicy(
             data,
             path,
             expectedDirectoryIdentity,
-          )).longTermRetention) {
-        return skip('longTermRetention');
-      }
-      if (originalPlanId != null) {
-        final latest = data.retainedCleanup.values
-            .where((record) => record.id == id)
-            .lastOrNull;
-        if (latest?.planId != originalPlanId ||
-            latest?.path != path ||
-            latest?.directoryIdentity != expectedDirectoryIdentity ||
-            latest?.outcome.status != RetainedCleanupStatus.failed) {
-          return (
-            status: RetainedCleanupStatus.skipped,
-            reason: 'attemptChanged',
           );
+          if (batchPolicy.directoryIdentity != current.directoryIdentity ||
+              batchPolicy.imageHistoryGlobalRevision !=
+                  current.imageHistoryGlobalRevision ||
+              batchPolicy.imageHistoryRevision !=
+                  current.imageHistoryRevision) {
+            return skip('historyPolicyChanged');
+          }
         }
-      }
-      if (data.retainedCleanup.values.any(
-        (row) => row.id == id && row.outcome.status.needsReadback,
-      )) {
-        return skip('deletePending');
-      }
-      if (_pendingIntents(data).any((intent) => intent.directory == path)) {
-        return skip('operationPending');
-      }
-      final resources = data.entries[path];
-      final row = data.retained[id];
-      if ((workspaceKind == null && row == null) ||
-          (resource != null && !_hasCleanupRegistration(resources, resource))) {
-        return skip('recordChanged');
-      }
+        if (volumeTarget != null &&
+            (await _effectivePolicy(
+              data,
+              path,
+              expectedDirectoryIdentity,
+            )).longTermRetention) {
+          return skip('longTermRetention');
+        }
+        if (originalPlanId != null) {
+          final latest = data.retainedCleanup.values
+              .where((record) => record.id == id)
+              .lastOrNull;
+          if (latest?.planId != originalPlanId ||
+              latest?.path != path ||
+              latest?.directoryIdentity != expectedDirectoryIdentity ||
+              latest?.outcome.status != RetainedCleanupStatus.failed) {
+            return (
+              skip: (
+                status: RetainedCleanupStatus.skipped,
+                reason: 'attemptChanged',
+              ),
+              row: null,
+              retained: const <RetainedContainer>[],
+            );
+          }
+        }
+        if (data.retainedCleanup.values.any(
+          (row) => row.id == id && row.outcome.status.needsReadback,
+        )) {
+          return skip('deletePending');
+        }
+        if (_pendingIntents(data).any((intent) => intent.directory == path)) {
+          return skip('operationPending');
+        }
+        final resources = data.entries[path];
+        final row = data.retained[id];
+        if ((workspaceKind == null && row == null) ||
+            (resource != null &&
+                !_hasCleanupRegistration(resources, resource))) {
+          return skip('recordChanged');
+        }
+        return (
+          skip: null,
+          row: row,
+          retained: data.retained.values.toList(growable: false),
+        );
+      });
+
+      if (precheck.skip != null) return precheck.skip!;
+
       RetainedCleanupOutcome outcome;
       try {
-        outcome = await reclaim(row, data.retained.values, ({
+        outcome = await reclaim(precheck.row, precheck.retained, ({
           engineId,
           workspaceVolumes,
         }) async {
-          await _requireIdentity(path, expectedDirectoryIdentity);
-          if (workspaceAuthorization != null &&
-              !workspaceAuthorization.sameWorkspaceAuthorization(
-                await _effectivePolicy(data, path, expectedDirectoryIdentity),
-              )) {
-            throw const GcmException(
-              GcmErrorCode.permissionDenied,
-              '目录预授权已变化。',
-            );
-          }
-          submittedEngineId = engineId;
-          observedVolumes =
-              workspaceVolumes != null && workspaceVolumes.isNotEmpty
-              ? workspaceVolumes
-              : null;
-          await record((
-            status: RetainedCleanupStatus.submitted,
-            reason: kubernetesTarget == null ? 'eligible' : 'releasePrepared',
-          ));
+          await _locked('.lock', () async {
+            final data = await _read();
+            await _requireIdentity(path, expectedDirectoryIdentity);
+            if (workspaceAuthorization != null &&
+                !workspaceAuthorization.sameWorkspaceAuthorization(
+                  await _effectivePolicy(data, path, expectedDirectoryIdentity),
+                )) {
+              throw const GcmException(
+                GcmErrorCode.permissionDenied,
+                '目录预授权已变化。',
+              );
+            }
+            submittedEngineId = engineId;
+            observedVolumes =
+                workspaceVolumes != null && workspaceVolumes.isNotEmpty
+                ? workspaceVolumes
+                : null;
+            await recordInData(data, (
+              status: RetainedCleanupStatus.submitted,
+              reason: kubernetesTarget == null ? 'eligible' : 'releasePrepared',
+            ));
+          });
         });
       } on Object catch (error) {
+        final needsReadback = await _locked('.lock', () async {
+          final data = await _read();
+          return data.retainedCleanup[key]?.outcome.status.needsReadback ==
+              true;
+        });
         // The callback can throw after submission. The durable marker must
         // block a new delete until the original operation is checked.
-        if (data.retainedCleanup[key]?.outcome.status.needsReadback == true) {
-          rethrow;
-        }
+        if (needsReadback) rethrow;
         outcome = (
           status: RetainedCleanupStatus.failed,
           reason: error is GcmException
@@ -1710,13 +1970,19 @@ class DirectoryRegistry {
               : GcmErrorCode.internal.wireName,
         );
       }
-      if (outcome.status == RetainedCleanupStatus.deleted ||
-          outcome.status == RetainedCleanupStatus.alreadyAbsent) {
-        _removeCleanupRegistration(data, path, id, workspaceKind);
-      }
-      await record(outcome);
+
+      await _locked('.lock', () async {
+        final data = await _read();
+        if (outcome.status == RetainedCleanupStatus.deleted ||
+            outcome.status == RetainedCleanupStatus.alreadyAbsent) {
+          _removeCleanupRegistration(data, path, id, workspaceKind);
+        }
+        await recordInData(data, outcome);
+      });
       return outcome;
-    });
+    } finally {
+      _activeReclaims.remove(activeKey);
+    }
   }
 
   static String? _cleanupRegistration(String id, String? kind) =>

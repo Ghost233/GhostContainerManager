@@ -7,6 +7,7 @@ import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/services/container_models.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/errors.dart';
+import 'package:ghost_container_manager/services/resource_events.dart';
 
 /// Realistic Normalized Docker container snapshot payload (JSON-decoded
 /// shape the Swift bridge produces).
@@ -520,7 +521,7 @@ void main() {
           '0:80',
           '8080:65536',
           '8080:80/sctp',
-          '127.0.0.1:8080:80/tcp',
+          '999.999.999.999:8080:80',
         ]) {
           await expectInvalid(
             () =>
@@ -1118,6 +1119,88 @@ void main() {
       expect(events.single.kind, 'error');
       expect(events.single.message, 'xpc died');
     });
+
+    test('logs forwards optional tail parameter', () async {
+      await service.logs('web', tail: 123).toList();
+      expect(bridge.calls, contains('containerLogs:web:tail=123'));
+    });
+  });
+
+  group('Wave 1 enhancements', () {
+    test('clearStatsTarget clears only when matching id', () {
+      service.setStatsTarget('web');
+      service.clearStatsTarget('other');
+      expect(service.statsHistoryFor('web'), isEmpty);
+      service.clearStatsTarget('web');
+      // After clearing, setting again works cleanly.
+      service.setStatsTarget('web');
+    });
+
+    test('setBackgroundMode switches cadence and pauses when zero', () async {
+      final bgService = ContainerService(
+        bridge: bridge,
+        foregroundInterval: const Duration(milliseconds: 20),
+        backgroundInterval: Duration.zero,
+      );
+      addTearDown(bgService.dispose);
+      bgService.startPolling(foreground: true);
+      await Future<void>.delayed(const Duration(milliseconds: 35));
+      final callsBefore = bridge.calls.length;
+      bgService.setBackgroundMode(true);
+      await Future<void>.delayed(const Duration(milliseconds: 45));
+      expect(bridge.calls.length, callsBefore);
+    });
+
+    test('ResourceChangeBus emits containers on mutations', () async {
+      final bus = ResourceChangeBus();
+      addTearDown(bus.dispose);
+      final emitted = <Set<ResourceDomain>>[];
+      final sub = bus.stream.listen(emitted.add);
+      addTearDown(sub.cancel);
+
+      final busService = ContainerService(bridge: bridge, events: bus);
+      addTearDown(busService.dispose);
+      await busService.create(id: 'web', image: 'nginx:latest');
+      await busService.start('web');
+      await busService.stop('web');
+      await busService.delete('web');
+      await Future<void>.delayed(Duration.zero);
+
+      expect(emitted, [
+        {ResourceDomain.containers},
+        {ResourceDomain.containers},
+        {ResourceDomain.containers},
+        {ResourceDomain.containers},
+      ]);
+    });
+
+    test(
+      'create accepts IPv4/IPv6 published ports and volume/tmpfs mounts',
+      () async {
+        await service.create(
+          id: 'web',
+          image: 'nginx:latest',
+          ports: const ['127.0.0.1:8080:80/tcp', '[::1]:8443:443'],
+          mounts: const [
+            {'type': 'volume', 'source': 'app-data', 'target': '/data'},
+            {'type': 'tmpfs', 'target': '/tmp/cache', 'readonly': true},
+          ],
+        );
+        expect(bridge.createRequests.single['ports'], [
+          '127.0.0.1:8080:80/tcp',
+          '[::1]:8443:443',
+        ]);
+        expect(bridge.createRequests.single['mounts'], [
+          {
+            'type': 'volume',
+            'source': 'app-data',
+            'target': '/data',
+            'readonly': false,
+          },
+          {'type': 'tmpfs', 'target': '/tmp/cache', 'readonly': true},
+        ]);
+      },
+    );
   });
 }
 

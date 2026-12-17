@@ -1,4 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ghost_container_manager/bridge/container_bridge.dart';
+import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/services/system_parser.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 
@@ -37,4 +39,34 @@ void main() {
       GcmErrorCode.timeout,
     );
   });
+
+  test(
+    'readDockerEngineId caches per bridge and invalidates on error or reset',
+    () async {
+      final bridge = FakeContainerBridge()
+        ..statusResult = const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '{"ID":"engine-abc"}',
+          stderr: '',
+        );
+      expect(await readDockerEngineId(bridge), 'engine-abc');
+      expect(await readDockerEngineId(bridge), 'engine-abc');
+      expect(bridge.calls.where((c) => c == 'systemStatus'), hasLength(1));
+
+      invalidateDockerEngineIdCache(bridge);
+      bridge.statusResult = const BridgeCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr: 'daemon down',
+      );
+      expect(await readDockerEngineId(bridge), isNull);
+
+      bridge.statusResult = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: '{"ID":"engine-xyz"}',
+        stderr: '',
+      );
+      expect(await readDockerEngineId(bridge), 'engine-xyz');
+    },
+  );
 }

@@ -91,11 +91,13 @@ class NetworkService {
   NetworkService({
     required ContainerBridge bridge,
     required ContainerService containerService,
+    this.onChanged,
   }) : _bridge = bridge,
        _containerService = containerService;
 
   final ContainerBridge _bridge;
   final ContainerService _containerService;
+  final void Function()? onChanged;
 
   static const String builtinRoleLabel = 'com.ghost233.resource.role';
 
@@ -137,10 +139,26 @@ class NetworkService {
     String id, {
     String? expectedNativeId,
   }) async {
-    final networks = await listNetworks();
+    final raw = await _bridge.networkInspect(id);
+    if (!raw.ok) {
+      final lower = raw.combinedOutput.toLowerCase();
+      if (!raw.timedOut &&
+          (lower.contains('not found') || lower.contains('no such'))) {
+        throw GcmException(
+          GcmErrorCode.notFound,
+          'Network "$id" was not found.',
+          hint: 'Run network_list for the exact name.',
+        );
+      }
+      _ensureOk(raw, 'network inspect');
+    }
+    if (raw.outputMayBeIncomplete) {
+      _ensureOk(raw, 'network inspect');
+    }
+    final parsed = _parseNetworkInspect(raw.stdout);
     NetworkInfo? match;
-    for (final network in networks) {
-      if (network.id == id &&
+    for (final network in parsed) {
+      if ((network.id == id || network.nativeId == id) &&
           (expectedNativeId == null || network.nativeId == expectedNativeId)) {
         match = network;
         break;
@@ -170,7 +188,44 @@ class NetworkService {
         }
       }
     }
-    return NetworkDetail(info: match, containers: List.unmodifiable(members));
+    final detailInfo = NetworkInfo(
+      id: match.id,
+      nativeId: match.nativeId,
+      plugin: match.plugin,
+      mode: match.mode,
+      subnet: match.subnet,
+      gateway: match.gateway,
+      builtin: match.builtin,
+      labels: match.labels,
+      containerCount: members.length,
+    );
+    return NetworkDetail(
+      info: detailInfo,
+      containers: List.unmodifiable(members),
+    );
+  }
+
+  static List<NetworkInfo> _parseNetworkInspect(String stdout) {
+    Object? decoded;
+    try {
+      decoded = jsonDecode(stdout);
+    } on FormatException catch (error) {
+      throw GcmException(
+        GcmErrorCode.internal,
+        'container network inspect returned non-JSON output.',
+        cause: error,
+      );
+    }
+    if (decoded is Map) {
+      return _parseNetworkEntries([decoded]);
+    }
+    if (decoded is List) {
+      return _parseNetworkEntries(decoded);
+    }
+    throw const GcmException(
+      GcmErrorCode.internal,
+      'container network inspect returned an unexpected JSON shape.',
+    );
   }
 
   static bool _matchesNetwork(
@@ -208,6 +263,10 @@ class NetworkService {
         'container network ls returned an unexpected JSON shape.',
       );
     }
+    return _parseNetworkEntries(decoded);
+  }
+
+  static List<NetworkInfo> _parseNetworkEntries(List<Object?> decoded) {
     final result = <NetworkInfo>[];
     for (final entry in decoded) {
       if (entry is! Map) continue;

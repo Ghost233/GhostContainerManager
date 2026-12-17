@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -197,7 +198,9 @@ void main() {
           },
         );
         final format = args.indexOf('--format');
-        if (format >= 0) expect(args[format + 1], isNot(contains('Config')));
+        if (format >= 0) {
+          expect(args[format + 1], contains('Config.Labels'));
+        }
         return BridgeCommandResult(
           exitCode: 0,
           stdout: format >= 0
@@ -223,6 +226,7 @@ void main() {
       'repoDigests': [repoDigest],
       'sizeBytes': 8193,
       'createdAt': created,
+      'labels': const <String, String>{},
     });
     expect(rows.last, {
       'reference': ids.last,
@@ -230,6 +234,7 @@ void main() {
       'repoDigests': null,
       'sizeBytes': 8193,
       'createdAt': created,
+      'labels': const <String, String>{},
     });
   });
 
@@ -264,6 +269,7 @@ void main() {
         'repoDigests': null,
         'sizeBytes': null,
         'createdAt': null,
+        'labels': const <String, String>{},
       },
     ]);
   });
@@ -481,46 +487,43 @@ void main() {
     expect(result.stdoutTruncated, isTrue);
     expect(result.exitCode, 0);
   });
-  test(
-    'reads bounded, timestamped logs with Docker cursor arguments',
-    () async {
-      const timestamp = '2026-12-02T13:00:00.123456789Z';
-      final prefix = '$timestamp ${'a' * (65534 - timestamp.length)}';
-      final commands = <List<String>>[];
-      final bridge = DockerContainerBridge(
-        processStarter: (args) {
-          commands.add(args);
-          return Process.start('/bin/sh', [
-            '-c',
-            r'printf "%s" "$1"; printf "%s" "$2" >&2',
-            'fixture',
-            '$prefix界',
-            '$timestamp stderr\n',
-          ]);
-        },
-      );
-      final result = await bridge.containerReadLogs(
-        'fixture',
-        tail: 9,
-        since: timestamp,
-      );
-      expect(commands.single, [
-        'container',
-        'logs',
-        '--timestamps',
-        '--tail',
-        '9',
-        '--since',
-        timestamp,
-        'fixture',
-      ]);
-      expect(result.exitCode, 0);
-      expect(result.stdout, prefix);
-      expect(result.stdoutTruncated, isTrue);
-      expect(result.stderr, '$timestamp stderr\n');
-      expect(result.stderrTruncated, isFalse);
-    },
-  );
+  test('reads bounded, timestamped logs preserving tail with Docker cursor arguments', () async {
+    const timestamp = '2026-12-02T13:00:00.123456789Z';
+    final tailContent = '${'a' * (65536 - 3)}界'; // 65536 bytes
+    final commands = <List<String>>[];
+    final bridge = DockerContainerBridge(
+      processStarter: (args) {
+        commands.add(args);
+        return Process.start('/bin/sh', [
+          '-c',
+          r'printf "%s" "$1"; printf "%s" "$2" >&2',
+          'fixture',
+          'OLD_LOG_PREFIX_界$tailContent',
+          '$timestamp stderr\n',
+        ]);
+      },
+    );
+    final result = await bridge.containerReadLogs(
+      'fixture',
+      tail: 9,
+      since: timestamp,
+    );
+    expect(commands.single, [
+      'container',
+      'logs',
+      '--timestamps',
+      '--tail',
+      '9',
+      '--since',
+      timestamp,
+      'fixture',
+    ]);
+    expect(result.exitCode, 0);
+    expect(result.stdout, tailContent);
+    expect(result.stdoutTruncated, isTrue);
+    expect(result.stderr, '$timestamp stderr\n');
+    expect(result.stderrTruncated, isFalse);
+  });
 
   test('exec timeout remains failure and terminates its client', () async {
     final bridge = DockerContainerBridge(
@@ -624,6 +627,106 @@ void main() {
       );
       expect(snapshot.publishedPorts.single.hostPort, 8080);
       expect(snapshot.rawConfiguration['docker'], raw);
+    },
+  );
+
+  test('replay buffer does not overflow at exact 5000 lines', () async {
+    final bridge = DockerContainerBridge(
+      processStarter: (_) => Process.start('/bin/sh', [
+        '-c',
+        'i=0; while [ \$i -lt 5000 ]; do echo line; i=\$((i+1)); done',
+      ]),
+    );
+    final result = await bridge.cliRun(['ignored']);
+    expect(result.ok, isTrue);
+    expect(result.outputMayBeIncomplete, isFalse);
+  });
+
+  test('streamLogs forwards --tail by default and when overridden', () async {
+    final seen = <List<String>>[];
+    final bridge = DockerContainerBridge(
+      processStarter: (args) {
+        seen.add(args);
+        return Process.start('/usr/bin/true', []);
+      },
+    );
+    await bridge.streamLogs('web').toList();
+    await bridge.streamLogs('web', tail: 42).toList();
+    await bridge.streamLogs('web', tail: null).toList();
+    expect(seen, [
+      ['container', 'logs', '--follow', '--timestamps', '--tail', '500', 'web'],
+      ['container', 'logs', '--follow', '--timestamps', '--tail', '42', 'web'],
+      ['container', 'logs', '--follow', '--timestamps', 'web'],
+    ]);
+  });
+
+  test(
+    'containerCreate supports bind/volume/tmpfs and rejects CSV injection',
+    () async {
+      final seen = <List<String>>[];
+      final bridge = DockerContainerBridge(
+        runner: (args, _) async {
+          seen.add(args);
+          return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+        },
+      );
+      await bridge.containerCreate(
+        id: 'app',
+        image: 'app:v1',
+        ports: const ['127.0.0.1:8080:80/tcp', '[::1]:8443:443'],
+        mounts: const [
+          {'type': 'volume', 'source': 'data-vol', 'target': '/data'},
+          {'type': 'tmpfs', 'target': '/tmp/run', 'readonly': true},
+        ],
+      );
+      expect(
+        seen.single,
+        containsAllInOrder([
+          '--publish',
+          '127.0.0.1:8080:80/tcp',
+          '--publish',
+          '[::1]:8443:443',
+          '--mount',
+          'type=volume,source=data-vol,target=/data',
+          '--mount',
+          'type=tmpfs,target=/tmp/run,readonly',
+        ]),
+      );
+
+      expect(
+        () => bridge.containerCreate(
+          id: 'app',
+          image: 'app:v1',
+          mounts: const [
+            {'source': '/bad,readonly=false', 'target': '/data'},
+          ],
+        ),
+        throwsA(isA<BridgeCallException>()),
+      );
+      expect(
+        () => bridge.containerCreate(
+          id: 'app',
+          image: 'app:v1',
+          mounts: const [
+            {'source': '/bad\npath', 'target': '/data'},
+          ],
+        ),
+        throwsA(isA<BridgeCallException>()),
+      );
+    },
+  );
+
+  test(
+    'terminate during Process.start race kills process and awaits exit',
+    () async {
+      final gate = Completer<Process>();
+      final bridge = DockerContainerBridge(processStarter: (_) => gate.future);
+      final proc = bridge.cliStart(['ignored']);
+      final terminating = proc.terminate();
+      final started = await Process.start('/bin/sleep', ['10']);
+      gate.complete(started);
+      await terminating.timeout(const Duration(seconds: 3));
+      expect(await proc.exitCode, isNot(0));
     },
   );
 }

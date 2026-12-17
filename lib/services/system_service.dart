@@ -122,17 +122,37 @@ class SystemStopResult {
 class SystemService {
   SystemService({required ContainerBridge bridge}) : _bridge = bridge;
   final ContainerBridge _bridge;
+  Future<BridgeCommandResult>? _inFlightStatus;
+
+  Future<BridgeCommandResult> _readStatusSingleFlight() {
+    final inFlight = _inFlightStatus;
+    if (inFlight != null) return inFlight;
+    final future = _bridge.systemStatus().whenComplete(() {
+      _inFlightStatus = null;
+    });
+    _inFlightStatus = future;
+    return future;
+  }
+
   Future<String?> getAppRoot() async => null;
   Future<void> setAppRoot(String? path) async => throw const GcmException(
     GcmErrorCode.invalidArgument,
     '数据目录由所选 Docker 引擎管理，请在引擎配置中修改。',
   );
-  Future<ReadinessResult> checkReadiness({String? customBinaryPath}) async {
+  Future<ReadinessResult> checkReadiness({String? customBinaryPath}) async =>
+      (await _checkReadinessWithStatus(customBinaryPath: customBinaryPath))
+          .readiness;
+
+  Future<({ReadinessResult readiness, BridgeCommandResult? info})>
+  _checkReadinessWithStatus({String? customBinaryPath}) async {
     final path = await _bridge.locateBinary(customPath: customBinaryPath);
     if (path == null) {
-      return const ReadinessResult(
-        level: ReadinessLevel.notInstalled,
-        detail: '未找到 Docker CLI，请安装并配置 Docker 兼容端点。',
+      return (
+        readiness: const ReadinessResult(
+          level: ReadinessLevel.notInstalled,
+          detail: '未找到 Docker CLI，请安装并配置 Docker 兼容端点。',
+        ),
+        info: null,
       );
     }
     final result = await _bridge.systemVersion();
@@ -142,30 +162,37 @@ class SystemService {
     } on FormatException {
       /* Endpoint diagnostics below retain raw errors. */
     }
-    final info = await _bridge.systemStatus();
-    return ReadinessResult(
-      level: info.ok ? ReadinessLevel.ready : ReadinessLevel.serviceNotRunning,
-      cliVersion: versions?.cli,
-      apiServerVersion: versions?.apiServer,
-      installPath: path,
-      detail: info.ok
-          ? null
-          : 'Docker 端点不可达：${info.combinedOutput.trim()}。请检查当前 context、DOCKER_HOST 和引擎状态。',
+    final info = await _readStatusSingleFlight();
+    return (
+      readiness: ReadinessResult(
+        level: info.ok
+            ? ReadinessLevel.ready
+            : ReadinessLevel.serviceNotRunning,
+        cliVersion: versions?.cli,
+        apiServerVersion: versions?.apiServer,
+        installPath: path,
+        detail: info.ok
+            ? null
+            : 'Docker 端点不可达：${info.combinedOutput.trim()}。请检查当前 context、DOCKER_HOST 和引擎状态。',
+      ),
+      info: info,
     );
   }
 
   Future<SystemStatusInfo> status({String? customBinaryPath}) async {
-    final readiness = await checkReadiness(customBinaryPath: customBinaryPath);
-    final result = await _bridge.systemStatus();
+    final checked = await _checkReadinessWithStatus(
+      customBinaryPath: customBinaryPath,
+    );
+    final result = checked.info;
     SystemStatusData? data;
-    if (result.ok) {
+    if (result != null && result.ok) {
       try {
         data = parseSystemStatus(result.stdout);
       } on FormatException catch (e) {
         throw GcmException(GcmErrorCode.internal, '无法解析 Docker info', cause: e);
       }
     }
-    return SystemStatusInfo(readiness: readiness, statusData: data);
+    return SystemStatusInfo(readiness: checked.readiness, statusData: data);
   }
 
   Future<SystemStartResult> start() async {

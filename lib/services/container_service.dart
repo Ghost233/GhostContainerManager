@@ -6,12 +6,16 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import '../bridge/container_bridge.dart';
+import '../bridge/docker_container_bridge.dart';
+import '../bridge/fake_container_bridge.dart';
 import 'container_logs_parser.dart';
 import 'container_models.dart';
 import 'errors.dart';
 import 'image_models.dart';
+import 'resource_events.dart';
 import 'system_parser.dart';
 
 class ContainerQuery {
@@ -67,11 +71,14 @@ class ContainerService {
     required ContainerBridge bridge,
     Duration? foregroundInterval,
     Duration? backgroundInterval,
+    ResourceChangeBus? events,
   }) : _bridge = bridge,
        foregroundInterval = foregroundInterval ?? const Duration(seconds: 2),
-       backgroundInterval = backgroundInterval ?? const Duration(seconds: 10);
+       backgroundInterval = backgroundInterval ?? const Duration(seconds: 10),
+       _events = events;
 
   final ContainerBridge _bridge;
+  final ResourceChangeBus? _events;
 
   /// Poll cadence while the container page is visible.
   final Duration foregroundInterval;
@@ -94,6 +101,7 @@ class ContainerService {
       <String, _StatsHistoryRing>{};
 
   Timer? _pollTimer;
+  void Function(Object)? _pollOnError;
   bool _refreshInFlight = false;
   bool _statsSampleInFlight = false;
   bool _disposed = false;
@@ -136,6 +144,15 @@ class ContainerService {
     if (_statsTargetId == id) return;
     _statsTargetId = id;
     _clearStatsHistory();
+    if (id != null && _foreground && _pollTimer != null && !_disposed) {
+      unawaited(_sampleStats(id));
+    }
+  }
+
+  /// Clears the stats target only if it currently matches [id].
+  void clearStatsTarget(String id) {
+    if (_statsTargetId != id) return;
+    setStatsTarget(null);
   }
 
   void _clearStatsHistory() {
@@ -166,16 +183,30 @@ class ContainerService {
     required bool foreground,
     void Function(Object)? onError,
   }) {
+    _pollOnError = onError;
     if (_foreground != foreground) {
       _foreground = foreground;
       _clearStatsHistory();
     }
     _pollTimer?.cancel();
-    _schedule(
-      foreground ? foregroundInterval : backgroundInterval,
-      foreground: foreground,
-      onError: onError,
-    );
+    _pollTimer = null;
+    final interval = foreground ? foregroundInterval : backgroundInterval;
+    if (interval <= Duration.zero) return;
+    _schedule(interval, foreground: foreground, onError: onError);
+  }
+
+  /// Switches between foreground and background polling cadences.
+  /// If polling is currently active, reschedules using [backgroundInterval]
+  /// (or pauses when [backgroundInterval] is zero/negative).
+  void setBackgroundMode(bool background) {
+    final foreground = !background;
+    if (_foreground == foreground) return;
+    if (_pollTimer != null) {
+      startPolling(foreground: foreground, onError: _pollOnError);
+    } else {
+      _foreground = foreground;
+      _clearStatsHistory();
+    }
   }
 
   void stopPolling() {
@@ -191,19 +222,26 @@ class ContainerService {
     late final Timer timer;
     timer = Timer(interval, () async {
       if (!identical(_pollTimer, timer)) return;
-      try {
-        await refresh();
-      } catch (error) {
-        if (!identical(_pollTimer, timer)) return;
-        onError?.call(error);
-      }
-      if (!identical(_pollTimer, timer)) return;
+      final started = DateTime.now();
       final targetId = _statsTargetId;
-      if (foreground && targetId != null) {
-        await _sampleStats(targetId);
-      }
+      final futures = <Future<void>>[
+        refresh().then(
+          (_) {},
+          onError: (Object error) {
+            if (identical(_pollTimer, timer)) {
+              onError?.call(error);
+            }
+          },
+        ),
+        if (foreground && targetId != null) _sampleStats(targetId),
+      ];
+      await Future.wait(futures);
       if (identical(_pollTimer, timer)) {
-        _schedule(interval, foreground: foreground, onError: onError);
+        final elapsed = DateTime.now().difference(started);
+        final nextDelay = elapsed >= interval
+            ? Duration.zero
+            : interval - elapsed;
+        _schedule(nextDelay, foreground: foreground, onError: onError);
       }
     });
     _pollTimer = timer;
@@ -556,14 +594,47 @@ class ContainerService {
     }
     final normalizedMounts = <Map<String, Object?>>[];
     for (final mount in mounts) {
+      final rawType = mount['type'];
+      final type = rawType == null ? 'bind' : '$rawType'.trim();
+      if (type != 'bind' && type != 'volume' && type != 'tmpfs') {
+        return Future<String>.error(
+          GcmException(
+            GcmErrorCode.invalidArgument,
+            'Unsupported mount type "$type". Use bind, volume, or tmpfs.',
+          ),
+        );
+      }
       final source = mount['source'];
       final target = mount['target'];
       final readonly = mount['readonly'] ?? false;
-      if (source is! String ||
-          source.trim().isEmpty ||
-          target is! String ||
-          !target.startsWith('/') ||
-          readonly is! bool) {
+      if (target is! String || !target.startsWith('/') || readonly is! bool) {
+        return Future<String>.error(
+          const GcmException(
+            GcmErrorCode.invalidArgument,
+            'Each mount needs an absolute target; readonly must be a boolean.',
+          ),
+        );
+      }
+      if (type == 'tmpfs') {
+        if (target.contains(',') ||
+            target.contains('\n') ||
+            target.contains('\r') ||
+            target.contains('\u0000')) {
+          return Future<String>.error(
+            const GcmException(
+              GcmErrorCode.invalidArgument,
+              'Mount target must not contain commas or newlines.',
+            ),
+          );
+        }
+        normalizedMounts.add(<String, Object?>{
+          'type': 'tmpfs',
+          'target': target,
+          'readonly': readonly,
+        });
+        continue;
+      }
+      if (source is! String || source.trim().isEmpty) {
         return Future<String>.error(
           const GcmException(
             GcmErrorCode.invalidArgument,
@@ -572,8 +643,25 @@ class ContainerService {
           ),
         );
       }
+      final trimmedSource = source.trim();
+      if (trimmedSource.contains(',') ||
+          trimmedSource.contains('\n') ||
+          trimmedSource.contains('\r') ||
+          trimmedSource.contains('\u0000') ||
+          target.contains(',') ||
+          target.contains('\n') ||
+          target.contains('\r') ||
+          target.contains('\u0000')) {
+        return Future<String>.error(
+          const GcmException(
+            GcmErrorCode.invalidArgument,
+            'Mount source and target must not contain commas or newlines.',
+          ),
+        );
+      }
       normalizedMounts.add(<String, Object?>{
-        'source': source.trim(),
+        if (rawType != null) 'type': type,
+        'source': trimmedSource,
         'target': target,
         'readonly': readonly,
       });
@@ -639,6 +727,7 @@ class ContainerService {
             await _bridge.containerStart(containerId);
             await refresh();
           }
+          _events?.emitOne(ResourceDomain.containers);
           return containerId;
         } catch (error) {
           if (!created && previous == null) {
@@ -682,6 +771,7 @@ class ContainerService {
       action: () async {
         await _bridge.containerStart(reference);
         _updateActionState(containerId, dockerId, ContainerState.running);
+        _events?.emitOne(ResourceDomain.containers);
       },
     );
   }
@@ -703,6 +793,7 @@ class ContainerService {
           timeoutSeconds: timeout,
         );
         _updateActionState(containerId, dockerId, ContainerState.stopped);
+        _events?.emitOne(ResourceDomain.containers);
         return stoppedGracefully;
       },
     );
@@ -726,6 +817,7 @@ class ContainerService {
         _updateActionState(containerId, dockerId, ContainerState.stopped);
         await _bridge.containerStart(reference);
         _updateActionState(containerId, dockerId, ContainerState.running);
+        _events?.emitOne(ResourceDomain.containers);
       },
     );
   }
@@ -781,6 +873,7 @@ class ContainerService {
             _containerOrNull(containerId)?.dockerId == dockerId) {
           _removeContainer(containerId);
         }
+        _events?.emitOne(ResourceDomain.containers);
       },
     );
   }
@@ -823,6 +916,7 @@ class ContainerService {
         return (reason: 'readbackUnavailable', current: null);
       }
       _updateActionState(name, id, current!.state);
+      _events?.emitOne(ResourceDomain.containers);
       return (reason: null, current: current);
     } on BridgeCallException catch (error) {
       throw mapContainerFailure(
@@ -920,6 +1014,7 @@ class ContainerService {
           return 'readbackUnavailable';
         }
         if (_containerOrNull(name)?.dockerId == id) _removeContainer(name);
+        _events?.emitOne(ResourceDomain.containers);
         return acknowledged ? null : 'missing';
       },
     );
@@ -942,6 +1037,7 @@ class ContainerService {
           signal: normalizedSignal,
         );
         _upsertContainer(containerId, ContainerState.fromWire(status));
+        _events?.emitOne(ResourceDomain.containers);
         return status;
       },
     );
@@ -1153,6 +1249,48 @@ class ContainerService {
 
   static String _validPort(String raw) {
     final value = raw.trim();
+    final ipv6Match = RegExp(
+      r'^\[([^\]]+)\]:(\d{1,5}):(\d{1,5})(?:/(tcp|udp))?$',
+      caseSensitive: false,
+    ).firstMatch(value);
+    if (ipv6Match != null) {
+      final hostIp = ipv6Match.group(1)!;
+      final parsedIp = InternetAddress.tryParse(hostIp);
+      final host = int.tryParse(ipv6Match.group(2)!);
+      final container = int.tryParse(ipv6Match.group(3)!);
+      if (parsedIp?.type == InternetAddressType.IPv6 &&
+          host != null &&
+          container != null &&
+          host >= 1 &&
+          host <= 65535 &&
+          container >= 1 &&
+          container <= 65535) {
+        final protocol = ipv6Match.group(4)?.toLowerCase();
+        return '[$hostIp]:$host:$container'
+            '${protocol == null ? '' : '/$protocol'}';
+      }
+    }
+    final ipv4Match = RegExp(
+      r'^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5}):(\d{1,5})(?:/(tcp|udp))?$',
+      caseSensitive: false,
+    ).firstMatch(value);
+    if (ipv4Match != null) {
+      final hostIp = ipv4Match.group(1)!;
+      final parsedIp = InternetAddress.tryParse(hostIp);
+      final host = int.tryParse(ipv4Match.group(2)!);
+      final container = int.tryParse(ipv4Match.group(3)!);
+      if (parsedIp?.type == InternetAddressType.IPv4 &&
+          host != null &&
+          container != null &&
+          host >= 1 &&
+          host <= 65535 &&
+          container >= 1 &&
+          container <= 65535) {
+        final protocol = ipv4Match.group(4)?.toLowerCase();
+        return '$hostIp:$host:$container'
+            '${protocol == null ? '' : '/$protocol'}';
+      }
+    }
     final match = RegExp(
       r'^(\d{1,5}):(\d{1,5})(?:/(tcp|udp))?$',
       caseSensitive: false,
@@ -1168,8 +1306,8 @@ class ContainerService {
         container > 65535) {
       throw GcmException(
         GcmErrorCode.invalidArgument,
-        'Invalid published port "$raw". Use host:container[/tcp|udp] with '
-        'ports between 1 and 65535.',
+        'Invalid published port "$raw". Use [hostIp:]host:container[/tcp|udp] '
+        'with ports between 1 and 65535.',
       );
     }
     final protocol = match.group(3)?.toLowerCase();
@@ -1287,8 +1425,16 @@ class ContainerService {
   }
 
   /// Decoded log stream for [id] (stdio + boot sources, UTF-8 safe).
-  Stream<ContainerLogEvent> logs(String id) =>
-      decodeContainerLogs(_bridge.containerLogs(id));
+  Stream<ContainerLogEvent> logs(String id, {int? tail = 500}) {
+    final validId = _validReference(id);
+    final bridge = _bridge;
+    final raw = switch (bridge) {
+      DockerContainerBridge b => b.streamLogs(validId, tail: tail),
+      FakeContainerBridge b => b.streamLogs(validId, tail: tail),
+      _ => bridge.containerLogs(validId),
+    };
+    return decodeContainerLogs(raw);
+  }
 
   static GcmException _disposedError(String id) => GcmException(
     GcmErrorCode.internal,
