@@ -10,13 +10,14 @@
 
 1. 由人手动确定并修改根 `pubspec.yaml` 的版本，按规则递增；不带 `+build`。完成对应改动的本地门禁、Mac 构建和发布包预检，再提交并合入 main。
 2. 当前工作区切到 main，保留并妥善处理用户未提交文件。只采用 fast-forward 同步，本地 main、origin/main 与实际远端必须相同。脚本不会 stash、提交、切换分支、bump 或推送 main。
-3. 显式设置本仓库的 `GH_CONFIG_DIR`，GitHub 业务身份和实际 Git 凭据均为 Ghost233。脚本核验 HTTPS origin 为 Ghost233/GhostContainerManager，并为每次 Git 远端调用使用已核验的 gh credential helper；不修改其他账号的凭据。
+3. 显式设置本仓库的 `GH_CONFIG_DIR` 并清除 `GH_TOKEN`、`GITHUB_TOKEN` 覆盖，确保 GitHub 业务身份和实际 Git 凭据均为 Ghost233。脚本核验 HTTPS origin 为 Ghost233/GhostContainerManager，并为每次 Git 远端调用使用已核验的 gh credential helper；不修改其他账号的凭据。
+4. 确认 `main` 已通过 CI（[ci.yml](../../.github/workflows/ci.yml)）的格式、分析、测试、脚本与构建检查；[release.yml](../../.github/workflows/release.yml) 在打包 DMG 前也会执行格式、分析、完整测试与脚本预检。
 
 ## 入口
 
 ```sh
-GH_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gh-profiles/Ghost233" scripts/release.sh --dry-run
-GH_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gh-profiles/Ghost233" scripts/release.sh
+env -u GH_TOKEN -u GITHUB_TOKEN GH_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gh-profiles/Ghost233" scripts/release.sh --dry-run
+env -u GH_TOKEN -u GITHUB_TOKEN GH_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gh-profiles/Ghost233" scripts/release.sh
 ```
 
 空跑显示仓库、已手动选定的版本、tag 与完整 main 提交，不创建或推送 tag、不改工作区文件、不 fetch。身份切换仅用于仓库账号护栏。
@@ -39,7 +40,7 @@ GH_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gh-profiles/Ghost233" scripts/r
 
 发布完成以 GitHub Actions 和 GitHub Release 的远端证据为准。发布前的本地门禁、Mac 构建和打包预检仍按“发布前”执行。
 
-本机认证 gh 命令显式选择项目账号目录，按 AGENTS.md 核验 Ghost233；业务命令显式指定本仓库。CI 发布使用本仓库作用域的 `GITHUB_TOKEN`。
+本机认证 `gh` 命令显式清除 `GH_TOKEN`、`GITHUB_TOKEN` 并选择项目账号目录（`env -u GH_TOKEN -u GITHUB_TOKEN GH_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gh-profiles/Ghost233"`），按 `AGENTS.md` 核验 Ghost233；业务命令显式指定本仓库。CI 发布使用本仓库作用域的 `GITHUB_TOKEN`。
 
 ```sh
 gh run list -R Ghost233/GhostContainerManager --workflow release.yml --commit <发布提交>
