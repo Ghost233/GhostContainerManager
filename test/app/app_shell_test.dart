@@ -971,6 +971,61 @@ void main() {
     expect(find.widgetWithText(SidebarSection, 'Kubernetes'), findsOneWidget);
     expect(find.widgetWithText(SidebarSection, '系统'), findsOneWidget);
   });
+
+  testWidgets('Cmd+K 打开快速跳转面板、切页且不干扰 Cmd+F 或弹窗 Esc', (tester) async {
+    tester.view.physicalSize = const Size(1280, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await _pumpApp(tester, FakeContainerBridge());
+
+    // 侧栏触发按钮可打开面板。
+    await tester.tap(find.byKey(const Key('quick-jump-trigger')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('quick-jump-dialog')), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('quick-jump-dialog')), findsNothing);
+
+    // 聚焦搜索后 Cmd+F 仍聚焦列表搜索框。
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isTrue);
+
+    // Cmd+K 打开面板并跳转到「设置」。
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('quick-jump-dialog')), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('quick-jump-input')), '设置');
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('quick-jump-dialog')), findsNothing);
+    expect(find.byType(SettingsPage), findsOneWidget);
+    expect(
+      find.byKey(const Key('settings-global-auto-reclaim')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('降级横幅在窄窗双倍文字下不溢出', (tester) async {
+    tester.view.physicalSize = const Size(640, 600);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+    await _pumpApp(tester, FakeContainerBridge()..statusResult = _stopped());
+    expect(find.text('Docker 端点不可达，请检查 context 或引擎状态'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 Future<void> _openAllKubernetesResources(WidgetTester tester) async {

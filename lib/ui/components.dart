@@ -25,6 +25,17 @@ class SectionCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final hasActions = actions != null && actions!.isNotEmpty;
+    final largeText = MediaQuery.textScalerOf(context).scale(1) >= 1.5;
+    final titleText = Tooltip(
+      message: title,
+      child: Text(
+        title,
+        style: theme.textTheme.titleSmall,
+        maxLines: largeText ? 2 : 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+    );
     return Card(
       elevation: 0,
       margin: EdgeInsets.zero,
@@ -38,23 +49,38 @@ class SectionCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Tooltip(
-                    message: title,
-                    child: Text(
-                      title,
-                      style: theme.textTheme.titleSmall,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ),
-                ...?actions,
-              ],
-            ),
-            const SizedBox(height: 8),
+            if (!hasActions)
+              titleText
+            else
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  if (largeText || constraints.maxWidth < 340) {
+                    return Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        titleText,
+                        Wrap(
+                          spacing: 4,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: actions!,
+                        ),
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: [
+                      Expanded(child: titleText),
+                      const SizedBox(width: 8),
+                      ...?actions,
+                    ],
+                  );
+                },
+              ),
+            const SizedBox(height: 12),
             child,
           ],
         ),
@@ -104,7 +130,7 @@ class CopyValue extends StatelessWidget {
             onTap: () => _copy(context),
             borderRadius: BorderRadius.circular(4),
             child: Padding(
-              padding: const EdgeInsets.all(2),
+              padding: const EdgeInsets.all(4),
               child: Icon(
                 Icons.copy,
                 size: 14,
@@ -162,7 +188,7 @@ class _MaskedValueState extends State<MaskedValue> {
             onTap: () => setState(() => _shown = !_shown),
             borderRadius: BorderRadius.circular(4),
             child: Padding(
-              padding: const EdgeInsets.all(2),
+              padding: const EdgeInsets.all(4),
               child: Icon(
                 _shown ? Icons.visibility_off : Icons.visibility,
                 size: 14,
@@ -179,7 +205,7 @@ class _MaskedValueState extends State<MaskedValue> {
             onTap: () => _copy(context),
             borderRadius: BorderRadius.circular(4),
             child: Padding(
-              padding: const EdgeInsets.all(2),
+              padding: const EdgeInsets.all(4),
               child: Icon(
                 Icons.copy,
                 size: 14,
@@ -228,13 +254,15 @@ class SidebarSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 4),
       child: Text(
         title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: Theme.of(context).textTheme.labelSmall?.copyWith(
           color: GcmColors.textSecondary(context),
           fontWeight: FontWeight.w600,
-          letterSpacing: 0.5,
+          letterSpacing: 0.4,
         ),
       ),
     );
@@ -243,17 +271,30 @@ class SidebarSection extends StatelessWidget {
 
 /// 侧栏计数徽章（如容器运行中数）。
 class CountBadge extends StatelessWidget {
-  const CountBadge({super.key, required this.count, this.tone});
+  const CountBadge({
+    super.key,
+    required this.count,
+    this.tone,
+    this.foreground,
+  });
 
   final int count;
 
   /// 徽章底色；缺省用强调色容器。
   final Color? tone;
 
+  /// 徽章文字色；缺省按底色匹配高对比度语义前景色。
+  final Color? foreground;
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final background = tone ?? theme.colorScheme.secondaryContainer;
+    final textColor =
+        foreground ??
+        (tone == theme.colorScheme.errorContainer
+            ? theme.colorScheme.onErrorContainer
+            : theme.colorScheme.onSecondaryContainer);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
       decoration: BoxDecoration(
@@ -263,7 +304,9 @@ class CountBadge extends StatelessWidget {
       child: Text(
         '$count',
         style: theme.textTheme.labelSmall?.copyWith(
-          color: theme.colorScheme.onSecondaryContainer,
+          color: textColor,
+          fontWeight: FontWeight.w600,
+          fontFeatures: const [FontFeature.tabularFigures()],
         ),
       ),
     );

@@ -208,9 +208,94 @@ void main() {
       expect(find.text('工作'), findsOneWidget);
     });
 
-    testWidgets('计数徽章显示数量', (tester) async {
-      await tester.pumpWidget(_wrap(const CountBadge(count: 3)));
+    testWidgets('计数徽章显示数量并匹配错误前景色', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: GcmColors.desktopTheme(Brightness.light, null),
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Row(
+                children: [
+                  const CountBadge(count: 3),
+                  CountBadge(
+                    count: 2,
+                    tone: Theme.of(context).colorScheme.errorContainer,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
       expect(find.text('3'), findsOneWidget);
+      final errorText = tester.widget<Text>(find.text('2'));
+      expect(
+        errorText.style?.color,
+        Theme.of(tester.element(find.text('2'))).colorScheme.onErrorContainer,
+      );
+    });
+
+    testWidgets('侧栏选中态在明暗主题下保持高对比度', (tester) async {
+      double contrast(Color a, Color b) {
+        final l1 = a.computeLuminance();
+        final l2 = b.computeLuminance();
+        return l1 >= l2 ? (l1 + 0.05) / (l2 + 0.05) : (l2 + 0.05) / (l1 + 0.05);
+      }
+
+      for (final brightness in Brightness.values) {
+        for (final accent in [
+          const Color(0xFF007AFF),
+          const Color(0xFFFF2D55),
+          const Color(0xFFFFFFFF),
+          const Color(0xFF000000),
+        ]) {
+          await tester.pumpWidget(
+            MaterialApp(
+              key: ValueKey(('sidebar', brightness, accent)),
+              theme: GcmColors.desktopTheme(brightness, accent),
+              home: const Text('item'),
+            ),
+          );
+          final context = tester.element(find.text('item'));
+          final sidebar = GcmColors.surfaceSidebar(context);
+          final overlay = GcmColors.sidebarSelectedSurface(context);
+          final blended = Color.alphaBlend(overlay, sidebar);
+          expect(
+            contrast(Theme.of(context).colorScheme.onSurface, blended),
+            greaterThanOrEqualTo(4.5),
+            reason: '$brightness $accent',
+          );
+        }
+      }
+    });
+
+    testWidgets('SectionCard 在窄宽和双倍文字下带操作不溢出', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 480);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: GcmColors.desktopTheme(Brightness.dark, null),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              padding: const EdgeInsets.all(16),
+              child: SectionCard(
+                title: '较长的语义卡片标题用于检查换行与溢出',
+                actions: [
+                  OutlinedButton(onPressed: () {}, child: const Text('刷新')),
+                ],
+                child: const Text('正文内容'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
     });
   });
 

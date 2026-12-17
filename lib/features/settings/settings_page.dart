@@ -3,6 +3,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,12 +11,14 @@ import 'package:flutter/services.dart';
 import '../../app/menu_bar_controller.dart';
 import '../../mcp/tool_audit.dart';
 import '../../services/app_constants.dart';
+import '../../services/errors.dart';
+import '../../services/project_service.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/desktop_layout.dart';
 import '../../ui/text.dart';
-import 'mcp_settings_controller.dart';
 import '../system/readiness_controller.dart';
+import 'mcp_settings_controller.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
@@ -24,6 +27,7 @@ class SettingsPage extends StatefulWidget {
     required this.menuBar,
     this.readiness,
     this.layout,
+    this.projects,
     this.selectDirectory,
     this.mcpFirst = false,
   });
@@ -32,6 +36,7 @@ class SettingsPage extends StatefulWidget {
   final MenuBarController menuBar;
   final ReadinessController? readiness;
   final DesktopLayout? layout;
+  final ProjectService? projects;
   final Future<String?> Function()? selectDirectory;
   final bool mcpFirst;
 
@@ -89,6 +94,13 @@ class _SettingsPageState extends State<SettingsPage> {
                     ],
                     general,
                     const SizedBox(height: 24),
+                    if (widget.projects case final projects?) ...[
+                      _ReclamationPolicySection(
+                        key: const ValueKey('reclamation-policy'),
+                        projects: projects,
+                      ),
+                      const SizedBox(height: 24),
+                    ],
                     if (!widget.mcpFirst) ...[
                       mcpSection,
                       const SizedBox(height: 24),
@@ -140,19 +152,38 @@ class _GeneralSection extends StatelessWidget {
               const SizedBox(height: 8),
               ValueListenableBuilder<ThemeMode>(
                 valueListenable: desktopLayout.themeMode,
-                builder: (context, mode, _) => SegmentedButton<ThemeMode>(
-                  key: const Key('settings-theme-mode'),
-                  segments: const [
-                    ButtonSegment(value: ThemeMode.system, label: Text('跟随系统')),
-                    ButtonSegment(value: ThemeMode.light, label: Text('浅色')),
-                    ButtonSegment(value: ThemeMode.dark, label: Text('深色')),
-                  ],
-                  selected: {mode},
-                  onSelectionChanged: (selection) {
-                    if (selection.isNotEmpty) {
-                      desktopLayout.setThemeMode(selection.first);
-                    }
-                  },
+                builder: (context, mode, _) => LayoutBuilder(
+                  builder: (context, constraints) => SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minWidth: constraints.maxWidth,
+                      ),
+                      child: SegmentedButton<ThemeMode>(
+                        key: const Key('settings-theme-mode'),
+                        segments: const [
+                          ButtonSegment(
+                            value: ThemeMode.system,
+                            label: Text('跟随系统'),
+                          ),
+                          ButtonSegment(
+                            value: ThemeMode.light,
+                            label: Text('浅色'),
+                          ),
+                          ButtonSegment(
+                            value: ThemeMode.dark,
+                            label: Text('深色'),
+                          ),
+                        ],
+                        selected: {mode},
+                        onSelectionChanged: (selection) {
+                          if (selection.isNotEmpty) {
+                            desktopLayout.setThemeMode(selection.first);
+                          }
+                        },
+                      ),
+                    ),
+                  ),
                 ),
               ),
               const SizedBox(height: 8),
@@ -214,6 +245,14 @@ class _GeneralSection extends StatelessWidget {
                 padding: const EdgeInsets.only(top: 8),
                 child: _SettingsError(message: message),
               ),
+            const SizedBox(height: 12),
+            Text(
+              '关闭主窗口时会保留在 macOS 菜单栏运行；如需完全退出，请从菜单栏选择退出或按 ⌘Q。',
+              key: const Key('settings-window-close-note'),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: GcmColors.textSecondary(context),
+              ),
+            ),
             const SizedBox(height: 16),
             DropdownButtonFormField<String>(
               key: const Key('settings-language'),
@@ -233,6 +272,170 @@ class _GeneralSection extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _ReclamationPolicySection extends StatefulWidget {
+  const _ReclamationPolicySection({super.key, required this.projects});
+
+  final ProjectService projects;
+
+  @override
+  State<_ReclamationPolicySection> createState() =>
+      _ReclamationPolicySectionState();
+}
+
+class _ReclamationPolicySectionState extends State<_ReclamationPolicySection> {
+  int _generation = 0;
+  bool _loading = true;
+  bool _busy = false;
+  bool? _enabled;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadPolicy(notify: false));
+  }
+
+  @override
+  void didUpdateWidget(covariant _ReclamationPolicySection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.projects != widget.projects) {
+      _enabled = null;
+      unawaited(_loadPolicy(notify: false));
+    }
+  }
+
+  @override
+  void dispose() {
+    _generation++;
+    super.dispose();
+  }
+
+  Future<void> _loadPolicy({bool notify = true}) async {
+    final generation = ++_generation;
+    _loading = true;
+    _error = null;
+    if (notify && mounted) setState(() {});
+    try {
+      final paths = await widget.projects.registeredCleanupDirectories();
+      if (!mounted || generation != _generation) return;
+      final probes = <String>[
+        ...paths,
+        if (paths.isEmpty) Platform.environment['HOME'] ?? '/',
+      ];
+      Object? lastError;
+      for (final probe in probes) {
+        if (probe.isEmpty) continue;
+        try {
+          final policy = await widget.projects.readDirectoryCleanupPolicy(
+            probe,
+          );
+          if (!mounted || generation != _generation) return;
+          setState(() {
+            _enabled = policy.imageHistoryGlobalEnabled;
+            _loading = false;
+          });
+          return;
+        } on Object catch (error) {
+          // 某个目录缺失或不可核实时尝试下一个候选。
+          lastError = error;
+        }
+      }
+      if (!mounted || generation != _generation) return;
+      setState(() {
+        _loading = false;
+        _error = lastError == null
+            ? '当前无法读取全局 A 级自动回收策略'
+            : '读取全局 A 级自动回收策略失败：'
+                  '${lastError is GcmException ? lastError.message : '$lastError'}';
+      });
+    } on Object catch (error) {
+      if (!mounted || generation != _generation) return;
+      setState(() {
+        _loading = false;
+        _error =
+            '读取全局 A 级自动回收策略失败：'
+            '${error is GcmException ? error.message : '$error'}';
+      });
+    }
+  }
+
+  Future<void> _toggle(bool enabled) async {
+    if (_busy || _loading) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await widget.projects.setImageHistoryGlobalEnabled(enabled);
+      if (!mounted) return;
+      setState(() => _enabled = enabled);
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _error =
+            '更新全局 A 级自动回收失败：'
+            '${error is GcmException ? error.message : '$error'}';
+      });
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return SectionCard(
+      title: '资源回收',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SwitchListTile(
+            key: const Key('settings-global-auto-reclaim'),
+            contentPadding: EdgeInsets.zero,
+            title: const Text('全局 A 级自动回收'),
+            subtitle: Text(
+              _loading
+                  ? '正在读取全局自动回收策略…'
+                  : '自动清理已被新版本替换的旧镜像（全应用生效）。关闭后，尚未提交的回收停止。',
+            ),
+            value: _enabled ?? false,
+            onChanged: _loading || _busy || _enabled == null
+                ? null
+                : (value) => unawaited(_toggle(value)),
+          ),
+          if (_busy)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                '正在保存回收策略…',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: GcmColors.textSecondary(context),
+                ),
+              ),
+            ),
+          if (_error case final message?)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(child: _SettingsError(message: message)),
+                  if (!_loading && !_busy && _enabled == null) ...[
+                    const SizedBox(width: 8),
+                    OutlinedButton(
+                      onPressed: () => unawaited(_loadPolicy()),
+                      child: const Text('重试'),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+        ],
       ),
     );
   }

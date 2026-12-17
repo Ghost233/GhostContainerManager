@@ -26,11 +26,13 @@ import '../services/kubernetes_service.dart';
 import '../services/mount_service.dart';
 import '../services/network_service.dart';
 import '../services/project_service.dart';
+import '../services/registry_service.dart';
 import '../services/system_service.dart';
 import '../ui/colors.dart';
 import '../ui/components.dart';
 import '../ui/desktop_layout.dart';
 import 'menu_bar_controller.dart';
+import 'quick_jump_palette.dart';
 
 /// 内部路由枚举，替代易漂移的中文字符串硬编码。
 enum GcmRoute {
@@ -91,6 +93,8 @@ class AppShell extends StatefulWidget {
     this.initialIndex = 0,
     this.layout,
     this.refreshSignal,
+    this.system,
+    this.registry,
   });
 
   final ReadinessController readiness;
@@ -121,6 +125,10 @@ class AppShell extends StatefulWidget {
   /// 可选外部刷新信号（如 ResourceChangeBus）。
   final Listenable? refreshSignal;
 
+  /// 可选运行时诊断与本地镜像仓库服务（传入后在「运行时」页展示扩展卡片）。
+  final SystemService? system;
+  final RegistryService? registry;
+
   @override
   State<AppShell> createState() => _AppShellState();
 }
@@ -128,6 +136,7 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> {
   late int _selected = _clampIndex(widget.initialIndex);
   late final DesktopLayout _layout = widget.layout ?? DesktopLayout();
+  final _scaffoldKey = GlobalKey<ScaffoldState>();
   late final StreamSubscription<String> _navigationSubscription;
   late final StreamSubscription<String> _errorSubscription;
   final ValueNotifier<int> _refreshTick = ValueNotifier<int>(0);
@@ -135,6 +144,7 @@ class _AppShellState extends State<AppShell> {
     GcmRoute.values.length,
     null,
   );
+  bool _quickJumpOpen = false;
 
   static int _clampIndex(int index) {
     if (index < 0 || index >= GcmRoute.values.length) return 0;
@@ -211,6 +221,81 @@ class _AppShellState extends State<AppShell> {
     setState(() => _selected = route.index);
   }
 
+  void _openContainer(String id) {
+    _selectRoute(GcmRoute.containers);
+  }
+
+  void _openDirectory(String path) {
+    _selectRoute(GcmRoute.directories);
+  }
+
+  static List<String> _routeKeywords(GcmRoute route) => switch (route) {
+    GcmRoute.containers => const ['container', 'ps', 'docker'],
+    GcmRoute.directories => const ['directory', 'project', 'workspace', 'dir'],
+    GcmRoute.compose => const ['stack', 'service'],
+    GcmRoute.images => const ['image', 'pull', 'tag'],
+    GcmRoute.mounts => const ['volume', 'bind', 'storage'],
+    GcmRoute.networks => const ['network', 'bridge'],
+    GcmRoute.runtime => const [
+      'docker',
+      'engine',
+      'system',
+      'disk',
+      'registry',
+    ],
+    GcmRoute.settings => const ['preferences', 'config', 'theme'],
+    GcmRoute.mcp => const ['server', 'tools', 'agent'],
+    GcmRoute.kubernetes => const ['k8s', 'pod', 'deployment', 'cluster'],
+    GcmRoute.reclamation => const ['cleanup', 'reclaim', 'prune'],
+  };
+
+  void _openQuickJump() {
+    if (_quickJumpOpen || !mounted) return;
+    final dialogContext = _scaffoldKey.currentContext ?? context;
+    if (ModalRoute.of(dialogContext)?.isCurrent == false) return;
+    _quickJumpOpen = true;
+    unawaited(_runQuickJump(dialogContext));
+  }
+
+  Future<void> _runQuickJump(BuildContext dialogContext) async {
+    final QuickJumpTarget? target;
+    try {
+      final ready = widget.readiness.readiness?.ready == true;
+      target = await showQuickJumpPalette(
+        dialogContext,
+        currentPageId: GcmRoute.values[_selected].name,
+        pages: [
+          for (final route in GcmRoute.values)
+            QuickJumpPageEntry(
+              id: route.name,
+              label: route.label,
+              icon: route.icon,
+              keywords: _routeKeywords(route),
+            ),
+        ],
+        initialContainers: widget.containers.currentContainers,
+        loadDirectories: widget.projects.registeredCleanupDirectories,
+        loadContainers: ready
+            ? () => widget.containers.listContainers(
+                const ContainerQuery(includeStopped: false),
+              )
+            : null,
+      );
+    } finally {
+      _quickJumpOpen = false;
+    }
+    if (!mounted || target == null) return;
+    switch (target) {
+      case QuickJumpRouteTarget(:final routeId):
+        final route = GcmRoute.fromName(routeId);
+        if (route != null) _selectRoute(route);
+      case QuickJumpDirectoryTarget(:final path):
+        _openDirectory(path);
+      case QuickJumpContainerTarget(:final id):
+        _openContainer(id);
+    }
+  }
+
   void _refreshActivePage() {
     _refreshTick.value++;
     final route = GcmRoute.values[_selected];
@@ -237,6 +322,110 @@ class _AppShellState extends State<AppShell> {
     '系统': [GcmRoute.runtime, GcmRoute.mcp, GcmRoute.settings],
   };
 
+  Widget _quickJumpTrigger(BuildContext context, bool compact) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final trigger = compact
+        ? Padding(
+            padding: const EdgeInsets.fromLTRB(8, 2, 8, 4),
+            child: IconButton(
+              key: const Key('quick-jump-trigger'),
+              tooltip: '快速跳转 (⌘K)',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 30),
+              icon: Icon(
+                Icons.search,
+                size: 16,
+                color: scheme.onSurfaceVariant,
+              ),
+              onPressed: _openQuickJump,
+            ),
+          )
+        : Padding(
+            padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final showShortcut =
+                    MediaQuery.textScalerOf(context).scale(1) < 1.4 &&
+                    constraints.maxWidth >= 140;
+                return Material(
+                  key: const Key('quick-jump-trigger'),
+                  color: GcmColors.sidebarControlSurface(context),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(7),
+                    side: BorderSide(color: scheme.outlineVariant),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Tooltip(
+                    message: '快速跳转 (⌘K)',
+                    child: InkWell(
+                      onTap: _openQuickJump,
+                      canRequestFocus: false,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 5,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.search,
+                              size: 14,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                '快速跳转',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: GcmColors.textSecondary(context),
+                                ),
+                              ),
+                            ),
+                            if (showShortcut) ...[
+                              const SizedBox(width: 4),
+                              DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: GcmColors.surfaceSidebar(context),
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                    color: scheme.outlineVariant,
+                                  ),
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 1,
+                                  ),
+                                  child: Text(
+                                    '⌘K',
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: GcmColors.textSecondary(context),
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          );
+    return Focus(
+      canRequestFocus: false,
+      descendantsAreFocusable: false,
+      skipTraversal: true,
+      child: trigger,
+    );
+  }
+
   Widget _sidebarItem(
     BuildContext context,
     GcmRoute route,
@@ -247,28 +436,36 @@ class _AppShellState extends State<AppShell> {
     final selected = route.index == _selected;
     final iconColor = selected ? scheme.primary : scheme.onSurfaceVariant;
     final icon = Icon(route.icon, size: 16, color: iconColor);
-    final pillColor = selected
-        ? scheme.primary.withValues(alpha: 0.14)
-        : Colors.transparent;
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(7),
+    );
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
       child: Material(
-        color: pillColor,
-        borderRadius: BorderRadius.circular(7),
+        type: selected ? MaterialType.canvas : MaterialType.transparency,
+        color: selected ? GcmColors.sidebarSelectedSurface(context) : null,
+        shape: shape,
+        clipBehavior: Clip.antiAlias,
         child: Semantics(
           selected: selected,
           child: compact
               ? IconButton(
                   tooltip: route.label,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 36,
+                    minHeight: 34,
+                  ),
                   onPressed: () => _selectRoute(route),
                   icon: icon,
                 )
               : ListTile(
                   dense: true,
+                  shape: shape,
                   selected: selected,
                   selectedColor: scheme.onSurface,
-                  minTileHeight: 30,
+                  minTileHeight: 29,
                   minVerticalPadding: 2,
                   contentPadding: const EdgeInsets.symmetric(horizontal: 8),
                   visualDensity: VisualDensity.compact,
@@ -328,18 +525,22 @@ class _AppShellState extends State<AppShell> {
                 final running = (snapshot.data ?? const [])
                     .where((c) => c.state == ContainerState.running)
                     .length;
-                return ListView(
+                return SingleChildScrollView(
                   padding: const EdgeInsets.only(bottom: 8),
-                  children: [
-                    for (final group in _groups.entries) ...[
-                      if (compact)
-                        const Divider(indent: 10, endIndent: 10)
-                      else
-                        SidebarSection(title: group.key),
-                      for (final route in group.value)
-                        _sidebarItem(context, route, compact, running),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _quickJumpTrigger(context, compact),
+                      for (final group in _groups.entries) ...[
+                        if (compact)
+                          const Divider(indent: 10, endIndent: 10)
+                        else
+                          SidebarSection(title: group.key),
+                        for (final route in group.value)
+                          _sidebarItem(context, route, compact, running),
+                      ],
                     ],
-                  ],
+                  ),
                 );
               },
             ),
@@ -379,6 +580,8 @@ class _AppShellState extends State<AppShell> {
       bindings: {
         const SingleActivator(LogicalKeyboardKey.comma, meta: true): () =>
             _selectRoute(GcmRoute.settings),
+        const SingleActivator(LogicalKeyboardKey.keyK, meta: true):
+            _openQuickJump,
         const SingleActivator(LogicalKeyboardKey.keyR, meta: true):
             _refreshActivePage,
         const SingleActivator(
@@ -398,6 +601,7 @@ class _AppShellState extends State<AppShell> {
           },
       },
       child: Scaffold(
+        key: _scaffoldKey,
         body: ListenableBuilder(
           listenable: _layout,
           builder: (context, _) => LayoutBuilder(
@@ -522,7 +726,7 @@ class _AppShellState extends State<AppShell> {
           service: widget.kubernetes,
           containers: widget.containers,
           layout: _layout,
-          onOpenContainer: (_) => _selectRoute(GcmRoute.containers),
+          onOpenContainer: _openContainer,
         );
       case GcmRoute.compose:
         return ComposePage(
@@ -575,13 +779,18 @@ class _AppShellState extends State<AppShell> {
           onUnregisterDirectory: widget.projects.unregisterDirectory,
         );
       case GcmRoute.runtime:
-        return RuntimePage(controller: widget.readiness);
+        return RuntimePage(
+          controller: widget.readiness,
+          system: widget.system,
+          registry: widget.registry,
+        );
       case GcmRoute.settings:
         return SettingsPage(
           mcp: widget.mcp,
           menuBar: widget.menuBar,
           readiness: widget.readiness,
           layout: _layout,
+          projects: widget.projects,
         );
       case GcmRoute.mcp:
         return SettingsPage(
@@ -589,6 +798,7 @@ class _AppShellState extends State<AppShell> {
           menuBar: widget.menuBar,
           readiness: widget.readiness,
           layout: _layout,
+          projects: widget.projects,
           mcpFirst: true,
         );
     }
@@ -648,8 +858,9 @@ class _SidebarStatusStrip extends StatelessWidget {
                       : 'Docker 未就绪',
                   child: InkWell(
                     onTap: onOpenRuntime,
+                    borderRadius: BorderRadius.circular(6),
                     child: Padding(
-                      padding: const EdgeInsets.all(4),
+                      padding: const EdgeInsets.all(6),
                       child: StateDot(state: runtimeState, size: 8),
                     ),
                   ),
@@ -660,8 +871,9 @@ class _SidebarStatusStrip extends StatelessWidget {
                       : 'MCP 未运行',
                   child: InkWell(
                     onTap: onOpenMcp,
+                    borderRadius: BorderRadius.circular(6),
                     child: Padding(
-                      padding: const EdgeInsets.all(4),
+                      padding: const EdgeInsets.all(6),
                       child: StateDot(state: mcpState, size: 8),
                     ),
                   ),
@@ -676,10 +888,10 @@ class _SidebarStatusStrip extends StatelessWidget {
           decoration: BoxDecoration(
             border: Border(top: BorderSide(color: theme.dividerColor)),
           ),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
           child: Wrap(
-            spacing: 8,
-            runSpacing: 4,
+            spacing: 4,
+            runSpacing: 2,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               InkWell(
@@ -687,18 +899,22 @@ class _SidebarStatusStrip extends StatelessWidget {
                 borderRadius: BorderRadius.circular(4),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 4,
-                    vertical: 2,
+                    horizontal: 3,
+                    vertical: 1,
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       StateDot(state: runtimeState, size: 8),
                       const SizedBox(width: 6),
-                      Text(
-                        level == ReadinessLevel.ready ? 'Docker' : '离线',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: GcmColors.textSecondary(context),
+                      Flexible(
+                        child: Text(
+                          level == ReadinessLevel.ready ? 'Docker' : '离线',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: GcmColors.textSecondary(context),
+                          ),
                         ),
                       ),
                     ],
@@ -710,22 +926,24 @@ class _SidebarStatusStrip extends StatelessWidget {
                 borderRadius: BorderRadius.circular(4),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 4,
-                    vertical: 2,
+                    horizontal: 3,
+                    vertical: 1,
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       StateDot(state: mcpState, size: 8),
                       const SizedBox(width: 6),
-                      Text(
-                        mcp.running
-                            ? 'MCP :${mcp.boundPort ?? mcp.port}'
-                            : 'MCP 停用',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: GcmColors.textSecondary(context),
+                      Flexible(
+                        child: Text(
+                          mcp.running
+                              ? 'MCP :${mcp.boundPort ?? mcp.port}'
+                              : 'MCP 停用',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: GcmColors.textSecondary(context),
+                          ),
                         ),
                       ),
                     ],
@@ -740,6 +958,7 @@ class _SidebarStatusStrip extends StatelessWidget {
                     child: CountBadge(
                       count: abnormalCount,
                       tone: theme.colorScheme.errorContainer,
+                      foreground: theme.colorScheme.onErrorContainer,
                     ),
                   ),
                 ),
@@ -767,32 +986,67 @@ class _DegradedBanner extends StatelessWidget {
     return Material(
       color: theme.colorScheme.secondaryContainer,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
-        child: Row(
-          children: [
-            Icon(
-              Icons.warning_amber_outlined,
-              size: 16,
-              color: theme.colorScheme.onSecondaryContainer,
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                'Docker 端点不可达，请检查 context 或引擎状态',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSecondaryContainer,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final stacked =
+                constraints.maxWidth < 540 ||
+                MediaQuery.textScalerOf(context).scale(1) >= 1.5;
+            final message = Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Icon(
+                    Icons.warning_amber_outlined,
+                    size: 16,
+                    color: theme.colorScheme.onSecondaryContainer,
+                  ),
                 ),
-              ),
-            ),
-            TextButton(onPressed: onOpenRuntime, child: const Text('打开引导检查')),
-            const SizedBox(width: 8),
-            FilledButton(
-              onPressed: controller.busy
-                  ? null
-                  : () => unawaited(controller.refresh()),
-              child: Text(controller.busy ? '正在处理…' : '检查连接'),
-            ),
-          ],
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Docker 端点不可达，请检查 context 或引擎状态',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSecondaryContainer,
+                    ),
+                  ),
+                ),
+              ],
+            );
+            final actions = Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                TextButton(
+                  onPressed: onOpenRuntime,
+                  child: const Text('打开引导检查'),
+                ),
+                FilledButton(
+                  onPressed: controller.busy
+                      ? null
+                      : () => unawaited(controller.refresh()),
+                  child: Text(controller.busy ? '正在处理…' : '检查连接'),
+                ),
+              ],
+            );
+            if (stacked) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [message, const SizedBox(height: 6), actions],
+              );
+            }
+            return Row(
+              children: [
+                Expanded(child: message),
+                const SizedBox(width: 8),
+                actions,
+              ],
+            );
+          },
         ),
       ),
     );
