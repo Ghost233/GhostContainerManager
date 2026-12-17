@@ -16,7 +16,10 @@ import 'package:mcp_dart/mcp_dart.dart';
 import '../tool_catalog.dart';
 import '../tool_registrar.dart';
 
+import '../../services/compose_service.dart';
+import '../../services/container_service.dart';
 import '../../services/errors.dart';
+import '../../services/project_service.dart';
 import '../../services/system_parser.dart';
 import '../../services/system_service.dart';
 
@@ -57,14 +60,37 @@ Future<CallToolResult> guardToolCall(
 String _versionText(RuntimeVersion? v) => v?.toString() ?? '-';
 
 /// Registers the system domain tools on [service].
-void registerSystemTools(ToolRegistrar service, SystemService systemService) {
+void registerSystemTools(
+  ToolRegistrar service,
+  SystemService systemService, {
+  ContainerService? containerService,
+  ComposeService? composeService,
+  ProjectService? projectService,
+}) {
   registerCatalogTool(
     service,
     'system_status',
     callback: (args, extra) => guardToolCall(() async {
       final info = await systemService.status();
+      final data = info.toJson();
+      if (containerService != null && info.readiness.ready) {
+        final engineId = await containerService.readEngineId();
+        if (engineId != null) data['engineId'] = engineId;
+      }
+      if (composeService != null &&
+          info.readiness.level != ReadinessLevel.notInstalled) {
+        try {
+          final compose = await composeService.detect();
+          data['compose'] = <String, Object?>{
+            'installed': compose.installed,
+            'detail': compose.detail,
+          };
+        } on Object {
+          // Best-effort enrichment; readiness status remains authoritative.
+        }
+      }
       return (
-        data: info.toJson(),
+        data: data,
         summary:
             '运行时级别 ${info.readiness.level.name}（ready=${info.readiness.ready}，'
             'versionSupported=${info.readiness.versionSupported}）；'
@@ -99,4 +125,32 @@ void registerSystemTools(ToolRegistrar service, SystemService systemService) {
       );
     }),
   );
+
+  if (projectService != null) {
+    registerCatalogTool(
+      service,
+      'system_df',
+      callback: (args, extra) => guardToolCall(() async {
+        final totalBytes = await projectService.diskUsageBytes();
+        final breakdown = await projectService.reclamationDiskUsage();
+        final available =
+            totalBytes != null ||
+            breakdown.images != null ||
+            breakdown.volumes != null;
+        return (
+          data: <String, Object?>{
+            'available': available,
+            'totalBytes': ?totalBytes,
+            'imagesBytes': ?breakdown.images,
+            'volumesBytes': ?breakdown.volumes,
+          },
+          summary: available
+              ? 'Docker 磁盘占用：总计 ${totalBytes ?? '-'} 字节'
+                    '（镜像 ${breakdown.images ?? '-'} 字节，'
+                    '本地卷 ${breakdown.volumes ?? '-'} 字节）'
+              : '无法读取 Docker 磁盘占用统计',
+        );
+      }),
+    );
+  }
 }

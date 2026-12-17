@@ -53,8 +53,23 @@ void main() {
   });
 
   group('tool catalog', () {
-    test('71 entries across nine domains', () {
-      expect(kToolCatalog, hasLength(71));
+    test('91 entries across nine domains', () {
+      expect(kToolCatalog, hasLength(91));
+      expect(kToolCatalog, <ToolCatalogEntry>[
+        ...systemCatalog,
+        ...containerCatalog,
+        ...imageCatalog,
+        ...mountCatalog,
+        ...networkCatalog,
+        ...composeCatalog,
+        ...projectCatalog,
+        ...registryCatalog,
+        ...kubernetesCatalog,
+      ]);
+      expect(kToolCatalog.map((e) => e.name).toSet(), hasLength(91));
+      for (final entry in kToolCatalog) {
+        expect(identical(catalogEntryByName(entry.name), entry), isTrue);
+      }
       final byDomain = catalogByDomain();
       expect(byDomain.keys, <String>[
         'system',
@@ -67,15 +82,15 @@ void main() {
         'registry',
         'kubernetes',
       ]);
-      expect(byDomain['system'], hasLength(3));
+      expect(byDomain['system'], hasLength(4));
       expect(byDomain['container'], hasLength(11));
-      expect(byDomain['image'], hasLength(7));
-      expect(byDomain['mount'], hasLength(2));
+      expect(byDomain['image'], hasLength(8));
+      expect(byDomain['mount'], hasLength(3));
       expect(byDomain['network'], hasLength(2));
-      expect(byDomain['compose'], hasLength(12));
-      expect(byDomain['project'], hasLength(19));
+      expect(byDomain['compose'], hasLength(13));
+      expect(byDomain['project'], hasLength(24));
       expect(byDomain['registry'], hasLength(3));
-      expect(byDomain['kubernetes'], hasLength(12));
+      expect(byDomain['kubernetes'], hasLength(23));
     });
 
     test('catalogEntryByName resolves known and rejects unknown', () {
@@ -127,9 +142,15 @@ void main() {
     );
 
     test('entry domain matches the tool name prefix', () {
+      const explicitDomainExceptions = <String, String>{
+        'directory_list': 'project',
+        'resource_protection_list': 'project',
+      };
       for (final entry in kToolCatalog) {
+        final allowedException =
+            explicitDomainExceptions[entry.name] == entry.domain;
         expect(
-          entry.name.startsWith('${entry.domain}_'),
+          allowedException || entry.name.startsWith('${entry.domain}_'),
           isTrue,
           reason: '${entry.name} in domain ${entry.domain}',
         );
@@ -182,6 +203,7 @@ void main() {
         'system_status': true,
         'system_start': true,
         'system_stop': true,
+        'system_df': true,
         'container_list': true,
         'container_inspect': true,
         'container_logs': true,
@@ -200,8 +222,10 @@ void main() {
         'image_pull': true,
         'image_save': false,
         'image_load': false,
+        'image_archive_checksum': true,
         'mount_list': true,
         'mount_inspect': true,
+        'mount_volume_list': true,
         'network_list': true,
         'network_get': true,
         'compose_list': true,
@@ -216,6 +240,7 @@ void main() {
         'compose_logs': true,
         'compose_stop': true,
         'compose_down': true,
+        'compose_detect': true,
         'project_list': true,
         'project_get': true,
         'project_init': false,
@@ -235,6 +260,11 @@ void main() {
         'project_resource_release_keep': true,
         'project_publish': true,
         'project_restore': true,
+        'project_cleanup_preview': true,
+        'directory_list': true,
+        'resource_protection_list': true,
+        'project_image_history': true,
+        'project_build_logs': true,
         'registry_status': true,
         'registry_start': true,
         'registry_stop': true,
@@ -250,6 +280,17 @@ void main() {
         'kubernetes_workspace_test_status': true,
         'kubernetes_workspace_test_logs': true,
         'kubernetes_workspace_test_cancel': true,
+        'kubernetes_pod_logs': true,
+        'kubernetes_event_list': true,
+        'kubernetes_resource_get': true,
+        'kubernetes_workload_scale': true,
+        'kubernetes_workload_restart': false,
+        'kubernetes_resource_delete': false,
+        'kubernetes_terminal_pods_cleanup': false,
+        'kubernetes_joint_test_unbind': true,
+        'kubernetes_joint_test_delete': true,
+        'kubernetes_workspace_test_abandon': true,
+        'kubernetes_namespace_unregister_stale': true,
       };
       expect(kToolCatalog, hasLength(expected.length));
       for (final entry in kToolCatalog) {

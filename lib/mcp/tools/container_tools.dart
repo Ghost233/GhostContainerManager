@@ -15,12 +15,29 @@ import '../../services/errors.dart';
 import 'pagination.dart';
 import 'system_tools.dart';
 
+List<Map<String, Object?>> _publishedPortsJson(ContainerSnapshotInfo c) => c
+    .publishedPorts
+    .map(
+      (p) => <String, Object?>{
+        'hostAddress': p.hostAddress,
+        'hostPort': p.hostPort,
+        'containerPort': p.containerPort,
+        'proto': p.proto,
+      },
+    )
+    .toList(growable: false);
+
 Map<String, Object?> _containerSummaryJson(ContainerSnapshotInfo c) {
   return <String, Object?>{
     'id': c.id,
     'name': c.id,
+    'dockerId': ?c.dockerId,
     'image': c.image,
     'status': c.state.wireName,
+    'health': ?c.dockerHealth,
+    'failure': ?c.failure,
+    'kubernetesManaged': c.kubernetesManaged,
+    'ports': _publishedPortsJson(c),
     'labels': c.labels,
     'createdAt': c.createdAt?.toIso8601String(),
     'networks': c.networks
@@ -92,16 +109,7 @@ void registerContainerTools(
         'initCommand': c.initCommand,
         'initArguments': c.initArguments,
         'environment': c.environment,
-        'publishedPorts': c.publishedPorts
-            .map(
-              (p) => <String, Object?>{
-                'hostAddress': p.hostAddress,
-                'hostPort': p.hostPort,
-                'containerPort': p.containerPort,
-                'proto': p.proto,
-              },
-            )
-            .toList(growable: false),
+        'publishedPorts': _publishedPortsJson(c),
         'stopSignal': c.stopSignal,
         'configuration': c.rawConfiguration,
       };
@@ -226,7 +234,7 @@ void registerContainerTools(
     'container_start',
     callback: (args, extra) => guardToolCall(() async {
       final id = args['id'] as String;
-      await containerService.start(id);
+      await containerService.start(id, dockerId: args['dockerId'] as String?);
       return (
         data: <String, Object?>{'id': id, 'status': 'running'},
         summary: '容器 $id 已启动',
@@ -243,6 +251,7 @@ void registerContainerTools(
       final stoppedGracefully = await containerService.stop(
         id,
         timeoutSeconds: timeout,
+        dockerId: args['dockerId'] as String?,
       );
       return (
         data: <String, Object?>{
@@ -263,6 +272,7 @@ void registerContainerTools(
       await containerService.restart(
         id,
         timeoutSeconds: args['timeoutSeconds'] as int? ?? 5,
+        dockerId: args['dockerId'] as String?,
       );
       return (
         data: <String, Object?>{'id': id, 'status': 'running'},
@@ -290,7 +300,11 @@ void registerContainerTools(
     'container_delete',
     callback: (args, extra) => guardToolCall(() async {
       final id = args['id'] as String;
-      await containerService.delete(id, force: args['force'] == true);
+      await containerService.delete(
+        id,
+        force: args['force'] == true,
+        dockerId: args['dockerId'] as String?,
+      );
       return (
         data: <String, Object?>{'id': id, 'deleted': true},
         summary: '容器 $id 已删除',
@@ -315,6 +329,7 @@ void registerContainerTools(
           // 文档），代码侧统一为 60。
           timeoutSeconds: args['timeoutSeconds'] as int? ?? 60,
           workdir: args['workdir'] as String?,
+          user: args['user'] as String?,
           env:
               (args['env'] as Map?)?.map(
                 (key, value) => MapEntry(key as String, value as String),

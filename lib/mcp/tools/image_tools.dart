@@ -239,6 +239,19 @@ void registerImageTools(ToolRegistrar service, ImageService imageService) {
       );
     }),
   );
+  registerCatalogTool(
+    service,
+    'image_archive_checksum',
+    callback: (args, extra) => guardToolCall(() async {
+      extra.signal.throwIfAborted();
+      final path = args['path'] as String;
+      final digest = await imageService.archives.checksum(path);
+      return (
+        data: <String, Object?>{'path': path, 'sha256': digest},
+        summary: '镜像归档 $path 的 SHA-256 为 $digest。',
+      );
+    }),
+  );
 }
 
 DateTime? _auditTime(String? input) {
