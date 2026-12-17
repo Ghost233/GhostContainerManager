@@ -7,50 +7,50 @@ extension ResourceProtectionInventory on ProjectCleanup {
     String kind,
     KubernetesService? kubernetes,
   ) async {
-    try {
-      final engine = await _containers.readEngineId();
-      if (engine == null) return {};
-      final paths = await registry.registeredDirectories();
-      final registered = <String, List<String>>{};
-      final retained = <String>{};
-      for (final path in paths) {
-        if (!await Directory(path).exists()) continue;
+    final engine = await _containers.readEngineId();
+    if (engine == null) return {};
+    final paths = await registry.registeredDirectories();
+    final registered = <String, List<String>>{};
+    final retained = <String>{};
+    for (final path in paths) {
+      if (!await Directory(path).exists()) continue;
+      if (kind != 'image') {
         registered[path] = await registry.query(path);
-        if ((await registry.cleanupPolicy(path)).longTermRetention) {
-          retained.add(path);
-        }
       }
-      final owners = await registry.containerOwners();
-      final pendingDirectories = {
-        for (final intent in await registry.pendingIntents()) intent.directory,
-      };
-      final pendingCleanup = {
-        for (final record in await registry.retainedCleanupRecords())
-          if (record.engineId == engine && record.outcome.status.needsReadback)
-            record.id,
-      };
-      final observations = kind == 'image'
-          ? await _imageEvidence(registry, kubernetes, owners, engine)
-          : await _storageEvidence(registry, kind, registered, owners, engine);
-      if (await _containers.readEngineId() != engine) return {};
-      for (final entry in observations.entries) {
-        if (entry.value.paths.any(pendingDirectories.contains)) {
-          entry.value.reasons.add('operationPending');
-        }
-        if (kind != 'image' &&
-            pendingCleanup.contains(
-              kind == 'volume' ? 'docker:${entry.key}' : entry.key,
-            )) {
-          entry.value.reasons.add('deletePending');
-        }
+      if ((await registry.cleanupPolicy(path)).longTermRetention) {
+        retained.add(path);
       }
-      return {
-        for (final entry in observations.entries)
-          (kind: kind, identity: entry.key): entry.value.protection(retained),
-      };
-    } on Object {
-      return {};
     }
+    final owners = await registry.containerOwners();
+    final pendingDirectories = {
+      for (final intent in await registry.pendingIntents()) intent.directory,
+    };
+    final pendingCleanup = {
+      for (final record in await registry.retainedCleanupRecords())
+        if (record.engineId == engine && record.outcome.status.needsReadback)
+          record.id,
+    };
+    final observations = kind == 'image'
+        ? await _imageEvidence(registry, kubernetes, owners, engine)
+        : await _storageEvidence(registry, kind, registered, owners, engine);
+    if (await _containers.readEngineId() != engine) {
+      throw const GcmException(GcmErrorCode.conflict, 'Docker 引擎身份已变化，请重试。');
+    }
+    for (final entry in observations.entries) {
+      if (entry.value.paths.any(pendingDirectories.contains)) {
+        entry.value.reasons.add('operationPending');
+      }
+      if (kind != 'image' &&
+          pendingCleanup.contains(
+            kind == 'volume' ? 'docker:${entry.key}' : entry.key,
+          )) {
+        entry.value.reasons.add('deletePending');
+      }
+    }
+    return {
+      for (final entry in observations.entries)
+        (kind: kind, identity: entry.key): entry.value.protection(retained),
+    };
   }
 
   Future<Map<String, _ResourceEvidence>> _imageEvidence(
@@ -110,6 +110,9 @@ extension ResourceProtectionInventory on ProjectCleanup {
         evidence[image]?.addUsers([id], owners);
       }
     }
+    final directoryIdentities = <String, Future<String?>>{};
+    Future<String?> readIdentity(String path) => directoryIdentities
+        .putIfAbsent(path, () => registry.directoryIdentity(path));
     for (final record in records.where((row) => row.kind == 'image')) {
       final row = evidence[record.identity];
       if (row == null) continue;
@@ -117,8 +120,7 @@ extension ResourceProtectionInventory on ProjectCleanup {
       row.references.add('登记 · ${record.project} · ${record.reference}');
       final path = record.data['buildPath'];
       if (path is String) {
-        if (await registry.directoryIdentity(path) ==
-            record.data['buildDirectoryIdentity']) {
+        if (await readIdentity(path) == record.data['buildDirectoryIdentity']) {
           row.paths.add(path);
           row.reasons.add('replacementUnverified');
         } else {
@@ -151,9 +153,13 @@ extension ResourceProtectionInventory on ProjectCleanup {
         knownReferences: names,
         verifiedLocalDigests: verifiedDigests,
       );
-      row.reasons.addAll(
-        kubeEvidence?.reasons ?? const ['kubernetesImageInventoryIncomplete'],
-      );
+      if (kubernetes != null) {
+        row.reasons.addAll(
+          kubeEvidence?.reasons ?? const ['kubernetesImageInventoryIncomplete'],
+        );
+      } else if (kubeEvidence != null) {
+        row.reasons.addAll(kubeEvidence.reasons);
+      }
       row.references.addAll(kubeEvidence?.references ?? const []);
       if (kubeEvidence?.reasons.contains('kubernetesPodImageId') ?? false) {
         row.inUse = true;

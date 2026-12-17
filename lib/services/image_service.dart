@@ -36,13 +36,18 @@ class ImageDeletionBlocked extends GcmException {
 }
 
 class ImageService {
-  ImageService({required ContainerBridge bridge, this.deletionAudit})
-    : _bridge = bridge,
-      archives = ImageArchiveService(bridge);
+  ImageService({
+    required ContainerBridge bridge,
+    this.deletionAudit,
+    void Function()? onChanged,
+  }) : _bridge = bridge,
+       _onChanged = onChanged,
+       archives = ImageArchiveService(bridge, onChanged: onChanged);
 
   final ContainerBridge _bridge;
   final ImageArchiveService archives;
   final ImageDeletionAudit? deletionAudit;
+  final void Function()? _onChanged;
 
   Future<({bool keep, String? project})> Function(
     String reference,
@@ -153,6 +158,7 @@ class ImageService {
       // has no atomic compare-and-remove for tags.
       await _checkIdentity(auditedReference, imageId, expectedProject);
       await _deleteReference(auditedReference);
+      _onChanged?.call();
     } catch (error, stack) {
       final status = switch (error) {
         ImageDeletionBlocked(:final reason) => record(
@@ -203,9 +209,11 @@ class ImageService {
       );
     }
     try {
-      return await workspaceImagePresent(id)
-          ? (status: RetainedCleanupStatus.pending, reason: 'stillPresent')
-          : (status: RetainedCleanupStatus.deleted, reason: 'absenceVerified');
+      final absent = !await workspaceImagePresent(id);
+      if (absent) _onChanged?.call();
+      return absent
+          ? (status: RetainedCleanupStatus.deleted, reason: 'absenceVerified')
+          : (status: RetainedCleanupStatus.pending, reason: 'stillPresent');
     } on Object {
       return (
         status: RetainedCleanupStatus.pending,
@@ -264,13 +272,15 @@ class ImageService {
         return (result: result, reason: failure);
       }
     }
-    return _finishHistorySubmission(
+    final outcome = await _finishHistorySubmission(
       path,
       reference,
       imageId,
       failure,
       engineId: engineId,
     );
+    if (outcome.result == ImageDeletionResult.deleted) _onChanged?.call();
+    return outcome;
   }
 
   Future<({ImageDeletionResult result, String reason})?>
@@ -589,6 +599,7 @@ class ImageService {
       if (result['cancelled'] == true) {
         return const ImagePullCancelled();
       }
+      _onChanged?.call();
       return ImagePullCompleted(ImageInfo.fromMap(result));
     } on BridgeCallException catch (e) {
       throw mapImageFailure(e, operation: 'pull', reference: parsed.reference);

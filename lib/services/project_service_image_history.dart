@@ -77,25 +77,33 @@ extension ProjectServiceImageHistory on ProjectService {
           row['buildPath'] == scope.path &&
           row['buildDirectoryIdentity'] == directoryIdentity,
     );
+    final rowList = rows.toList(growable: false);
+    final byId = {
+      for (final row in rowList)
+        if (row['id'] is String) row['id']! as String: row,
+    };
     final oldReference = rollbackReference ?? currentReference;
-    final old = rows
+    final old = rowList
         .where(
           (row) =>
               row['reference'] == oldReference &&
               row['identity'] == previousImageId,
         )
-        .singleOrNull;
-    final current = rows
+        .lastOrNull;
+    final current = rowList
         .where(
           (row) =>
               row['reference'] == currentReference &&
               row['identity'] == currentImageId,
         )
-        .singleOrNull;
-    if (old == null ||
-        current == null ||
-        (rollbackReference == null &&
-            current['buildPredecessor'] != old['id'])) {
+        .lastOrNull;
+    if (old == null || current == null) return null;
+    if (rollbackReference == null &&
+        !_hasBuildPredecessor(
+          current['buildPredecessor'] as String?,
+          old['id']! as String,
+          byId,
+        )) {
       return null;
     }
     return (
@@ -108,11 +116,26 @@ extension ProjectServiceImageHistory on ProjectService {
     );
   }
 
+  static bool _hasBuildPredecessor(
+    String? startId,
+    String targetId,
+    Map<String, Map<String, Object?>> byId,
+  ) {
+    final visited = <String>{};
+    var cursor = startId;
+    while (cursor != null && visited.add(cursor)) {
+      if (cursor == targetId) return true;
+      cursor = byId[cursor]?['buildPredecessor'] as String?;
+    }
+    return false;
+  }
+
   /// Only internal rollout code supplies replacement and static-reference proof.
   Future<List<Map<String, Object?>>> reclaimImageHistory({
     required Iterable<ImageHistoryReplacement> replacements,
     required ReadImageHistoryReplacement readReplacement,
     required Future<KubernetesImageReferences> Function() readKubernetesImages,
+    bool requireKubernetes = true,
   }) async {
     final selected = await Future.wait(
       replacements.map((replacement) async {
@@ -146,6 +169,7 @@ extension ProjectServiceImageHistory on ProjectService {
             replacement,
             readReplacement,
             readKubernetesImages,
+            requireKubernetes: requireKubernetes,
           ),
     ];
   }

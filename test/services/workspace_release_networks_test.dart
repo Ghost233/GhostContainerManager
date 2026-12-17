@@ -266,4 +266,54 @@ void main() {
       expect(bridge.removals, [id]);
     },
   );
+
+  test('stopped container with empty NetworkID does not cause attachmentsUnverified', () async {
+    final temp = await Directory.systemTemp.createTemp('gcm-network-stopped-');
+    addTearDown(() => temp.delete(recursive: true));
+    final path = await temp.resolveSymbolicLinks();
+    final registry = DirectoryRegistry(File('$path/registry.json'));
+    final bridge = NetworkBridge();
+    final stoppedId = List.filled(64, 'd').join();
+    final payload = snapshotPayload(
+      id: 'unrelated-stopped-1',
+      status: 'stopped',
+      ip: null,
+    );
+    (payload['configuration'] as Map<String, Object?>)['docker'] = {
+      'Id': stoppedId,
+      'State': {'Status': 'exited', 'Running': false},
+      'HostConfig': {'AutoRemove': false},
+      'NetworkSettings': {
+        'Networks': {
+          'bridge': {'NetworkID': ''},
+        },
+      },
+    };
+    bridge.containers.add(payload);
+    final containers = ContainerService(bridge: bridge);
+    addTearDown(containers.dispose);
+    final images = ImageService(bridge: bridge);
+    final cli = FakeProjectCli()..onRun = (args) => bridge.cliRun(args);
+    final service = ProjectService(
+      cli: cli,
+      containerService: containers,
+      imageService: images,
+      directoryRegistry: registry,
+      resourceDirectory: '$path/resources',
+      readComposeNetworkReferences: (_, _, _) async => const [],
+    );
+    await registry.register(path, 'compose-network:${bridge.networkId}');
+    final report = await service.previewDirectoryCleanup(
+      path: path,
+      mode: CleanupPreviewMode.workspace,
+    );
+    expect(
+      report['confirmationRequired'],
+      contains(containsPair('id', bridge.networkId)),
+    );
+    expect(
+      report['retained'],
+      isNot(contains(containsPair('reason', 'attachmentsUnverified'))),
+    );
+  });
 }

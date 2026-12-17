@@ -148,6 +148,7 @@ class ComposeService {
     this.projectService,
     this.kubernetes,
     int maxOutputBytes = defaultMaxOutputBytes,
+    this.onChanged,
   }) : _bridge = bridge,
        _containerService = containerService,
        _directoryRegistry = directoryRegistry,
@@ -158,11 +159,33 @@ class ComposeService {
   final DirectoryRegistry? _directoryRegistry;
   final ProjectService? projectService;
   final KubernetesService? kubernetes;
+  final void Function()? onChanged;
   final _tasks = <String, _ComposeTask>{};
+  ({DateTime at, Future<_ComposeStaticSnapshot> future})? _staticSnapshotCache;
 
   /// Same 64 KiB cap as container_exec (#19 shell/pty analogy).
   static const int defaultMaxOutputBytes = 64 * 1024;
+  static const int maxCompletedTasks = 100;
   final int maxOutputBytes;
+
+  void _pruneCompletedTasks() {
+    var completedCount = 0;
+    for (final task in _tasks.values) {
+      if (task.done.isCompleted) completedCount++;
+    }
+    if (completedCount <= maxCompletedTasks) return;
+    var toRemove = completedCount - maxCompletedTasks;
+    final keysToRemove = <String>[];
+    for (final entry in _tasks.entries) {
+      if (entry.value.done.isCompleted) {
+        keysToRemove.add(entry.key);
+        if (--toRemove == 0) break;
+      }
+    }
+    for (final key in keysToRemove) {
+      _tasks.remove(key);
+    }
+  }
 
   static const String projectLabel = 'com.docker.compose.project';
   static const String serviceLabel = 'com.docker.compose.service';
@@ -504,8 +527,7 @@ class ComposeService {
         source: 'cli',
       );
     }
-    if (result.outputMayBeIncomplete ||
-        (requireComplete && result.stderr.trim().isNotEmpty)) {
+    if (result.outputMayBeIncomplete) {
       throw const GcmException(
         GcmErrorCode.internal,
         'Compose effective configuration output is incomplete.',
@@ -1260,12 +1282,17 @@ class ComposeService {
           verified = false;
           break;
         }
-        for (final value in networks.values) {
+        for (final netEntry in networks.entries) {
+          final value = netEntry.value;
           if (value is! Map || value['NetworkID'] is! String) {
             verified = false;
             break;
           }
-          if (value['NetworkID'] == entry.key) {
+          final networkId = value['NetworkID'] as String;
+          if (networkId == entry.key ||
+              (networkId.isEmpty &&
+                  container.state != ContainerState.running &&
+                  netEntry.key == row['Name'])) {
             observed.add(container.dockerId!);
             if (container.labels[projectLabel] != scope.project ||
                 !owned.contains(container.dockerId)) {
@@ -1274,10 +1301,7 @@ class ComposeService {
           }
         }
       }
-      if (verified &&
-          observed.isNotEmpty &&
-          observed.length == attached.length &&
-          observed.containsAll(attached.keys)) {
+      if (verified && observed.containsAll(attached.keys)) {
         ids.add(entry.key);
       }
     }
@@ -1474,6 +1498,8 @@ class ComposeService {
         source: 'cli',
       );
     }
+    _staticSnapshotCache = null;
+    onChanged?.call();
     final truncated = _truncate(output);
     return ComposeRunResult(
       exitCode: result.exitCode,
