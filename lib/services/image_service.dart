@@ -9,6 +9,7 @@ library;
 // ignore_for_file: prefer_initializing_formals
 
 import 'dart:async';
+import 'dart:convert';
 
 import '../bridge/container_bridge.dart';
 import 'directory_registry.dart'
@@ -117,6 +118,376 @@ class ImageService {
         reference: parsed.reference,
       );
     }
+  }
+
+  /// Raw JSON object returned by `docker image inspect <reference>`.
+  Future<Map<String, Object?>> inspectImage(String reference) async {
+    final parsed = validateImageReference(reference);
+    final BridgeCommandResult result;
+    try {
+      result = await _bridge.imageInspectRaw(parsed.reference);
+    } on BridgeCallException catch (e) {
+      throw mapImageFailure(
+        e,
+        operation: 'inspect',
+        reference: parsed.reference,
+      );
+    }
+    _ensureImageCommandOk(
+      result,
+      operation: 'inspect',
+      reference: parsed.reference,
+    );
+    try {
+      final decoded = jsonDecode(result.stdout);
+      if (decoded is List && decoded.length == 1 && decoded.single is Map) {
+        return Map<String, Object?>.from(decoded.single as Map);
+      }
+      if (decoded is Map) {
+        return Map<String, Object?>.from(decoded);
+      }
+    } on FormatException catch (error) {
+      throw GcmException(
+        GcmErrorCode.internal,
+        '无法解析镜像 ${parsed.reference} 的 inspect JSON。',
+        source: 'cli',
+        cause: error,
+      );
+    }
+    throw GcmException(
+      GcmErrorCode.internal,
+      '镜像 ${parsed.reference} 的 inspect 输出格式异常。',
+      source: 'cli',
+    );
+  }
+
+  /// Layer history returned by `docker image history`.
+  Future<List<ImageHistoryLayer>> historyImage(String reference) async {
+    final parsed = validateImageReference(reference);
+    final BridgeCommandResult result;
+    try {
+      result = await _bridge.imageHistory(parsed.reference);
+    } on BridgeCallException catch (e) {
+      throw mapImageFailure(
+        e,
+        operation: 'history',
+        reference: parsed.reference,
+      );
+    }
+    _ensureImageCommandOk(
+      result,
+      operation: 'history',
+      reference: parsed.reference,
+    );
+    final List<Map<String, Object?>> rows;
+    try {
+      rows = decodeJsonLinesOrArray(result.stdout, command: 'image history');
+    } on FormatException catch (error) {
+      throw GcmException(
+        GcmErrorCode.internal,
+        '无法解析镜像 ${parsed.reference} 的 history JSON。',
+        source: 'cli',
+        cause: error,
+      );
+    }
+    return rows
+        .map((row) {
+          final sizeRaw = row['Size'];
+          final createdAt = row['CreatedAt'] as String?;
+          final createdSince = row['CreatedSince'] as String?;
+          final rawTags = row['Tags'];
+          return ImageHistoryLayer(
+            id: row['ID'] as String? ?? row['Id'] as String? ?? '<missing>',
+            createdAt: createdAt == null || createdAt.isEmpty
+                ? null
+                : createdAt,
+            createdSince: createdSince == null || createdSince.isEmpty
+                ? null
+                : createdSince,
+            createdBy: row['CreatedBy'] as String? ?? '',
+            sizeBytes: parseDockerByteSize(sizeRaw),
+            sizeLabel: sizeRaw == null ? '0B' : '$sizeRaw',
+            comment: row['Comment'] as String? ?? '',
+            tags: rawTags is List
+                ? rawTags.map((t) => '$t').toList(growable: false)
+                : const <String>[],
+          );
+        })
+        .toList(growable: false);
+  }
+
+  /// Standalone image build (`docker build`) independent of `ghostcontainer.toml`.
+  Future<ImageBuildResult> buildImage({
+    required String contextDir,
+    String? dockerfile,
+    String? tag,
+    Map<String, String> buildArgs = const <String, String>{},
+    String? target,
+    bool noCache = false,
+    String? platform,
+    Duration? timeout,
+  }) async {
+    final context = contextDir.trim();
+    if (context.isEmpty ||
+        !context.startsWith('/') ||
+        context.contains('\u0000') ||
+        context.contains('\r') ||
+        context.contains('\n')) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'contextDir 必须为绝对本地路径。',
+      );
+    }
+    final normalizedDockerfile = dockerfile?.trim();
+    if (dockerfile != null &&
+        (normalizedDockerfile!.isEmpty ||
+            normalizedDockerfile.startsWith('-') ||
+            normalizedDockerfile.contains('\u0000') ||
+            normalizedDockerfile.contains('\r') ||
+            normalizedDockerfile.contains('\n'))) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        '非法的 dockerfile 路径。',
+      );
+    }
+    String? normalizedTag;
+    if (tag != null) {
+      normalizedTag = _validateMutableTag(tag);
+    }
+    final normalizedArgs = validateDockerKeyValueMap(
+      buildArgs,
+      kind: 'buildArg',
+    );
+    final normalizedTarget = _validateOptionalFlagValue(target, 'target');
+    final normalizedPlatform = _validateOptionalFlagValue(platform, 'platform');
+    final BridgeCommandResult result;
+    try {
+      result = await _bridge.imageBuild(
+        contextDir: context,
+        dockerfile: normalizedDockerfile,
+        tag: normalizedTag,
+        buildArgs: normalizedArgs,
+        target: normalizedTarget,
+        noCache: noCache,
+        platform: normalizedPlatform,
+        timeout: timeout,
+      );
+    } on BridgeCallException catch (e) {
+      throw mapImageFailure(e, operation: 'build', reference: normalizedTag);
+    }
+    _ensureImageCommandOk(result, operation: 'build', reference: normalizedTag);
+    _onChanged?.call();
+    final tailed = _tailOutput(_combineOutput(result));
+    return ImageBuildResult(
+      tag: normalizedTag,
+      exitCode: result.exitCode,
+      output: tailed.value,
+      truncated: tailed.truncated,
+    );
+  }
+
+  /// Creates tag [target] referring to [source] (`docker image tag`).
+  Future<void> tagImage(String source, String target) async {
+    final src = validateImageReference(source).reference;
+    final dst = _validateMutableTag(target);
+    try {
+      await _bridge.imageTag(source: src, target: dst);
+    } on BridgeCallException catch (e) {
+      throw mapImageFailure(e, operation: 'tag', reference: src);
+    }
+    _onChanged?.call();
+  }
+
+  /// Pushes [reference] to a registry (`docker image push`).
+  Future<ImagePushResult> pushImage(
+    String reference, {
+    Duration? timeout,
+  }) async {
+    final normalized = validateImageReference(reference).reference;
+    final BridgeCommandResult result;
+    try {
+      result = await _bridge.imagePush(normalized, timeout: timeout);
+    } on BridgeCallException catch (e) {
+      throw mapImageFailure(e, operation: 'push', reference: normalized);
+    }
+    _ensureImageCommandOk(result, operation: 'push', reference: normalized);
+    final tailed = _tailOutput(_combineOutput(result));
+    return ImagePushResult(
+      reference: normalized,
+      exitCode: result.exitCode,
+      output: tailed.value,
+      truncated: tailed.truncated,
+    );
+  }
+
+  /// Prunes unused images (`all: false` removes dangling images only).
+  ///
+  /// When project retention is bound, refuses to run if any candidate image is
+  /// protected by `keep`.
+  Future<ImagePruneResult> pruneImages({
+    bool all = false,
+    List<String> filters = const <String>[],
+  }) => serializeImageRetention(() async {
+    final normalizedFilters = validateDockerFilters(filters);
+    final retention = _retention;
+    if (retention != null) {
+      final images = await listImages();
+      final candidates = all
+          ? images
+          : images.where((image) => image.isDangling);
+      final kept = <String>{};
+      for (final image in candidates) {
+        final imageId = image.digest;
+        if (imageId == null || !isFullImageId(imageId)) continue;
+        final decision = await retention(image.reference, imageId);
+        if (decision.keep) {
+          kept.add(image.displayReference);
+        }
+      }
+      if (kept.isNotEmpty) {
+        throw ImageDeletionBlocked(
+          'keep',
+          '镜像 ${kept.join('、')} 受项目保留记录保护，已阻止批量清理。',
+          hint: '请先解除保留，或逐个删除未受保护的镜像。',
+        );
+      }
+    }
+    final BridgeCommandResult result;
+    try {
+      result = await _bridge.imagePrune(all: all, filters: normalizedFilters);
+    } on BridgeCallException catch (e) {
+      throw mapImageFailure(e, operation: 'prune');
+    }
+    _ensureImageCommandOk(result, operation: 'prune');
+    _onChanged?.call();
+    final summary = parseDockerPruneOutput(result.stdout);
+    final untagged = <String>[];
+    final deleted = <String>[];
+    for (final item in summary.deletedItems) {
+      if (item.startsWith('untagged:')) {
+        untagged.add(item.substring(9).trim());
+      } else if (item.startsWith('deleted:')) {
+        deleted.add(item.substring(8).trim());
+      } else {
+        deleted.add(item);
+      }
+    }
+    return ImagePruneResult(
+      untagged: List<String>.unmodifiable(untagged),
+      deleted: List<String>.unmodifiable(deleted),
+      reclaimedBytes: summary.reclaimedBytes,
+      rawOutput: summary.rawOutput,
+    );
+  });
+
+  /// Queries persisted image deletion audit records when [deletionAudit] is set.
+  ({List<Map<String, Object?>> entries, int total}) queryDeletionAudit({
+    DateTime? since,
+    DateTime? until,
+    String? project,
+    String? reference,
+    String? imageId,
+    String? result,
+    ImageDeletionSource? source,
+    bool includeEngineId = false,
+    int limit = 50,
+    int offset = 0,
+  }) {
+    if (since != null && until != null && since.isAfter(until)) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'since 必须早于或等于 until。',
+      );
+    }
+    if (limit < 0 || offset < 0) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'limit 和 offset 不能为负数。',
+      );
+    }
+    final audit = deletionAudit;
+    if (audit == null) {
+      return (entries: const <Map<String, Object?>>[], total: 0);
+    }
+    return audit.query(
+      since: since,
+      until: until,
+      project: project,
+      reference: reference,
+      imageId: imageId,
+      result: result,
+      source: source,
+      includeEngineId: includeEngineId,
+      limit: limit,
+      offset: offset,
+    );
+  }
+
+  static String _validateMutableTag(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.contains('@') ||
+        RegExp(r'^(sha256:)?[0-9a-f]{12,64}$').hasMatch(trimmed)) {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        '目标镜像标签不能是摘要或原始镜像 ID：$raw',
+      );
+    }
+    return validateImageReference(trimmed).reference;
+  }
+
+  static String? _validateOptionalFlagValue(String? raw, String field) {
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty ||
+        trimmed.startsWith('-') ||
+        trimmed.contains('\u0000') ||
+        trimmed.contains('\r') ||
+        trimmed.contains('\n')) {
+      throw GcmException(GcmErrorCode.invalidArgument, '非法的 $field 参数：$raw');
+    }
+    return trimmed;
+  }
+
+  static void _ensureImageCommandOk(
+    BridgeCommandResult result, {
+    required String operation,
+    String? reference,
+  }) {
+    if (result.ok) return;
+    if (result.timedOut) {
+      throw GcmException(
+        GcmErrorCode.timeout,
+        '镜像 $operation 超时。',
+        source: 'cli',
+      );
+    }
+    final message = _combineOutput(result);
+    throw mapImageFailure(
+      BridgeCallException(
+        message.isEmpty ? 'exit ${result.exitCode}' : message,
+      ),
+      operation: operation,
+      reference: reference,
+    );
+  }
+
+  static String _combineOutput(BridgeCommandResult result) {
+    final stdout = result.stdout.trimRight();
+    final stderr = result.stderr.trimRight();
+    if (stderr.isEmpty) return stdout;
+    if (stdout.isEmpty) return stderr;
+    return '$stdout\n$stderr';
+  }
+
+  static ({String value, bool truncated}) _tailOutput(
+    String output, {
+    int maxChars = 64 * 1024,
+  }) {
+    if (output.length <= maxChars) return (value: output, truncated: false);
+    return (
+      value: '…（前段输出已截断）\n${output.substring(output.length - maxChars)}',
+      truncated: true,
+    );
   }
 
   /// Deletes [reference] (tag removal; blob GC is upstream's business).
@@ -646,6 +1017,16 @@ GcmException mapImageFailure(
     return GcmException(
       GcmErrorCode.permissionDenied,
       '镜像 $operation 权限不足。',
+      source: 'cli',
+      cause: error,
+    );
+  }
+  if (lower.contains('timed out') ||
+      lower.contains('timeout') ||
+      lower.contains('deadline exceeded')) {
+    return GcmException(
+      GcmErrorCode.timeout,
+      '镜像 $operation 超时：$message',
       source: 'cli',
       cause: error,
     );

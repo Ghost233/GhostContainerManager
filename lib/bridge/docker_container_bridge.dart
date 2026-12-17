@@ -184,9 +184,16 @@ class DockerContainerBridge
     }
   }
 
-  Future<void> _write(List<String> args) async {
-    final result = await cliRun(args);
-    if (!result.ok) throw BridgeCallException(result.combinedOutput.trim());
+  Future<void> _write(List<String> args, {Duration? timeout}) async {
+    final result = await cliRun(args, timeout: timeout);
+    if (!result.ok) {
+      if (result.timedOut) {
+        throw BridgeCallException(
+          'Docker ${args.take(2).join(' ')} timed out.',
+        );
+      }
+      throw BridgeCallException(result.combinedOutput.trim());
+    }
   }
 
   @override
@@ -195,6 +202,39 @@ class DockerContainerBridge
   @override
   Future<BridgeCommandResult> systemStatus() =>
       cliRun(['info', '--format', '{{json .}}']);
+  @override
+  Future<BridgeCommandResult> systemDiskUsage({bool verbose = false}) =>
+      cliRun(['system', 'df', if (verbose) '--verbose', '--format', 'json']);
+  @override
+  Future<BridgeCommandResult> systemContextShow() =>
+      cliRun(['context', 'show']);
+  @override
+  Future<BridgeCommandResult> systemContexts() =>
+      cliRun(['context', 'ls', '--format', 'json']);
+  @override
+  Future<BridgeCommandResult> systemPrune({
+    bool all = false,
+    bool volumes = false,
+    List<String> filters = const [],
+  }) => cliRun([
+    'system',
+    'prune',
+    '--force',
+    if (all) '--all',
+    if (volumes) '--volumes',
+    for (final filter in filters) ...['--filter', filter],
+  ], timeout: const Duration(minutes: 10));
+  @override
+  Future<BridgeCommandResult> builderPrune({
+    bool all = false,
+    List<String> filters = const [],
+  }) => cliRun([
+    'builder',
+    'prune',
+    '--force',
+    if (all) '--all',
+    for (final filter in filters) ...['--filter', filter],
+  ], timeout: const Duration(minutes: 10));
   @override
   Future<BridgePingResult> ping() async {
     final result = await systemStatus();
@@ -453,6 +493,67 @@ class DockerContainerBridge
   @override
   Future<void> containerDelete(String id, {bool force = false}) =>
       _write(['container', 'rm', if (force) '--force', id]);
+
+  @override
+  Future<void> containerPause(String id) => _write(['container', 'pause', id]);
+
+  @override
+  Future<void> containerUnpause(String id) =>
+      _write(['container', 'unpause', id]);
+
+  @override
+  Future<void> containerRename(String id, String newName) =>
+      _write(['container', 'rename', id, newName]);
+
+  @override
+  Future<void> containerCopyFrom(
+    String id, {
+    required String containerPath,
+    required String hostPath,
+    bool archive = false,
+    bool followLink = false,
+  }) => _write([
+    'cp',
+    if (archive) '--archive',
+    if (followLink) '--follow-link',
+    '$id:$containerPath',
+    hostPath,
+  ], timeout: const Duration(minutes: 5));
+
+  @override
+  Future<void> containerCopyTo(
+    String id, {
+    required String hostPath,
+    required String containerPath,
+    bool archive = false,
+    bool followLink = false,
+  }) => _write([
+    'cp',
+    if (archive) '--archive',
+    if (followLink) '--follow-link',
+    hostPath,
+    '$id:$containerPath',
+  ], timeout: const Duration(minutes: 5));
+
+  @override
+  Future<BridgeCommandResult> containerPrune({
+    List<String> filters = const [],
+  }) => cliRun([
+    'container',
+    'prune',
+    '--force',
+    for (final filter in filters) ...['--filter', filter],
+  ]);
+
+  @override
+  Future<BridgeCommandResult> containerTop(
+    String id, {
+    List<String> psArgs = const [],
+  }) => cliRun(['container', 'top', id, ...psArgs]);
+
+  @override
+  Future<BridgeCommandResult> containerDiff(String id) =>
+      cliRun(['container', 'diff', id]);
   @override
   Future<String> containerKill(String id, {String signal = 'KILL'}) async {
     await _write(['container', 'kill', '--signal', signal, id]);
@@ -687,6 +788,47 @@ class DockerContainerBridge
   }
 
   @override
+  Future<BridgeCommandResult> volumeCreate({
+    required String name,
+    String? driver,
+    Map<String, String> labels = const {},
+    Map<String, String> opts = const {},
+  }) => cliRun([
+    'volume',
+    'create',
+    if (driver != null) ...['--driver', driver],
+    for (final entry in opts.entries) ...[
+      '--opt',
+      '${entry.key}=${entry.value}',
+    ],
+    for (final entry in labels.entries) ...[
+      '--label',
+      '${entry.key}=${entry.value}',
+    ],
+    name,
+  ]);
+
+  @override
+  Future<BridgeCommandResult> volumeInspect(String name) =>
+      cliRun(['volume', 'inspect', name]);
+
+  @override
+  Future<BridgeCommandResult> volumeDelete(String name, {bool force = false}) =>
+      cliRun(['volume', 'rm', if (force) '--force', name]);
+
+  @override
+  Future<BridgeCommandResult> volumePrune({
+    bool all = false,
+    List<String> filters = const [],
+  }) => cliRun([
+    'volume',
+    'prune',
+    '--force',
+    if (all) '--all',
+    for (final filter in filters) ...['--filter', filter],
+  ]);
+
+  @override
   Future<BridgeCommandResult> networkList() async {
     final result = await cliRun(['network', 'ls', '--quiet']);
     if (!result.ok || result.outputMayBeIncomplete) return result;
@@ -703,8 +845,74 @@ class DockerContainerBridge
   @override
   Future<BridgeCommandResult> networkInspect(String id) =>
       cliRun(['network', 'inspect', id]);
+
+  @override
+  Future<BridgeCommandResult> networkCreate({
+    required String name,
+    String? driver,
+    String? subnet,
+    String? gateway,
+    bool internal = false,
+    Map<String, String> labels = const {},
+  }) => cliRun([
+    'network',
+    'create',
+    if (driver != null) ...['--driver', driver],
+    if (subnet != null) ...['--subnet', subnet],
+    if (gateway != null) ...['--gateway', gateway],
+    if (internal) '--internal',
+    for (final entry in labels.entries) ...[
+      '--label',
+      '${entry.key}=${entry.value}',
+    ],
+    name,
+  ]);
+
+  @override
+  Future<BridgeCommandResult> networkDelete(String id) =>
+      cliRun(['network', 'rm', id]);
+
+  @override
+  Future<BridgeCommandResult> networkConnect(
+    String network,
+    String container, {
+    List<String> aliases = const [],
+  }) => cliRun([
+    'network',
+    'connect',
+    for (final alias in aliases) ...['--alias', alias],
+    network,
+    container,
+  ]);
+
+  @override
+  Future<BridgeCommandResult> networkDisconnect(
+    String network,
+    String container, {
+    bool force = false,
+  }) => cliRun([
+    'network',
+    'disconnect',
+    if (force) '--force',
+    network,
+    container,
+  ]);
+
+  @override
+  Future<BridgeCommandResult> networkPrune({List<String> filters = const []}) =>
+      cliRun([
+        'network',
+        'prune',
+        '--force',
+        for (final filter in filters) ...['--filter', filter],
+      ]);
+
   @override
   Future<BridgeCommandResult> composeHelp() => cliRun(['compose', '--help']);
+
+  @override
+  Future<BridgeCommandResult> composeVersion() =>
+      cliRun(['compose', 'version', '--format', 'json']);
   @override
   Future<BridgeCommandResult> composeRun(
     List<String> arguments, {
@@ -851,6 +1059,70 @@ class DockerContainerBridge
       },
     };
   }
+
+  @override
+  Future<BridgeCommandResult> imageInspectRaw(String reference) =>
+      cliRun(['image', 'inspect', reference]);
+
+  @override
+  Future<BridgeCommandResult> imageHistory(String reference) => cliRun([
+    'image',
+    'history',
+    '--no-trunc',
+    '--format',
+    '{{json .}}',
+    reference,
+  ]);
+
+  @override
+  Future<BridgeCommandResult> imageBuild({
+    required String contextDir,
+    String? dockerfile,
+    String? tag,
+    Map<String, String> buildArgs = const {},
+    String? target,
+    bool noCache = false,
+    String? platform,
+    Duration? timeout,
+  }) => cliRun([
+    'build',
+    if (dockerfile != null) ...['--file', dockerfile],
+    if (tag != null) ...['--tag', tag],
+    for (final entry in buildArgs.entries) ...[
+      '--build-arg',
+      '${entry.key}=${entry.value}',
+    ],
+    if (target != null) ...['--target', target],
+    if (noCache) '--no-cache',
+    if (platform != null) ...['--platform', platform],
+    contextDir,
+  ], timeout: timeout ?? const Duration(minutes: 20));
+
+  @override
+  Future<void> imageTag({required String source, required String target}) =>
+      _write(['image', 'tag', source, target]);
+
+  @override
+  Future<BridgeCommandResult> imagePush(
+    String reference, {
+    Duration? timeout,
+  }) => cliRun([
+    'image',
+    'push',
+    reference,
+  ], timeout: timeout ?? const Duration(minutes: 10));
+
+  @override
+  Future<BridgeCommandResult> imagePrune({
+    bool all = false,
+    List<String> filters = const [],
+  }) => cliRun([
+    'image',
+    'prune',
+    '--force',
+    if (all) '--all',
+    for (final filter in filters) ...['--filter', filter],
+  ]);
 
   @override
   Future<void> imageDelete(String reference) =>

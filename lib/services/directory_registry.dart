@@ -1305,6 +1305,122 @@ class DirectoryRegistry {
     return removed;
   });
 
+  /// Removes all metadata registrations associated with [path] from this
+  /// registry. Never touches files on disk or Docker/Kubernetes objects.
+  ///
+  /// Accepts missing directory paths so stale registrations can be cleaned up.
+  /// Returns `true` when at least one record was removed, `false` otherwise.
+  Future<bool> unregisterDirectory(String path) async {
+    if (!path.startsWith('/') || path.contains('\x00')) {
+      throw ArgumentError.value(path, 'path');
+    }
+    String target;
+    try {
+      target = await canonicalPath(path);
+    } on ArgumentError {
+      final stripped = path.replaceFirst(RegExp(r'/+$'), '');
+      target = stripped.isEmpty ? '/' : stripped;
+    } on FileSystemException {
+      final stripped = path.replaceFirst(RegExp(r'/+$'), '');
+      target = stripped.isEmpty ? '/' : stripped;
+    }
+    return _locked('.lock', () async {
+      if (_activeReclaims.any((key) => key.startsWith('$target\x00'))) {
+        throw const GcmException(
+          GcmErrorCode.conflict,
+          '管理目录正在执行回收操作，请等待完成后再移除登记。',
+        );
+      }
+      final data = await _read();
+      if (data.intents.values.any(
+        (intent) =>
+            intent.directory == target &&
+            intent.phase != CreationPhase.completed,
+      )) {
+        throw const GcmException(
+          GcmErrorCode.conflict,
+          '管理目录仍有未完成的创建意图，请等待完成或恢复后再移除登记。',
+        );
+      }
+      var removed = false;
+      final removedResources = data.entries.remove(target);
+      if (removedResources != null) {
+        removed = true;
+        for (final resource in removedResources) {
+          data.directoryIdentities.remove(_resourceKey(target, resource));
+          final containerId = _resourceContainerId(resource);
+          if (containerId != null) {
+            data.retained.remove(containerId);
+            data.composeSources.remove(containerId);
+          }
+        }
+      }
+      if (data.directoryIdentities.remove(_imageHistoryKey(target)) != null) {
+        removed = true;
+      }
+      if (data.cleanupPolicies.remove(target) != null) {
+        removed = true;
+      }
+      final intentIds = data.intents.entries
+          .where((entry) => entry.value.directory == target)
+          .map((entry) => entry.key)
+          .toList(growable: false);
+      for (final operationId in intentIds) {
+        data.intents.remove(operationId);
+        data.directoryIdentities.remove(_intentKey(operationId));
+        removed = true;
+      }
+      final removedNamespaces = <(String, String)>{};
+      final emptyTargets = <String>[];
+      for (final entry in data.kubernetes.entries) {
+        final uids = entry.value.entries
+            .where((ns) => ns.value == target)
+            .map((ns) => ns.key)
+            .toList(growable: false);
+        for (final uid in uids) {
+          entry.value.remove(uid);
+          data.directoryIdentities.remove(_namespaceKey(entry.key, uid));
+          removedNamespaces.add((entry.key, uid));
+          removed = true;
+        }
+        if (entry.value.isEmpty) emptyTargets.add(entry.key);
+      }
+      for (final emptyTarget in emptyTargets) {
+        data.kubernetes.remove(emptyTarget);
+      }
+      final runIds = data.testRuns.entries
+          .where(
+            (entry) =>
+                entry.value.workspace == target ||
+                removedNamespaces.contains((
+                  entry.value.targetId,
+                  entry.value.namespaceUid,
+                )),
+          )
+          .map((entry) => entry.key)
+          .toList(growable: false);
+      for (final runId in runIds) {
+        data.testRuns.remove(runId);
+        removed = true;
+      }
+      if (removedNamespaces.isNotEmpty) {
+        final beforeServices = data.kubernetesServices.length;
+        data.kubernetesServices.removeWhere(
+          (service) => removedNamespaces.contains((
+            service.targetId,
+            service.namespaceUid,
+          )),
+        );
+        if (data.kubernetesServices.length != beforeServices) {
+          removed = true;
+        }
+      }
+      if (!removed) return false;
+      await _write(data);
+      return true;
+    });
+  }
+
   Future<T> withKubernetesWorkspaceLock<T>(
     String workspace,
     Future<T> Function() action,

@@ -57,6 +57,66 @@ class FakeContainerBridge implements ContainerBridge {
     return statusResult;
   }
 
+  BridgeCommandResult diskUsageResult = _jsonOk('[]');
+  BridgeCommandResult contextShowResult = _jsonOk('default\n');
+  BridgeCommandResult contextsResult = _jsonOk(
+    '{"Name":"default","Current":true,"Description":"Current DOCKER_HOST based configuration","DockerEndpoint":"unix:///var/run/docker.sock"}\n',
+  );
+  BridgeCommandResult systemPruneResult = _jsonOk(
+    'Total reclaimed space: 0B\n',
+  );
+  BridgeCommandResult builderPruneResult = _jsonOk('Total: 0B\n');
+  final List<Map<String, Object?>> systemPruneRequests =
+      <Map<String, Object?>>[];
+  final List<Map<String, Object?>> builderPruneRequests =
+      <Map<String, Object?>>[];
+
+  @override
+  Future<BridgeCommandResult> systemDiskUsage({bool verbose = false}) async {
+    calls.add('systemDiskUsage${verbose ? ' verbose' : ''}');
+    return diskUsageResult;
+  }
+
+  @override
+  Future<BridgeCommandResult> systemContextShow() async {
+    calls.add('systemContextShow');
+    return contextShowResult;
+  }
+
+  @override
+  Future<BridgeCommandResult> systemContexts() async {
+    calls.add('systemContexts');
+    return contextsResult;
+  }
+
+  @override
+  Future<BridgeCommandResult> systemPrune({
+    bool all = false,
+    bool volumes = false,
+    List<String> filters = const [],
+  }) async {
+    calls.add('systemPrune all=$all volumes=$volumes');
+    systemPruneRequests.add(<String, Object?>{
+      'all': all,
+      'volumes': volumes,
+      'filters': List<String>.unmodifiable(filters),
+    });
+    return systemPruneResult;
+  }
+
+  @override
+  Future<BridgeCommandResult> builderPrune({
+    bool all = false,
+    List<String> filters = const [],
+  }) async {
+    calls.add('builderPrune all=$all');
+    builderPruneRequests.add(<String, Object?>{
+      'all': all,
+      'filters': List<String>.unmodifiable(filters),
+    });
+    return builderPruneResult;
+  }
+
   @override
   Future<BridgePingResult> ping() async {
     calls.add('ping');
@@ -226,6 +286,15 @@ class FakeContainerBridge implements ContainerBridge {
   final List<Map<String, Object?>> createRequests = <Map<String, Object?>>[];
   final List<Map<String, Object?>> killRequests = <Map<String, Object?>>[];
   final List<Map<String, Object?>> execRequests = <Map<String, Object?>>[];
+  final List<Map<String, Object?>> renameRequests = <Map<String, Object?>>[];
+  final List<Map<String, Object?>> copyRequests = <Map<String, Object?>>[];
+  final List<List<String>> containerPruneRequests = <List<String>>[];
+  BridgeCommandResult? containerPruneResult;
+  final Map<String, BridgeCommandResult> containerTopResults =
+      <String, BridgeCommandResult>{};
+  final Map<String, BridgeCommandResult> containerDiffResults =
+      <String, BridgeCommandResult>{};
+  final List<({String id, List<String> psArgs})> containerTopRequests = [];
   BridgeExecResult execResult = const BridgeExecResult(
     exitCode: 0,
     stdout: '',
@@ -325,6 +394,210 @@ class FakeContainerBridge implements ContainerBridge {
   }
 
   @override
+  Future<void> containerPause(String id) async {
+    calls.add('containerPause:$id');
+    _throwWriteFailure('pause', id);
+    final index = _indexOf(id);
+    if (index < 0) throw BridgeCallException('container "$id" not found');
+    _setDockerPausedState(index, paused: true);
+  }
+
+  @override
+  Future<void> containerUnpause(String id) async {
+    calls.add('containerUnpause:$id');
+    _throwWriteFailure('unpause', id);
+    final index = _indexOf(id);
+    if (index < 0) throw BridgeCallException('container "$id" not found');
+    _setDockerPausedState(index, paused: false);
+  }
+
+  void _setDockerPausedState(int index, {required bool paused}) {
+    final previous = Map<String, Object?>.of(containers[index]);
+    final config = Map<String, Object?>.of(
+      (previous['configuration'] as Map?)?.cast<String, Object?>() ?? const {},
+    );
+    final docker = Map<String, Object?>.of(
+      (config['docker'] as Map?)?.cast<String, Object?>() ?? const {},
+    );
+    final state = Map<String, Object?>.of(
+      (docker['State'] as Map?)?.cast<String, Object?>() ?? const {},
+    );
+    state['Status'] = paused ? 'paused' : 'running';
+    state['Paused'] = paused;
+    docker['State'] = state;
+    config['docker'] = docker;
+    previous['configuration'] = config;
+    previous['docker'] = docker;
+    containers[index] = previous;
+  }
+
+  @override
+  Future<void> containerRename(String id, String newName) async {
+    calls.add('containerRename:$id:$newName');
+    renameRequests.add(<String, Object?>{'id': id, 'newName': newName});
+    _throwWriteFailure('rename', id);
+    final index = _indexOf(id);
+    if (index < 0) throw BridgeCallException('container "$id" not found');
+    if (_indexOf(newName) >= 0) {
+      throw BridgeCallException('container "$newName" already exists');
+    }
+    final previous = Map<String, Object?>.of(containers[index]);
+    final config = Map<String, Object?>.of(
+      (previous['configuration'] as Map?)?.cast<String, Object?>() ?? const {},
+    );
+    config['id'] = newName;
+    if (config['docker'] is Map) {
+      final docker = Map<String, Object?>.of(
+        (config['docker']! as Map).cast<String, Object?>(),
+      );
+      docker['Name'] = '/$newName';
+      config['docker'] = docker;
+      previous['docker'] = docker;
+    }
+    previous['id'] = newName;
+    previous['configuration'] = config;
+    containers[index] = previous;
+  }
+
+  @override
+  Future<void> containerCopyFrom(
+    String id, {
+    required String containerPath,
+    required String hostPath,
+    bool archive = false,
+    bool followLink = false,
+  }) async {
+    calls.add('containerCopyFrom:$id:$containerPath->$hostPath');
+    copyRequests.add(<String, Object?>{
+      'direction': 'from',
+      'id': id,
+      'containerPath': containerPath,
+      'hostPath': hostPath,
+      'archive': archive,
+      'followLink': followLink,
+    });
+    _throwWriteFailure('copyFrom', id);
+    if (_indexOf(id) < 0) {
+      throw BridgeCallException('container "$id" not found');
+    }
+  }
+
+  @override
+  Future<void> containerCopyTo(
+    String id, {
+    required String hostPath,
+    required String containerPath,
+    bool archive = false,
+    bool followLink = false,
+  }) async {
+    calls.add('containerCopyTo:$id:$hostPath->$containerPath');
+    copyRequests.add(<String, Object?>{
+      'direction': 'to',
+      'id': id,
+      'hostPath': hostPath,
+      'containerPath': containerPath,
+      'archive': archive,
+      'followLink': followLink,
+    });
+    _throwWriteFailure('copyTo', id);
+    if (_indexOf(id) < 0) {
+      throw BridgeCallException('container "$id" not found');
+    }
+  }
+
+  @override
+  Future<BridgeCommandResult> containerPrune({
+    List<String> filters = const [],
+  }) async {
+    calls.add('containerPrune ${filters.join(',')}'.trimRight());
+    containerPruneRequests.add(List<String>.unmodifiable(filters));
+    final scripted = containerPruneResult;
+    if (scripted != null) return scripted;
+    final labelFilters = filters
+        .where((f) => f.startsWith('label='))
+        .map((f) => f.substring(6))
+        .toList(growable: false);
+    final removed = <String>[];
+    final kept = <Map<String, Object?>>[];
+    for (final row in containers) {
+      final isStopped = row['status'] == 'stopped';
+      var matches = isStopped;
+      if (matches && labelFilters.isNotEmpty) {
+        final config = row['configuration'];
+        final labels = config is Map ? config['labels'] : null;
+        matches =
+            labels is Map &&
+            labelFilters.every((filter) {
+              final eq = filter.indexOf('=');
+              return eq < 0
+                  ? labels.containsKey(filter)
+                  : labels[filter.substring(0, eq)] == filter.substring(eq + 1);
+            });
+      }
+      if (matches) {
+        final config = row['configuration'];
+        final docker = config is Map ? config['docker'] : null;
+        final dockerId = docker is Map ? docker['Id'] as String? : null;
+        removed.add(dockerId ?? _snapshotId(row) ?? '');
+      } else {
+        kept.add(row);
+      }
+    }
+    containers = kept;
+    final buffer = StringBuffer();
+    if (removed.isNotEmpty) {
+      buffer.writeln('Deleted Containers:');
+      for (final id in removed) {
+        buffer.writeln(id);
+      }
+      buffer.writeln();
+    }
+    buffer.writeln('Total reclaimed space: 0B');
+    return BridgeCommandResult(
+      exitCode: 0,
+      stdout: buffer.toString(),
+      stderr: '',
+    );
+  }
+
+  @override
+  Future<BridgeCommandResult> containerTop(
+    String id, {
+    List<String> psArgs = const [],
+  }) async {
+    calls.add('containerTop:$id');
+    containerTopRequests.add((
+      id: id,
+      psArgs: List<String>.unmodifiable(psArgs),
+    ));
+    final scripted = containerTopResults[id];
+    if (scripted != null) return scripted;
+    if (_indexOf(id) < 0) {
+      return BridgeCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Error: No such container: $id',
+      );
+    }
+    return _jsonOk('UID PID PPID CMD\nroot 1 0 /bin/sh\n');
+  }
+
+  @override
+  Future<BridgeCommandResult> containerDiff(String id) async {
+    calls.add('containerDiff:$id');
+    final scripted = containerDiffResults[id];
+    if (scripted != null) return scripted;
+    if (_indexOf(id) < 0) {
+      return BridgeCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Error: No such container: $id',
+      );
+    }
+    return _ok;
+  }
+
+  @override
   Future<String> containerKill(String id, {String signal = 'KILL'}) async {
     calls.add('containerKill:$id signal=$signal');
     killRequests.add(<String, Object?>{'id': id, 'signal': signal});
@@ -333,7 +606,7 @@ class FakeContainerBridge implements ContainerBridge {
     if (_indexOf(id) < 0) {
       throw BridgeCallException('container "$id" not found');
     }
-    if (signal == 'KILL') {
+    if (signal == 'KILL' || signal == 'SIGKILL') {
       _setContainerState(id, 'stopped');
     }
     return containers[_indexOf(id)]['status'] as String? ?? 'unknown';
@@ -390,6 +663,128 @@ class FakeContainerBridge implements ContainerBridge {
     };
   }
 
+  // -- volume domain ---------------------------------------------------------
+
+  final Map<String, Map<String, Object?>> volumes =
+      <String, Map<String, Object?>>{};
+  final List<Map<String, Object?>> volumeCreateRequests =
+      <Map<String, Object?>>[];
+  final Map<String, String> volumeCreateFailures = <String, String>{};
+  final Map<String, BridgeCommandResult> volumeInspectResults =
+      <String, BridgeCommandResult>{};
+  final Map<String, String> volumeDeleteFailures = <String, String>{};
+  final List<({String name, bool force})> deletedVolumes = [];
+  final List<Map<String, Object?>> volumePruneRequests =
+      <Map<String, Object?>>[];
+  BridgeCommandResult? volumePruneResult;
+
+  @override
+  Future<BridgeCommandResult> volumeCreate({
+    required String name,
+    String? driver,
+    Map<String, String> labels = const {},
+    Map<String, String> opts = const {},
+  }) async {
+    calls.add('volumeCreate:$name');
+    volumeCreateRequests.add(<String, Object?>{
+      'name': name,
+      'driver': driver,
+      'labels': Map<String, String>.unmodifiable(labels),
+      'opts': Map<String, String>.unmodifiable(opts),
+    });
+    final failure = volumeCreateFailures[name];
+    if (failure != null) {
+      return BridgeCommandResult(exitCode: 1, stdout: '', stderr: failure);
+    }
+    volumes.putIfAbsent(
+      name,
+      () => <String, Object?>{
+        'Name': name,
+        'Driver': driver ?? 'local',
+        'Scope': 'local',
+        'Mountpoint': '/var/lib/docker/volumes/$name/_data',
+        'CreatedAt': '2026-11-01T00:00:00Z',
+        'Labels': Map<String, String>.of(labels),
+        'Options': opts.isEmpty ? null : Map<String, String>.of(opts),
+      },
+    );
+    return BridgeCommandResult(exitCode: 0, stdout: '$name\n', stderr: '');
+  }
+
+  @override
+  Future<BridgeCommandResult> volumeInspect(String name) async {
+    calls.add('volumeInspect:$name');
+    final explicit = volumeInspectResults[name];
+    if (explicit != null) return explicit;
+    final volume = volumes[name];
+    if (volume == null) {
+      return BridgeCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Error response from daemon: get $name: no such volume',
+      );
+    }
+    return BridgeCommandResult(
+      exitCode: 0,
+      stdout: jsonEncode([volume]),
+      stderr: '',
+    );
+  }
+
+  @override
+  Future<BridgeCommandResult> volumeDelete(
+    String name, {
+    bool force = false,
+  }) async {
+    calls.add('volumeDelete:$name force=$force');
+    deletedVolumes.add((name: name, force: force));
+    final failure = volumeDeleteFailures[name];
+    if (failure != null) {
+      return BridgeCommandResult(exitCode: 1, stdout: '', stderr: failure);
+    }
+    final removed =
+        volumes.remove(name) != null ||
+        volumeInspectResults.remove(name) != null;
+    if (!removed && !force) {
+      return BridgeCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Error response from daemon: remove $name: no such volume',
+      );
+    }
+    return BridgeCommandResult(exitCode: 0, stdout: '$name\n', stderr: '');
+  }
+
+  @override
+  Future<BridgeCommandResult> volumePrune({
+    bool all = false,
+    List<String> filters = const [],
+  }) async {
+    calls.add('volumePrune all=$all');
+    volumePruneRequests.add(<String, Object?>{
+      'all': all,
+      'filters': List<String>.unmodifiable(filters),
+    });
+    final scripted = volumePruneResult;
+    if (scripted != null) return scripted;
+    final removed = volumes.keys.toList(growable: false);
+    volumes.clear();
+    final buffer = StringBuffer();
+    if (removed.isNotEmpty) {
+      buffer.writeln('Deleted Volumes:');
+      for (final name in removed) {
+        buffer.writeln(name);
+      }
+      buffer.writeln();
+    }
+    buffer.writeln('Total reclaimed space: 0B');
+    return BridgeCommandResult(
+      exitCode: 0,
+      stdout: buffer.toString(),
+      stderr: '',
+    );
+  }
+
   // -- network domain (T6) ---------------------------------------------------
 
   /// Scripted `container network ls --format json` result.
@@ -399,6 +794,20 @@ class FakeContainerBridge implements ContainerBridge {
   /// with a "not found"-style stderr (mirrors CLI behaviour).
   final Map<String, BridgeCommandResult> networkInspectResults =
       <String, BridgeCommandResult>{};
+  final List<Map<String, Object?>> networkCreateRequests =
+      <Map<String, Object?>>[];
+  final Map<String, String> networkCreateFailures = <String, String>{};
+  final Map<String, String> networkDeleteFailures = <String, String>{};
+  final List<String> deletedNetworks = <String>[];
+  final List<Map<String, Object?>> networkConnectRequests =
+      <Map<String, Object?>>[];
+  final List<Map<String, Object?>> networkDisconnectRequests =
+      <Map<String, Object?>>[];
+  final Map<String, String> networkConnectFailures = <String, String>{};
+  final Map<String, String> networkDisconnectFailures = <String, String>{};
+  final List<List<String>> networkPruneRequests = <List<String>>[];
+  BridgeCommandResult? networkPruneResult;
+  int _networkCounter = 0;
 
   @override
   Future<BridgeCommandResult> networkList() async {
@@ -439,6 +848,173 @@ class FakeContainerBridge implements ContainerBridge {
     );
   }
 
+  @override
+  Future<BridgeCommandResult> networkCreate({
+    required String name,
+    String? driver,
+    String? subnet,
+    String? gateway,
+    bool internal = false,
+    Map<String, String> labels = const {},
+  }) async {
+    calls.add('networkCreate:$name');
+    networkCreateRequests.add(<String, Object?>{
+      'name': name,
+      'driver': driver,
+      'subnet': subnet,
+      'gateway': gateway,
+      'internal': internal,
+      'labels': Map<String, String>.unmodifiable(labels),
+    });
+    final failure = networkCreateFailures[name];
+    if (failure != null) {
+      return BridgeCommandResult(exitCode: 1, stdout: '', stderr: failure);
+    }
+    final list = _decodeFakeNetworks();
+    if (list.any((entry) => entry['Name'] == name)) {
+      return BridgeCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr:
+            'Error response from daemon: network with name $name already exists',
+      );
+    }
+    final nativeId = (++_networkCounter).toRadixString(16).padLeft(64, '0');
+    final entry = <String, Object?>{
+      'Name': name,
+      'Id': nativeId,
+      'Driver': driver ?? 'bridge',
+      'Scope': 'local',
+      'Internal': internal,
+      'Labels': Map<String, String>.of(labels),
+      'IPAM': <String, Object?>{
+        'Config': <Object?>[
+          if (subnet != null || gateway != null)
+            <String, Object?>{'Subnet': ?subnet, 'Gateway': ?gateway},
+        ],
+      },
+    };
+    list.add(entry);
+    networkListResult = _jsonOk(jsonEncode(list));
+    return BridgeCommandResult(exitCode: 0, stdout: '$nativeId\n', stderr: '');
+  }
+
+  @override
+  Future<BridgeCommandResult> networkDelete(String id) async {
+    calls.add('networkDelete:$id');
+    deletedNetworks.add(id);
+    final failure = networkDeleteFailures[id];
+    if (failure != null) {
+      return BridgeCommandResult(exitCode: 1, stdout: '', stderr: failure);
+    }
+    var removed = networkInspectResults.remove(id) != null;
+    final list = _decodeFakeNetworks();
+    final before = list.length;
+    list.removeWhere(
+      (entry) => entry['Name'] == id || entry['Id'] == id || entry['id'] == id,
+    );
+    if (list.length != before) {
+      removed = true;
+      networkListResult = _jsonOk(jsonEncode(list));
+    }
+    if (!removed) {
+      return BridgeCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Error: network "$id" not found',
+      );
+    }
+    return BridgeCommandResult(exitCode: 0, stdout: '$id\n', stderr: '');
+  }
+
+  @override
+  Future<BridgeCommandResult> networkConnect(
+    String network,
+    String container, {
+    List<String> aliases = const [],
+  }) async {
+    calls.add('networkConnect:$network:$container');
+    networkConnectRequests.add(<String, Object?>{
+      'network': network,
+      'container': container,
+      'aliases': List<String>.unmodifiable(aliases),
+    });
+    final failure = networkConnectFailures['$network:$container'];
+    if (failure != null) {
+      return BridgeCommandResult(exitCode: 1, stdout: '', stderr: failure);
+    }
+    return _ok;
+  }
+
+  @override
+  Future<BridgeCommandResult> networkDisconnect(
+    String network,
+    String container, {
+    bool force = false,
+  }) async {
+    calls.add('networkDisconnect:$network:$container force=$force');
+    networkDisconnectRequests.add(<String, Object?>{
+      'network': network,
+      'container': container,
+      'force': force,
+    });
+    final failure = networkDisconnectFailures['$network:$container'];
+    if (failure != null) {
+      return BridgeCommandResult(exitCode: 1, stdout: '', stderr: failure);
+    }
+    return _ok;
+  }
+
+  @override
+  Future<BridgeCommandResult> networkPrune({
+    List<String> filters = const [],
+  }) async {
+    calls.add('networkPrune');
+    networkPruneRequests.add(List<String>.unmodifiable(filters));
+    final scripted = networkPruneResult;
+    if (scripted != null) return scripted;
+    final list = _decodeFakeNetworks();
+    final removed = <String>[];
+    final kept = <Map<String, Object?>>[];
+    for (final entry in list) {
+      final name = entry['Name'] as String? ?? '';
+      if (const {'bridge', 'host', 'none'}.contains(name)) {
+        kept.add(entry);
+      } else {
+        removed.add(name);
+        networkInspectResults.remove(name);
+      }
+    }
+    networkListResult = _jsonOk(jsonEncode(kept));
+    final buffer = StringBuffer();
+    if (removed.isNotEmpty) {
+      buffer.writeln('Deleted Networks:');
+      for (final name in removed) {
+        buffer.writeln(name);
+      }
+    }
+    return BridgeCommandResult(
+      exitCode: 0,
+      stdout: buffer.toString(),
+      stderr: '',
+    );
+  }
+
+  List<Map<String, Object?>> _decodeFakeNetworks() {
+    try {
+      final decoded = jsonDecode(networkListResult.stdout);
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((e) => Map<String, Object?>.of(e.cast<String, Object?>()))
+            .toList();
+      }
+    } on FormatException {
+      // Ignore non-JSON fixtures.
+    }
+    return <Map<String, Object?>>[];
+  }
+
   // -- compose domain (T6) ---------------------------------------------------
 
   /// Scripted `docker compose --help` probe. Defaults to "installed"
@@ -448,6 +1024,9 @@ class FakeContainerBridge implements ContainerBridge {
     'SUBCOMMANDS:\n  up\n  down\n',
   );
 
+  /// Scripted `docker compose version --format json` result.
+  BridgeCommandResult composeVersionResult = _jsonOk('{"version":"v2.32.0"}');
+
   /// Scripted compose run results consumed one per [composeRun] call;
   /// repeats the last entry when exhausted.
   List<BridgeCommandResult> composeRunScript = <BridgeCommandResult>[_ok];
@@ -456,6 +1035,12 @@ class FakeContainerBridge implements ContainerBridge {
   Future<BridgeCommandResult> composeHelp() async {
     calls.add('composeHelp');
     return composeHelpResult;
+  }
+
+  @override
+  Future<BridgeCommandResult> composeVersion() async {
+    calls.add('composeVersion');
+    return composeVersionResult;
   }
 
   @override
@@ -505,6 +1090,21 @@ class FakeContainerBridge implements ContainerBridge {
 
   /// Recorded deleted references, in order.
   final List<String> deletedImages = <String>[];
+
+  final List<Map<String, Object?>> imageBuildRequests =
+      <Map<String, Object?>>[];
+  BridgeCommandResult imageBuildResult = _ok;
+  final List<({String source, String target})> imageTagRequests = [];
+  final Map<String, String> imageTagFailures = <String, String>{};
+  final List<String> imagePushCalls = <String>[];
+  BridgeCommandResult imagePushResult = _ok;
+  final Map<String, BridgeCommandResult> imageInspectRawResults =
+      <String, BridgeCommandResult>{};
+  final Map<String, BridgeCommandResult> imageHistoryResults =
+      <String, BridgeCommandResult>{};
+  final List<Map<String, Object?>> imagePruneRequests =
+      <Map<String, Object?>>[];
+  BridgeCommandResult? imagePruneResult;
 
   /// Scripted pull result (ImageDescription map); [pullFailure] (when set)
   /// is thrown as [BridgeCallException] instead. When [pullHangs] is true
@@ -556,6 +1156,149 @@ class FakeContainerBridge implements ContainerBridge {
       throw BridgeCallException('image with reference $reference not found');
     }
     return response;
+  }
+
+  @override
+  Future<BridgeCommandResult> imageInspectRaw(String reference) async {
+    calls.add('imageInspectRaw:$reference');
+    final explicit = imageInspectRawResults[reference];
+    if (explicit != null) return explicit;
+    final failure = imageInspectFailures[reference];
+    if (failure != null) {
+      return BridgeCommandResult(exitCode: 1, stdout: '', stderr: failure);
+    }
+    final response = imageInspectResponses[reference];
+    if (response == null) {
+      return BridgeCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Error response from daemon: No such image: $reference',
+      );
+    }
+    return BridgeCommandResult(
+      exitCode: 0,
+      stdout: jsonEncode([response]),
+      stderr: '',
+    );
+  }
+
+  @override
+  Future<BridgeCommandResult> imageHistory(String reference) async {
+    calls.add('imageHistory:$reference');
+    final explicit = imageHistoryResults[reference];
+    if (explicit != null) return explicit;
+    final failure = imageInspectFailures[reference];
+    if (failure != null) {
+      return BridgeCommandResult(exitCode: 1, stdout: '', stderr: failure);
+    }
+    return _ok;
+  }
+
+  @override
+  Future<BridgeCommandResult> imageBuild({
+    required String contextDir,
+    String? dockerfile,
+    String? tag,
+    Map<String, String> buildArgs = const {},
+    String? target,
+    bool noCache = false,
+    String? platform,
+    Duration? timeout,
+  }) async {
+    calls.add('imageBuild:$contextDir${tag != null ? ':$tag' : ''}');
+    imageBuildRequests.add(<String, Object?>{
+      'contextDir': contextDir,
+      'dockerfile': dockerfile,
+      'tag': tag,
+      'buildArgs': Map<String, String>.unmodifiable(buildArgs),
+      'target': target,
+      'noCache': noCache,
+      'platform': platform,
+      'timeout': timeout,
+    });
+    if (imageBuildResult.ok && tag != null) {
+      images.add(<String, Object?>{
+        'reference': tag,
+        'digest': 'sha256:${'b' * 64}',
+        'sizeBytes': 1024,
+      });
+    }
+    return imageBuildResult;
+  }
+
+  @override
+  Future<void> imageTag({
+    required String source,
+    required String target,
+  }) async {
+    calls.add('imageTag:$source:$target');
+    imageTagRequests.add((source: source, target: target));
+    final failure = imageTagFailures[source];
+    if (failure != null) throw BridgeCallException(failure);
+    final match = images
+        .where((img) => img['reference'] == source || img['digest'] == source)
+        .firstOrNull;
+    if (match == null) {
+      throw BridgeCallException('image with reference $source not found');
+    }
+    images.removeWhere((img) => img['reference'] == target);
+    images.add(<String, Object?>{...match, 'reference': target});
+  }
+
+  @override
+  Future<BridgeCommandResult> imagePush(
+    String reference, {
+    Duration? timeout,
+  }) async {
+    calls.add('imagePush:$reference');
+    imagePushCalls.add(reference);
+    return imagePushResult;
+  }
+
+  @override
+  Future<BridgeCommandResult> imagePrune({
+    bool all = false,
+    List<String> filters = const [],
+  }) async {
+    calls.add('imagePrune all=$all');
+    imagePruneRequests.add(<String, Object?>{
+      'all': all,
+      'filters': List<String>.unmodifiable(filters),
+    });
+    final scripted = imagePruneResult;
+    if (scripted != null) return scripted;
+    final removed = <String>[];
+    final kept = <Map<String, Object?>>[];
+    for (final img in images) {
+      final ref = img['reference'] as String? ?? '';
+      final lastSlash = ref.lastIndexOf('/');
+      final lastColon = ref.lastIndexOf(':');
+      final dangling =
+          ref.startsWith('sha256:') ||
+          ref.contains('@') ||
+          lastColon <= lastSlash ||
+          ref.endsWith(':<none>');
+      if (all || dangling) {
+        removed.add(img['digest'] as String? ?? ref);
+      } else {
+        kept.add(img);
+      }
+    }
+    images = kept;
+    final buffer = StringBuffer();
+    if (removed.isNotEmpty) {
+      buffer.writeln('Deleted Images:');
+      for (final id in removed) {
+        buffer.writeln('deleted: $id');
+      }
+      buffer.writeln();
+    }
+    buffer.writeln('Total reclaimed space: 0B');
+    return BridgeCommandResult(
+      exitCode: 0,
+      stdout: buffer.toString(),
+      stderr: '',
+    );
   }
 
   @override

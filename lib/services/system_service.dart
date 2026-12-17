@@ -117,11 +117,83 @@ class SystemStopResult {
   };
 }
 
-/// System-domain service: the single authority for runtime readiness and
-/// start/stop. All validation happens here; the bridge stays thin (E02).
+/// Aggregated Docker environment info: active context, Compose version, and
+/// parsed `docker info` engine details.
+class SystemInfo {
+  const SystemInfo({this.context, this.composeVersion, required this.engine});
+
+  final String? context;
+  final String? composeVersion;
+  final SystemEngineInfo engine;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'context': ?context,
+    'composeVersion': ?composeVersion,
+    'engine': engine.toJson(),
+  };
+}
+
+/// Result of `docker system prune --force`.
+class SystemPruneResult {
+  const SystemPruneResult({
+    required this.deletedContainers,
+    required this.deletedNetworks,
+    required this.deletedImages,
+    required this.deletedVolumes,
+    required this.deletedBuildCache,
+    required this.deletedItems,
+    this.reclaimedBytes,
+    required this.rawOutput,
+  });
+
+  final List<String> deletedContainers;
+  final List<String> deletedNetworks;
+  final List<String> deletedImages;
+  final List<String> deletedVolumes;
+  final List<String> deletedBuildCache;
+  final List<String> deletedItems;
+  final int? reclaimedBytes;
+  final String rawOutput;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'deletedContainers': deletedContainers,
+    'deletedNetworks': deletedNetworks,
+    'deletedImages': deletedImages,
+    'deletedVolumes': deletedVolumes,
+    'deletedBuildCache': deletedBuildCache,
+    'deletedItems': deletedItems,
+    'reclaimedBytes': ?reclaimedBytes,
+    'rawOutput': rawOutput,
+  };
+}
+
+/// Result of `docker builder prune --force`.
+class BuilderPruneResult {
+  const BuilderPruneResult({
+    required this.deletedCaches,
+    this.reclaimedBytes,
+    required this.rawOutput,
+  });
+
+  final List<String> deletedCaches;
+  final int? reclaimedBytes;
+  final String rawOutput;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'deletedCaches': deletedCaches,
+    'reclaimedBytes': ?reclaimedBytes,
+    'rawOutput': rawOutput,
+  };
+}
+
+/// System-domain service: the single authority for runtime readiness,
+/// inspection, and explicit system cleanup. All validation happens here;
+/// the bridge stays thin (E02).
 class SystemService {
-  SystemService({required ContainerBridge bridge}) : _bridge = bridge;
+  SystemService({required ContainerBridge bridge, this.onChanged})
+    : _bridge = bridge;
   final ContainerBridge _bridge;
+  final void Function()? onChanged;
   Future<BridgeCommandResult>? _inFlightStatus;
 
   Future<BridgeCommandResult> _readStatusSingleFlight() {
@@ -215,4 +287,172 @@ class SystemService {
     GcmErrorCode.invalidArgument,
     'Docker 兼容接口没有通用的引擎停止命令，请通过引擎自身管理入口停止。',
   );
+
+  /// Reads Docker disk usage (`docker system df [--verbose] --format json`).
+  Future<SystemDiskUsage> diskUsage({bool verbose = false}) async {
+    final result = await _bridge.systemDiskUsage(verbose: verbose);
+    if (!result.ok || result.outputMayBeIncomplete) {
+      throw mapBridgeFailure(
+        result.combinedOutput,
+        operation: 'system df',
+        timedOut: result.timedOut,
+        source: 'cli',
+      );
+    }
+    try {
+      return parseSystemDiskUsage(result.stdout, verbose: verbose);
+    } on FormatException catch (error) {
+      throw GcmException(
+        GcmErrorCode.internal,
+        '无法解析 Docker system df 输出。',
+        source: 'cli',
+        cause: error,
+      );
+    }
+  }
+
+  /// Reads active Docker context, Compose version, and parsed engine info.
+  Future<SystemInfo> info() async {
+    Future<BridgeCommandResult?> optional(
+      Future<BridgeCommandResult> Function() call,
+    ) async {
+      try {
+        return await call();
+      } on Object {
+        return null;
+      }
+    }
+
+    final (statusResult, contextResult, composeResult) = await (
+      _readStatusSingleFlight(),
+      optional(_bridge.systemContextShow),
+      optional(_bridge.composeVersion),
+    ).wait;
+    if (!statusResult.ok || statusResult.outputMayBeIncomplete) {
+      throw mapBridgeFailure(
+        statusResult.combinedOutput,
+        operation: 'system info',
+        timedOut: statusResult.timedOut,
+        source: 'cli',
+      );
+    }
+    final SystemEngineInfo engine;
+    try {
+      engine = parseSystemEngineInfo(statusResult.stdout);
+    } on FormatException catch (error) {
+      throw GcmException(
+        GcmErrorCode.internal,
+        '无法解析 Docker info。',
+        source: 'cli',
+        cause: error,
+      );
+    }
+    String? context;
+    if (contextResult != null &&
+        contextResult.ok &&
+        !contextResult.outputMayBeIncomplete) {
+      final trimmed = contextResult.stdout.trim();
+      if (trimmed.isNotEmpty && !trimmed.contains(RegExp(r'[\r\n]'))) {
+        context = trimmed;
+      }
+    }
+    String? composeVersion;
+    if (composeResult != null &&
+        composeResult.ok &&
+        !composeResult.outputMayBeIncomplete) {
+      composeVersion = parseComposeVersion(composeResult.stdout);
+    }
+    return SystemInfo(
+      context: context,
+      composeVersion: composeVersion,
+      engine: engine,
+    );
+  }
+
+  /// Lists configured Docker contexts (read-only: `docker context ls --format json`).
+  Future<List<DockerContextInfo>> listContexts() async {
+    final result = await _bridge.systemContexts();
+    if (!result.ok || result.outputMayBeIncomplete) {
+      throw mapBridgeFailure(
+        result.combinedOutput,
+        operation: 'context ls',
+        timedOut: result.timedOut,
+        source: 'cli',
+      );
+    }
+    try {
+      return parseDockerContexts(result.stdout);
+    } on FormatException catch (error) {
+      throw GcmException(
+        GcmErrorCode.internal,
+        '无法解析 Docker context 列表。',
+        source: 'cli',
+        cause: error,
+      );
+    }
+  }
+
+  /// Explicitly prunes unused Docker data (`docker system prune --force`).
+  ///
+  /// Both [all] and [volumes] default strictly to `false`.
+  Future<SystemPruneResult> pruneSystem({
+    bool all = false,
+    bool volumes = false,
+    List<String> filters = const <String>[],
+  }) async {
+    final normalizedFilters = validateDockerFilters(filters);
+    final result = await _bridge.systemPrune(
+      all: all,
+      volumes: volumes,
+      filters: normalizedFilters,
+    );
+    if (!result.ok) {
+      throw mapBridgeFailure(
+        result.combinedOutput,
+        operation: 'system prune',
+        timedOut: result.timedOut,
+        source: 'cli',
+      );
+    }
+    onChanged?.call();
+    final summary = parseDockerPruneOutput(result.stdout);
+    return SystemPruneResult(
+      deletedContainers: summary.sections['containers'] ?? const <String>[],
+      deletedNetworks: summary.sections['networks'] ?? const <String>[],
+      deletedImages: summary.sections['images'] ?? const <String>[],
+      deletedVolumes: summary.sections['volumes'] ?? const <String>[],
+      deletedBuildCache:
+          summary.sections['build cache objects'] ?? const <String>[],
+      deletedItems: summary.deletedItems,
+      reclaimedBytes: summary.reclaimedBytes,
+      rawOutput: summary.rawOutput,
+    );
+  }
+
+  /// Explicitly prunes Docker build cache (`docker builder prune --force`).
+  Future<BuilderPruneResult> builderPrune({
+    bool all = false,
+    List<String> filters = const <String>[],
+  }) async {
+    final normalizedFilters = validateDockerFilters(filters);
+    final result = await _bridge.builderPrune(
+      all: all,
+      filters: normalizedFilters,
+    );
+    if (!result.ok) {
+      throw mapBridgeFailure(
+        result.combinedOutput,
+        operation: 'builder prune',
+        timedOut: result.timedOut,
+        source: 'cli',
+      );
+    }
+    onChanged?.call();
+    final summary = parseDockerPruneOutput(result.stdout);
+    return BuilderPruneResult(
+      deletedCaches: summary.deletedItems,
+      reclaimedBytes: summary.reclaimedBytes,
+      rawOutput: summary.rawOutput,
+    );
+  }
 }

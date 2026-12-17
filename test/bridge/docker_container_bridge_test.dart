@@ -729,4 +729,159 @@ void main() {
       expect(await proc.exitCode, isNot(0));
     },
   );
+
+  test(
+    'Wave 2a bridge methods build exact non-shell Docker CLI argv',
+    () async {
+      final recorded = <({List<String> args, Duration? timeout})>[];
+      final bridge = DockerContainerBridge(
+        runner: (args, timeout) async {
+          recorded.add((args: args, timeout: timeout));
+          return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+        },
+      );
+
+      await bridge.containerPause('web');
+      await bridge.containerUnpause('web');
+      await bridge.containerRename('web', 'web2');
+      await bridge.containerCopyFrom(
+        'web',
+        containerPath: '/app/out.txt',
+        hostPath: '/tmp/out.txt',
+        archive: true,
+        followLink: true,
+      );
+      await bridge.containerCopyTo(
+        'web',
+        hostPath: '/tmp/in.txt',
+        containerPath: '/app/in.txt',
+      );
+      await bridge.containerPrune(filters: const ['label=env=test']);
+      await bridge.containerTop('web', psArgs: const ['aux']);
+      await bridge.containerDiff('web');
+
+      await bridge.imageBuild(
+        contextDir: '/tmp/ctx',
+        dockerfile: 'Dockerfile.prod',
+        tag: 'app:v2',
+        buildArgs: const {'GO_ENV': 'prod'},
+        target: 'final',
+        noCache: true,
+        platform: 'linux/arm64',
+      );
+      await bridge.imageTag(source: 'app:v2', target: 'app:latest');
+      await bridge.imagePush('app:v2');
+      await bridge.imageInspectRaw('app:v2');
+      await bridge.imageHistory('app:v2');
+      await bridge.imagePrune(all: true, filters: const ['until=24h']);
+
+      await bridge.volumeCreate(
+        name: 'data',
+        driver: 'local',
+        labels: const {'env': 'dev'},
+        opts: const {'type': 'tmpfs'},
+      );
+      await bridge.volumeInspect('data');
+      await bridge.volumeDelete('data', force: true);
+      await bridge.volumePrune(all: true);
+
+      await bridge.networkCreate(
+        name: 'net1',
+        driver: 'bridge',
+        subnet: '10.10.0.0/24',
+        gateway: '10.10.0.1',
+        internal: true,
+        labels: const {'tier': 'be'},
+      );
+      await bridge.networkDelete('net1');
+      await bridge.networkConnect('net1', 'web', aliases: const ['api']);
+      await bridge.networkDisconnect('net1', 'web', force: true);
+      await bridge.networkPrune(filters: const ['label=tmp=1']);
+
+      await bridge.composeVersion();
+      await bridge.systemDiskUsage(verbose: true);
+      await bridge.systemContextShow();
+      await bridge.systemContexts();
+      await bridge.systemPrune(all: true, volumes: true);
+      await bridge.builderPrune(all: true);
+
+      final argvs = recorded.map((entry) => entry.args).toList();
+      expect(argvs, [
+        ['container', 'pause', 'web'],
+        ['container', 'unpause', 'web'],
+        ['container', 'rename', 'web', 'web2'],
+        [
+          'cp',
+          '--archive',
+          '--follow-link',
+          'web:/app/out.txt',
+          '/tmp/out.txt',
+        ],
+        ['cp', '/tmp/in.txt', 'web:/app/in.txt'],
+        ['container', 'prune', '--force', '--filter', 'label=env=test'],
+        ['container', 'top', 'web', 'aux'],
+        ['container', 'diff', 'web'],
+        [
+          'build',
+          '--file',
+          'Dockerfile.prod',
+          '--tag',
+          'app:v2',
+          '--build-arg',
+          'GO_ENV=prod',
+          '--target',
+          'final',
+          '--no-cache',
+          '--platform',
+          'linux/arm64',
+          '/tmp/ctx',
+        ],
+        ['image', 'tag', 'app:v2', 'app:latest'],
+        ['image', 'push', 'app:v2'],
+        ['image', 'inspect', 'app:v2'],
+        ['image', 'history', '--no-trunc', '--format', '{{json .}}', 'app:v2'],
+        ['image', 'prune', '--force', '--all', '--filter', 'until=24h'],
+        [
+          'volume',
+          'create',
+          '--driver',
+          'local',
+          '--opt',
+          'type=tmpfs',
+          '--label',
+          'env=dev',
+          'data',
+        ],
+        ['volume', 'inspect', 'data'],
+        ['volume', 'rm', '--force', 'data'],
+        ['volume', 'prune', '--force', '--all'],
+        [
+          'network',
+          'create',
+          '--driver',
+          'bridge',
+          '--subnet',
+          '10.10.0.0/24',
+          '--gateway',
+          '10.10.0.1',
+          '--internal',
+          '--label',
+          'tier=be',
+          'net1',
+        ],
+        ['network', 'rm', 'net1'],
+        ['network', 'connect', '--alias', 'api', 'net1', 'web'],
+        ['network', 'disconnect', '--force', 'net1', 'web'],
+        ['network', 'prune', '--force', '--filter', 'label=tmp=1'],
+        ['compose', 'version', '--format', 'json'],
+        ['system', 'df', '--verbose', '--format', 'json'],
+        ['context', 'show'],
+        ['context', 'ls', '--format', 'json'],
+        ['system', 'prune', '--force', '--all', '--volumes'],
+        ['builder', 'prune', '--force', '--all'],
+      ]);
+      expect(recorded[3].timeout, const Duration(minutes: 5));
+      expect(recorded[8].timeout, const Duration(minutes: 20));
+    },
+  );
 }

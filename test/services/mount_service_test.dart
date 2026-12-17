@@ -6,6 +6,7 @@ import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/mount_service.dart';
+import 'package:ghost_container_manager/services/resource_protection.dart';
 
 import 'container_service_test.dart' show snapshotPayload;
 
@@ -156,6 +157,121 @@ void main() {
     expect(inspectCalls, hasLength(2));
     expect(inspectCalls[0], hasLength(100));
     expect(inspectCalls[1], hasLength(5));
+  });
+
+  group('Wave 2a volume mutations', () {
+    test(
+      'createVolume, inspectVolume, deleteVolume, and pruneVolumes',
+      () async {
+        var changes = 0;
+        bridge.statusResult = const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '{"ID":"engine-1","DockerRootDir":"/engine/data"}',
+          stderr: '',
+        );
+        final mountSvc = MountService(
+          containerService: ContainerService(bridge: bridge),
+          bridge: bridge,
+          onChanged: () => changes++,
+        );
+
+        final created = await mountSvc.createVolume(
+          name: 'app-data',
+          driver: 'local',
+          labels: const {'env': 'dev'},
+          opts: const {'type': 'none'},
+        );
+        expect(created.name, 'app-data');
+        expect(created.driver, 'local');
+        expect(created.labels, {'env': 'dev'});
+        expect(created.options, {'type': 'none'});
+        expect(changes, 1);
+
+        // Missing volume delete fails without force, succeeds as no-op with force.
+        await expectLater(
+          mountSvc.deleteVolume('missing-vol'),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.notFound,
+            ),
+          ),
+        );
+        await mountSvc.deleteVolume('missing-vol', force: true);
+
+        // Mounted volume is blocked.
+        bridge.containers = [
+          payloadWithMounts('web', [
+            <String, Object?>{
+              'destination': '/data',
+              'options': <String>[],
+              'source': 'app-data',
+              'type': <String, Object?>{'volume': <String, Object?>{}},
+            },
+          ]),
+        ];
+        await expectLater(
+          mountSvc.deleteVolume('app-data'),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.conflict,
+            ),
+          ),
+        );
+        bridge.containers = [];
+
+        // Protection callback blocks retained volumes.
+        await expectLater(
+          mountSvc.deleteVolume(
+            'app-data',
+            readProtection: (_) async => {
+              (kind: 'volume', identity: 'app-data'): const ResourceProtection(
+                retained: true,
+                reasons: {'keep'},
+              ),
+            },
+          ),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.conflict,
+            ),
+          ),
+        );
+
+        await mountSvc.deleteVolume('app-data');
+        expect(bridge.deletedVolumes.single, (name: 'app-data', force: false));
+        expect(changes, 2);
+
+        // Prune honors protection callback and emits onChanged on success.
+        await mountSvc.createVolume(name: 'scratch');
+        changes = 0;
+        await expectLater(
+          mountSvc.pruneVolumes(
+            readProtection: (_) async => {
+              (kind: 'volume', identity: 'scratch'): const ResourceProtection(
+                retained: true,
+              ),
+            },
+          ),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.conflict,
+            ),
+          ),
+        );
+        final pruned = await mountSvc.pruneVolumes(all: true);
+        expect(pruned.deletedVolumes, ['scratch']);
+        expect(bridge.volumePruneRequests.single['all'], isTrue);
+        expect(changes, 1);
+      },
+    );
   });
 }
 

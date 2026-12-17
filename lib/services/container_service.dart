@@ -34,7 +34,20 @@ class ContainerQuery {
 /// shared by every UI/MCP subscriber rather than being written into raw JSON.
 enum ContainerActivity { creating, starting, stopping, restarting, deleting }
 
-enum _ContainerWriteKind { create, start, stop, restart, delete, kill, exec }
+enum _ContainerWriteKind {
+  create,
+  start,
+  stop,
+  restart,
+  delete,
+  kill,
+  exec,
+  pause,
+  unpause,
+  rename,
+  copyFrom,
+  copyTo,
+}
 
 /// Exit code and bounded, separately captured output from a one-shot process.
 class ContainerExecResult {
@@ -472,6 +485,18 @@ class ContainerService {
         ),
       );
     }
+    if (user != null &&
+        (user.trim().isEmpty ||
+            user.contains('\u0000') ||
+            user.contains('\r') ||
+            user.contains('\n'))) {
+      return Future<ContainerExecResult>.error(
+        const GcmException(
+          GcmErrorCode.invalidArgument,
+          'Exec user must be non-empty and contain no control characters.',
+        ),
+      );
+    }
     for (final entry in env.entries) {
       if (entry.key.isEmpty ||
           entry.key.contains('=') ||
@@ -882,6 +907,396 @@ class ContainerService {
     }
   }
 
+  /// Pauses all processes inside a running container (`docker container pause`).
+  Future<void> pause(String id, {String? dockerId}) {
+    final containerId = _validReference(id);
+    final reference = dockerId == null
+        ? containerId
+        : _validReference(dockerId);
+    return _enqueue<void>(
+      id: containerId,
+      kind: _ContainerWriteKind.pause,
+      activity: null,
+      parameters: dockerId,
+      action: () async {
+        await _bridge.containerPause(reference);
+        if (dockerId == null ||
+            _containerOrNull(containerId)?.dockerId == dockerId) {
+          _updatePausedState(containerId, paused: true);
+        }
+        _events?.emitOne(ResourceDomain.containers);
+      },
+    );
+  }
+
+  /// Resumes a paused container (`docker container unpause`).
+  Future<void> unpause(String id, {String? dockerId}) {
+    final containerId = _validReference(id);
+    final reference = dockerId == null
+        ? containerId
+        : _validReference(dockerId);
+    return _enqueue<void>(
+      id: containerId,
+      kind: _ContainerWriteKind.unpause,
+      activity: null,
+      parameters: dockerId,
+      action: () async {
+        await _bridge.containerUnpause(reference);
+        if (dockerId == null ||
+            _containerOrNull(containerId)?.dockerId == dockerId) {
+          _updatePausedState(containerId, paused: false);
+        }
+        _events?.emitOne(ResourceDomain.containers);
+      },
+    );
+  }
+
+  /// Renames a container (`docker container rename`).
+  Future<void> rename(String id, String newName, {String? dockerId}) {
+    final containerId = _validReference(id);
+    final targetName = _validName(newName);
+    final reference = dockerId == null
+        ? containerId
+        : _validReference(dockerId);
+    if (targetName == containerId) {
+      return Future<void>.error(
+        const GcmException(
+          GcmErrorCode.invalidArgument,
+          'New container name must differ from the current name.',
+        ),
+      );
+    }
+    if (_workspaceReleases.contains(targetName)) {
+      return Future<void>.error(
+        const GcmException(GcmErrorCode.conflict, '目标容器名正在释放。'),
+      );
+    }
+    return _enqueue<void>(
+      id: containerId,
+      kind: _ContainerWriteKind.rename,
+      activity: null,
+      parameters: (dockerId, targetName),
+      action: () async {
+        await _bridge.containerRename(reference, targetName);
+        if (dockerId == null ||
+            _containerOrNull(containerId)?.dockerId == dockerId) {
+          _renameCachedContainer(containerId, targetName);
+        }
+        _events?.emitOne(ResourceDomain.containers);
+      },
+    );
+  }
+
+  /// Copies files/folders from a container to an absolute local [hostPath].
+  Future<void> copyFromContainer(
+    String id, {
+    required String containerPath,
+    required String hostPath,
+    bool archive = false,
+    bool followLink = false,
+    String? dockerId,
+  }) {
+    final containerId = _validReference(id);
+    final reference = dockerId == null
+        ? containerId
+        : _validReference(dockerId);
+    final src = _validCopyPath(containerPath, label: 'containerPath');
+    final dst = _validCopyPath(
+      hostPath,
+      label: 'hostPath',
+      requireAbsolute: true,
+    );
+    return _enqueue<void>(
+      id: containerId,
+      kind: _ContainerWriteKind.copyFrom,
+      activity: null,
+      parameters: (reference, src, dst, archive, followLink),
+      action: () => _bridge.containerCopyFrom(
+        reference,
+        containerPath: src,
+        hostPath: dst,
+        archive: archive,
+        followLink: followLink,
+      ),
+    );
+  }
+
+  /// Copies files/folders from an absolute local [hostPath] into a container.
+  Future<void> copyToContainer(
+    String id, {
+    required String hostPath,
+    required String containerPath,
+    bool archive = false,
+    bool followLink = false,
+    String? dockerId,
+  }) {
+    final containerId = _validReference(id);
+    final reference = dockerId == null
+        ? containerId
+        : _validReference(dockerId);
+    final src = _validCopyPath(
+      hostPath,
+      label: 'hostPath',
+      requireAbsolute: true,
+    );
+    final dst = _validCopyPath(containerPath, label: 'containerPath');
+    return _enqueue<void>(
+      id: containerId,
+      kind: _ContainerWriteKind.copyTo,
+      activity: null,
+      parameters: (reference, src, dst, archive, followLink),
+      action: () async {
+        await _bridge.containerCopyTo(
+          reference,
+          hostPath: src,
+          containerPath: dst,
+          archive: archive,
+          followLink: followLink,
+        );
+        _events?.emitOne(ResourceDomain.containers);
+      },
+    );
+  }
+
+  /// Explicitly destructive removal of stopped containers
+  /// (`docker container prune --force`).
+  Future<ContainerPruneResult> pruneStopped({String? labelFilter}) async {
+    if (_disposed) throw _disposedError('*');
+    final filters = <String>[];
+    if (labelFilter != null) {
+      final trimmed = labelFilter.trim();
+      if (trimmed.isEmpty ||
+          trimmed.startsWith('-') ||
+          trimmed.contains('\u0000') ||
+          trimmed.contains('\r') ||
+          trimmed.contains('\n')) {
+        throw GcmException(
+          GcmErrorCode.invalidArgument,
+          'Invalid labelFilter "$labelFilter".',
+        );
+      }
+      filters.add('label=$trimmed');
+    }
+    final BridgeCommandResult result;
+    try {
+      result = await _bridge.containerPrune(filters: filters);
+    } on BridgeCallException catch (error) {
+      throw mapContainerFailure(error, operation: 'prune');
+    }
+    _ensureCommandOk(result, operation: 'prune');
+    final summary = parseDockerPruneOutput(result.stdout);
+    final deleted = summary.deletedItems.toSet();
+    if (deleted.isNotEmpty) {
+      final next = _lastSnapshot
+          .where(
+            (item) =>
+                !deleted.contains(item.id) &&
+                (item.dockerId == null || !deleted.contains(item.dockerId)),
+          )
+          .toList();
+      if (next.length != _lastSnapshot.length) {
+        _lastSnapshot = next;
+        if (!_snapshots.isClosed) _snapshots.add(currentContainers);
+      }
+    }
+    _events?.emitOne(ResourceDomain.containers);
+    return ContainerPruneResult(
+      deletedIds: summary.deletedItems,
+      reclaimedBytes: summary.reclaimedBytes,
+      rawOutput: summary.rawOutput,
+    );
+  }
+
+  /// Lists running processes inside a container (`docker container top`).
+  Future<ContainerTopResult> top(
+    String id, {
+    List<String> psArgs = const [],
+  }) async {
+    final containerId = _validReference(id);
+    for (final arg in psArgs) {
+      if (arg.isEmpty || arg.contains('\u0000')) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          'psArgs entries must be non-empty and contain no NUL bytes.',
+        );
+      }
+    }
+    final BridgeCommandResult result;
+    try {
+      result = await _bridge.containerTop(containerId, psArgs: psArgs);
+    } on BridgeCallException catch (error) {
+      throw mapContainerFailure(error, operation: 'top', id: containerId);
+    }
+    _ensureCommandOk(result, operation: 'top', id: containerId);
+    return parseContainerTop(result.stdout);
+  }
+
+  /// Lists filesystem changes in a container (`docker container diff`).
+  Future<List<ContainerDiffEntry>> diff(String id) async {
+    final containerId = _validReference(id);
+    final BridgeCommandResult result;
+    try {
+      result = await _bridge.containerDiff(containerId);
+    } on BridgeCallException catch (error) {
+      throw mapContainerFailure(error, operation: 'diff', id: containerId);
+    }
+    _ensureCommandOk(result, operation: 'diff', id: containerId);
+    return parseContainerDiff(result.stdout);
+  }
+
+  static void _ensureCommandOk(
+    BridgeCommandResult result, {
+    required String operation,
+    String? id,
+  }) {
+    if (result.ok) return;
+    final message = result.timedOut
+        ? 'timed out'
+        : result.stderr.trim().isNotEmpty
+        ? result.stderr.trim()
+        : result.stdout.trim();
+    throw mapContainerFailure(
+      BridgeCallException(
+        message.isEmpty ? 'exit ${result.exitCode}' : message,
+      ),
+      operation: operation,
+      id: id,
+    );
+  }
+
+  static String _validCopyPath(
+    String raw, {
+    required String label,
+    bool requireAbsolute = false,
+  }) {
+    final value = raw.trim();
+    if (value.isEmpty ||
+        value.startsWith('-') ||
+        value.contains('\u0000') ||
+        value.contains('\r') ||
+        value.contains('\n')) {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        '$label must be a non-empty path without leading dashes or control characters.',
+      );
+    }
+    if (requireAbsolute && !value.startsWith('/')) {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        '$label must be an absolute local path.',
+      );
+    }
+    return value;
+  }
+
+  static ContainerTopResult parseContainerTop(String stdout) {
+    final trimmed = stdout.trim();
+    if (trimmed.isEmpty) {
+      return const ContainerTopResult(titles: [], processes: []);
+    }
+    if (trimmed.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map && decoded['Titles'] is List) {
+          final titles = (decoded['Titles']! as List)
+              .map((e) => '$e')
+              .toList(growable: false);
+          final processes = (decoded['Processes'] as List? ?? const [])
+              .whereType<List>()
+              .map((row) => row.map((e) => '$e').toList(growable: false))
+              .toList(growable: false);
+          return ContainerTopResult(titles: titles, processes: processes);
+        }
+      } on FormatException {
+        // Fall through to plain-text table parsing.
+      }
+    }
+    final lines = const LineSplitter()
+        .convert(stdout)
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .toList(growable: false);
+    if (lines.isEmpty) {
+      return const ContainerTopResult(titles: [], processes: []);
+    }
+    final titles = List<String>.unmodifiable(
+      lines.first.split(RegExp(r'\s+')).where((s) => s.isNotEmpty),
+    );
+    final processes = lines
+        .skip(1)
+        .map(
+          (line) =>
+              List<String>.unmodifiable(_splitTopRow(line, titles.length)),
+        )
+        .toList(growable: false);
+    return ContainerTopResult(titles: titles, processes: processes);
+  }
+
+  static List<String> _splitTopRow(String line, int columnCount) {
+    if (columnCount <= 1) return [line];
+    final result = <String>[];
+    var index = 0;
+    bool isWs(int unit) => unit == 32 || unit == 9;
+    while (result.length < columnCount - 1 && index < line.length) {
+      while (index < line.length && isWs(line.codeUnitAt(index))) {
+        index++;
+      }
+      if (index >= line.length) break;
+      final start = index;
+      while (index < line.length && !isWs(line.codeUnitAt(index))) {
+        index++;
+      }
+      result.add(line.substring(start, index));
+    }
+    while (index < line.length && isWs(line.codeUnitAt(index))) {
+      index++;
+    }
+    if (index < line.length) result.add(line.substring(index));
+    return result;
+  }
+
+  static List<ContainerDiffEntry> parseContainerDiff(String stdout) {
+    final trimmed = stdout.trim();
+    if (trimmed.isEmpty) return const <ContainerDiffEntry>[];
+    if (trimmed.startsWith('[')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is List) {
+          return decoded
+              .whereType<Map>()
+              .map((entry) {
+                final path = entry['Path'] as String? ?? '';
+                final kind = switch (entry['Kind']) {
+                  0 => ContainerDiffKind.modified,
+                  1 => ContainerDiffKind.added,
+                  2 => ContainerDiffKind.deleted,
+                  _ => ContainerDiffKind.modified,
+                };
+                return ContainerDiffEntry(kind: kind, path: path);
+              })
+              .where((entry) => entry.path.isNotEmpty)
+              .toList(growable: false);
+        }
+      } on FormatException {
+        // Fall through to plain-text parsing.
+      }
+    }
+    final pattern = RegExp(r'^([CAD])\s+(.+)$');
+    final entries = <ContainerDiffEntry>[];
+    for (final line in const LineSplitter().convert(stdout)) {
+      if (line.trim().isEmpty) continue;
+      final match = pattern.firstMatch(line);
+      if (match == null) continue;
+      final kind = switch (match.group(1)) {
+        'A' => ContainerDiffKind.added,
+        'D' => ContainerDiffKind.deleted,
+        _ => ContainerDiffKind.modified,
+      };
+      entries.add(ContainerDiffEntry(kind: kind, path: match.group(2)!));
+    }
+    return List<ContainerDiffEntry>.unmodifiable(entries);
+  }
+
   /// Rechecks and changes one exact Docker identity while holding its write lock.
   Future<({String? reason, ContainerSnapshotInfo? current})>
   changeWorkspaceContainerPower(
@@ -1074,6 +1489,9 @@ class ContainerService {
       }
       if (pending.kind == kind &&
           kind != _ContainerWriteKind.exec &&
+          kind != _ContainerWriteKind.copyFrom &&
+          kind != _ContainerWriteKind.copyTo &&
+          kind != _ContainerWriteKind.rename &&
           pending.parameters == parameters) {
         return pending.future as Future<T>;
       }
@@ -1212,6 +1630,74 @@ class ContainerService {
       stopSignal: container.stopSignal,
       rawConfiguration: container.rawConfiguration,
     );
+  }
+
+  void _updatePausedState(String id, {required bool paused}) {
+    final existing = _containerOrNull(id);
+    if (existing == null) return;
+    final config = Map<String, Object?>.of(existing.rawConfiguration);
+    final docker = Map<String, Object?>.of(
+      (config['docker'] as Map?)?.cast<String, Object?>() ?? const {},
+    );
+    final state = Map<String, Object?>.of(
+      (docker['State'] as Map?)?.cast<String, Object?>() ?? const {},
+    );
+    state['Status'] = paused ? 'paused' : 'running';
+    state['Paused'] = paused;
+    docker['State'] = state;
+    config['docker'] = docker;
+    final updated = ContainerSnapshotInfo(
+      id: existing.id,
+      image: existing.image,
+      state: ContainerState.running,
+      labels: existing.labels,
+      networks: existing.networks,
+      createdAt: existing.createdAt,
+      startedAt: existing.startedAt,
+      initCommand: existing.initCommand,
+      initArguments: existing.initArguments,
+      environment: existing.environment,
+      publishedPorts: existing.publishedPorts,
+      stopSignal: existing.stopSignal,
+      rawConfiguration: config,
+    );
+    final next = _lastSnapshot.where((item) => item.id != id).toList()
+      ..add(updated);
+    _lastSnapshot = next;
+    if (!_snapshots.isClosed) _snapshots.add(currentContainers);
+  }
+
+  void _renameCachedContainer(String oldId, String newId) {
+    final existing = _containerOrNull(oldId);
+    if (existing == null) return;
+    final config = Map<String, Object?>.of(existing.rawConfiguration);
+    config['id'] = newId;
+    if (config['docker'] is Map) {
+      final docker = Map<String, Object?>.of(
+        (config['docker']! as Map).cast<String, Object?>(),
+      );
+      docker['Name'] = '/$newId';
+      config['docker'] = docker;
+    }
+    final updated = ContainerSnapshotInfo(
+      id: newId,
+      image: existing.image,
+      state: existing.state,
+      labels: existing.labels,
+      networks: existing.networks,
+      createdAt: existing.createdAt,
+      startedAt: existing.startedAt,
+      initCommand: existing.initCommand,
+      initArguments: existing.initArguments,
+      environment: existing.environment,
+      publishedPorts: existing.publishedPorts,
+      stopSignal: existing.stopSignal,
+      rawConfiguration: config,
+    );
+    final next = _lastSnapshot.where((item) => item.id != oldId).toList()
+      ..add(updated);
+    _lastSnapshot = next;
+    if (!_snapshots.isClosed) _snapshots.add(currentContainers);
   }
 
   void _removeContainer(String id) {
@@ -1621,6 +2107,10 @@ GcmException mapContainerFailure(
     );
   }
   if (lower.contains('already exists') ||
+      lower.contains('already in use') ||
+      lower.contains('already paused') ||
+      lower.contains('is not paused') ||
+      lower.contains('is paused') ||
       lower.contains('is running') ||
       lower.contains('is stopping') ||
       lower.contains('invalid state') ||

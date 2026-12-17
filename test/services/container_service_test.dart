@@ -1202,6 +1202,156 @@ void main() {
         ]);
       },
     );
+
+    test('pause, unpause, rename, copy, pruneStopped, top, and diff work and emit events', () async {
+      final fullId = 'a' * 64;
+      final stoppedId = 'b' * 64;
+      final payload = snapshotPayload(id: 'web');
+      (payload['configuration']! as Map<String, Object?>)['docker'] = {
+        'Id': fullId,
+        'Name': '/web',
+        'State': {
+          'Status': 'running',
+          'Health': {'Status': 'healthy'},
+        },
+      };
+      final stoppedPayload = snapshotPayload(
+        id: 'old-job',
+        status: 'stopped',
+        labels: const {'env': 'temp'},
+      );
+      (stoppedPayload['configuration']! as Map<String, Object?>)['docker'] = {
+        'Id': stoppedId,
+        'Name': '/old-job',
+        'State': {'Status': 'exited'},
+      };
+      final keptStopped = snapshotPayload(
+        id: 'keep-job',
+        status: 'stopped',
+        labels: const {'env': 'prod'},
+      );
+      bridge.containers = [payload, stoppedPayload, keptStopped];
+
+      final bus = ResourceChangeBus();
+      addTearDown(bus.dispose);
+      final emitted = <Set<ResourceDomain>>[];
+      final sub = bus.stream.listen(emitted.add);
+      addTearDown(sub.cancel);
+      final svc = ContainerService(bridge: bridge, events: bus);
+      addTearDown(svc.dispose);
+
+      final listed = await svc.listContainers(const ContainerQuery());
+      final web = listed.firstWhere((c) => c.id == 'web');
+      expect(web.dockerId, fullId);
+      expect(web.health, 'healthy');
+      expect(web.ports.single.hostPort, 8080);
+      expect(web.ports.single.toJson(), {
+        'hostAddress': '0.0.0.0',
+        'hostPort': 8080,
+        'containerPort': 80,
+        'proto': 'tcp',
+      });
+
+      await svc.pause('web');
+      expect(
+        svc.currentContainers.firstWhere((c) => c.id == 'web').paused,
+        isTrue,
+      );
+      await svc.unpause('web');
+      expect(
+        svc.currentContainers.firstWhere((c) => c.id == 'web').paused,
+        isFalse,
+      );
+
+      await svc.rename('web', 'api');
+      expect(svc.currentContainers.any((c) => c.id == 'api'), isTrue);
+      expect(svc.currentContainers.any((c) => c.id == 'web'), isFalse);
+
+      await svc.copyFromContainer(
+        'api',
+        containerPath: '/app/log.txt',
+        hostPath: '/tmp/log.txt',
+        archive: true,
+      );
+      await svc.copyToContainer(
+        'api',
+        hostPath: '/tmp/cfg.json',
+        containerPath: '/app/cfg.json',
+      );
+      expect(bridge.copyRequests, hasLength(2));
+
+      expect(
+        () => svc.copyFromContainer(
+          'api',
+          containerPath: '/app/x',
+          hostPath: 'relative/x',
+        ),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.invalidArgument,
+          ),
+        ),
+      );
+
+      bridge.containerTopResults['api'] = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: 'UID   PID   PPID  CMD\nroot  1     0     /usr/bin/node server.js --port 8080\n',
+        stderr: '',
+      );
+      final top = await svc.top('api', psArgs: const ['-ef']);
+      expect(top.titles, ['UID', 'PID', 'PPID', 'CMD']);
+      expect(top.processes.single, [
+        'root',
+        '1',
+        '0',
+        '/usr/bin/node server.js --port 8080',
+      ]);
+
+      bridge.containerDiffResults['api'] = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: 'C /etc\nA /etc/my file.conf\nD /tmp/old\n',
+        stderr: '',
+      );
+      final diff = await svc.diff('api');
+      expect(diff.map((d) => (d.kind, d.path)).toList(), [
+        (ContainerDiffKind.modified, '/etc'),
+        (ContainerDiffKind.added, '/etc/my file.conf'),
+        (ContainerDiffKind.deleted, '/tmp/old'),
+      ]);
+
+      final pruned = await svc.pruneStopped(labelFilter: 'env=temp');
+      expect(bridge.containerPruneRequests.single, ['label=env=temp']);
+      expect(pruned.deletedIds, [stoppedId]);
+      expect(pruned.reclaimedBytes, 0);
+      expect(svc.currentContainers.any((c) => c.id == 'old-job'), isFalse);
+      expect(svc.currentContainers.any((c) => c.id == 'keep-job'), isTrue);
+
+      await Future<void>.delayed(Duration.zero);
+      // pause, unpause, rename, copyToContainer, pruneStopped emit containers.
+      expect(emitted, hasLength(5));
+      expect(
+        emitted.every((s) => s.contains(ResourceDomain.containers)),
+        isTrue,
+      );
+    });
+
+    test('exec rejects blank user and kill accepts SIGKILL', () async {
+      bridge.containers = [snapshotPayload(id: 'web')];
+      await expectLater(
+        service.exec('web', command: const ['id'], user: '   '),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.invalidArgument,
+          ),
+        ),
+      );
+      expect(await service.kill('web', signal: 'SIGKILL'), 'stopped');
+      expect(bridge.killRequests.single['signal'], 'KILL');
+    });
   });
 }
 

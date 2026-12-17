@@ -88,6 +88,45 @@ extension ProjectDesktopProtection on ProjectService {
   }
 }
 
+/// Explicit management-directory registration helpers on [ProjectService].
+///
+/// Defined as an extension in the same library (matching
+/// [ProjectDesktopProtection]) so existing `implements ProjectService` test
+/// doubles remain source-compatible while callers invoke
+/// `projectService.registerDirectory` / `unregisterDirectory` directly.
+extension ProjectDirectoryRegistration on ProjectService {
+  /// Explicitly registers an existing management directory in [directoryRegistry].
+  /// Never modifies files on disk or creates/claims Docker or Kubernetes objects.
+  Future<String> registerDirectory(String path) async {
+    final canonical = await _cleanupDirectory(path);
+    final identity = await directoryRegistry.directoryIdentity(canonical);
+    if (identity == null) {
+      throw const GcmException(GcmErrorCode.conflict, '无法核实管理目录身份。');
+    }
+    final alreadyRegistered = (await directoryRegistry.registeredDirectories())
+        .contains(canonical);
+    await directoryRegistry.registerImageHistoryDirectory(canonical, identity);
+    if (!alreadyRegistered) _onChanged?.call();
+    return canonical;
+  }
+
+  /// Removes [path]'s metadata registration from [directoryRegistry].
+  /// Never deletes files on disk or Docker/Kubernetes objects.
+  Future<bool> unregisterDirectory(String path) async {
+    try {
+      final removed = await directoryRegistry.unregisterDirectory(path);
+      if (removed) _onChanged?.call();
+      return removed;
+    } on ArgumentError catch (error) {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        '请指定绝对管理目录路径。',
+        cause: error,
+      );
+    }
+  }
+}
+
 /// One-shot and streaming CLI operations required by the project workflow.
 /// The production adapter is wired outside this stage; tests use a fake.
 abstract class ProjectCli {

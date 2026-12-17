@@ -661,4 +661,103 @@ void main() {
     );
     expect(await storage.readAsString(), '{corrupt json');
   });
+
+  test(
+    'unregisterDirectory removes metadata only and preserves invariants',
+    () async {
+      final root = await Directory.systemTemp.createTemp('gcm-unreg-');
+      addTearDown(() => root.delete(recursive: true));
+      final workA = await Directory('${root.path}/a').create();
+      final marker = File('${workA.path}/keep-me.txt');
+      await marker.writeAsString('important');
+      final workB = await Directory('${root.path}/b').create();
+      final pathA = await workA.resolveSymbolicLinks();
+      final pathB = await workB.resolveSymbolicLinks();
+      final storage = File('${root.path}/registry.json');
+      final registry = DirectoryRegistry(storage);
+
+      final containerId = 'a' * 64;
+      await registry.registerRetainedContainer(
+        pathA,
+        containerId,
+        'gcm-task-${'0' * 32}',
+      );
+      await registry.registerKubernetesNamespace(pathA, 't1', 'uid-a');
+      await registry.reserveKubernetesTestRun(
+        KubernetesTestRun(
+          id: '1' * 32,
+          workspace: pathA,
+          targetId: 't1',
+          namespace: 'ns-a',
+          namespaceUid: 'uid-a',
+          jobName: 'gcm-test-${'1' * 32}',
+        ),
+      );
+      await registry.createIntent(
+        operationId: 'done-op',
+        directory: pathA,
+        businessName: 'web',
+        runtimeName: 'web',
+      );
+      final intentContainer = 'b' * 64;
+      await registry.advanceIntent(
+        'done-op',
+        CreationPhase.created,
+        containerId: intentContainer,
+      );
+      await registry.advanceIntent(
+        'done-op',
+        CreationPhase.registered,
+        containerId: intentContainer,
+      );
+      await registry.advanceIntent(
+        'done-op',
+        CreationPhase.completed,
+        containerId: intentContainer,
+      );
+
+      await registry.register(pathB, 'container:${'c' * 64}');
+
+      expect(await registry.unregisterDirectory(pathA), isTrue);
+      expect(await registry.unregisterDirectory(pathA), isFalse);
+      expect(await marker.exists(), isTrue);
+      expect(await marker.readAsString(), 'important');
+
+      // Fresh reader confirms registry JSON invariants remain valid.
+      final reloaded = DirectoryRegistry(storage);
+      expect(await reloaded.registeredDirectories(), [pathB]);
+      expect(await reloaded.kubernetesNamespaceOwner('t1', 'uid-a'), isNull);
+      expect(await reloaded.containerOwners(), {'c' * 64: pathB});
+
+      // Missing (deleted) directory can still be unregistered.
+      await workB.delete(recursive: true);
+      expect(await reloaded.unregisterDirectory(pathB), isTrue);
+      expect(await reloaded.registeredDirectories(), isEmpty);
+
+      // Unfinished intent blocks unregisterDirectory.
+      final workC = await Directory('${root.path}/c').create();
+      final pathC = await workC.resolveSymbolicLinks();
+      await reloaded.createIntent(
+        operationId: 'pending-op',
+        directory: pathC,
+        businessName: 'job',
+        runtimeName: 'job',
+      );
+      await expectLater(
+        reloaded.unregisterDirectory(pathC),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+
+      await expectLater(
+        reloaded.unregisterDirectory('relative/dir'),
+        throwsArgumentError,
+      );
+    },
+  );
 }

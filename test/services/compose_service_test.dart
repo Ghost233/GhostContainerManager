@@ -448,4 +448,124 @@ void main() {
       );
     });
   });
+
+  group('Wave 2a compose operations', () {
+    test('buildServices, pullServices, restartServices, psServices, and downProject', () async {
+      var changes = 0;
+      final svc = ComposeService(
+        bridge: bridge,
+        containerService: containerService,
+        onChanged: () => changes++,
+      );
+      final input = ComposeProjectInput(
+        files: const ['/tmp/compose.yaml'],
+        projectName: 'shop',
+      );
+
+      await svc.buildServices(
+        input,
+        services: const ['web'],
+        noCache: true,
+        pull: true,
+        buildArgs: const {'ENV': 'prod'},
+      );
+      expect(
+        bridge.calls.last,
+        'composeRun --file /tmp/compose.yaml --project-name shop build --no-cache --pull --build-arg ENV=prod web',
+      );
+      expect(changes, 1);
+
+      await svc.pullServices(
+        input,
+        services: const ['web'],
+        ignorePullFailures: true,
+        policy: 'always',
+      );
+      expect(
+        bridge.calls.last,
+        'composeRun --file /tmp/compose.yaml --project-name shop pull --ignore-pull-failures --policy always web',
+      );
+      expect(changes, 2);
+
+      await svc.restartServices(
+        input,
+        services: const ['web'],
+        timeoutSeconds: 10,
+        noDeps: true,
+      );
+      expect(
+        bridge.calls.last,
+        'composeRun --file /tmp/compose.yaml --project-name shop restart --timeout 10 --no-deps web',
+      );
+      expect(changes, 3);
+
+      bridge.composeRunScript = [
+        const BridgeCommandResult(
+          exitCode: 0,
+          stdout:
+              '{"ID":"abc","Name":"shop-web-1","Service":"web","Project":"shop","Image":"web:1","State":"running","Status":"Up 2m","Health":"healthy","ExitCode":0,"Publishers":[{"URL":"127.0.0.1","TargetPort":80,"PublishedPort":8080,"Protocol":"tcp"}]}\n'
+              '{"ID":"def","Name":"shop-db-1","Service":"db","Project":"shop","Image":"postgres:16","State":"exited","Status":"Exited (0)","Health":"","ExitCode":0}\n',
+          stderr: '',
+        ),
+        const BridgeCommandResult(exitCode: 0, stdout: '', stderr: ''),
+      ];
+      final rows = await svc.psServices(input);
+      expect(rows, hasLength(2));
+      expect(rows.first.service, 'web');
+      expect(rows.first.health, 'healthy');
+      expect(rows.first.ports.single.hostPort, 8080);
+      expect(rows.last.health, isNull);
+      expect(changes, 3); // read-only
+
+      await svc.downProject(input);
+      expect(
+        bridge.calls.last,
+        'composeRun --file /tmp/compose.yaml --project-name shop down',
+      );
+      await svc.downProject(
+        input,
+        removeOrphans: true,
+        removeVolumes: true,
+        removeImages: 'local',
+      );
+      expect(
+        bridge.calls.last,
+        'composeRun --file /tmp/compose.yaml --project-name shop down --remove-orphans --volumes --rmi local',
+      );
+      expect(changes, 5);
+    });
+
+    test('listTasks returns tracked task snapshots', () async {
+      final root = await Directory.systemTemp.createTemp('gcm-compose-tasks-');
+      addTearDown(() => root.delete(recursive: true));
+      final registry = DirectoryRegistry(File('${root.path}/registry.json'));
+      final composeFile = File('${root.path}/compose.yaml');
+      await composeFile.writeAsString('services: {}\n');
+      bridge.composeRunScript = const [
+        BridgeCommandResult(exitCode: 0, stdout: '{"name":"demo"}', stderr: ''),
+      ];
+      final svc = ComposeService(
+        bridge: bridge,
+        containerService: containerService,
+        directoryRegistry: registry,
+      );
+      expect(svc.listTasks(), isEmpty);
+      final submitted = svc.submitTask(
+        ComposeProjectInput(files: [composeFile.path]),
+        path: root.path,
+        service: 'worker',
+      );
+      final taskId = submitted['taskId']! as String;
+      final allTasks = svc.listTasks();
+      expect(allTasks, hasLength(1));
+      expect(allTasks.single['taskId'], taskId);
+      expect(allTasks.single['service'], 'worker');
+      expect(allTasks.single['state'], 'starting');
+      // Wait for background task to settle (fails inspect in default fake) so teardown is clean.
+      await expectLater(svc.waitTask(taskId), throwsA(isA<GcmException>()));
+      expect(svc.listTasks().single['state'], 'failed');
+      expect(svc.listTasks(includeCompleted: false), isEmpty);
+      expect(svc.listTasks(project: 'other'), isEmpty);
+    });
+  });
 }

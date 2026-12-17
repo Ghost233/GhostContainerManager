@@ -8,6 +8,8 @@ import '../bridge/container_bridge.dart';
 import 'container_service.dart';
 import 'docker_volume_identity.dart';
 import 'errors.dart';
+import 'resource_protection.dart';
+import 'system_parser.dart';
 
 /// One container's use of a mount source.
 class MountUsage {
@@ -69,8 +71,73 @@ class MountInfo {
   };
 }
 
-/// Aggregates container mounts into per-source views. Purely read-only —
-/// mount creation/removal is container-config territory and out of v1 scope.
+/// Full metadata for a Docker named volume (`docker volume inspect`).
+class VolumeInfo {
+  const VolumeInfo({
+    required this.name,
+    required this.driver,
+    this.mountpoint,
+    this.scope,
+    this.createdAt,
+    this.labels = const <String, String>{},
+    this.options = const <String, String>{},
+    this.nativeId,
+    this.usedBy = const <MountUsage>[],
+    this.raw = const <String, Object?>{},
+  });
+
+  final String name;
+  final String driver;
+  final String? mountpoint;
+  final String? scope;
+  final DateTime? createdAt;
+  final Map<String, String> labels;
+  final Map<String, String> options;
+  final String? nativeId;
+  final List<MountUsage> usedBy;
+  final Map<String, Object?> raw;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'name': name,
+    'driver': driver,
+    'mountpoint': ?mountpoint,
+    'scope': ?scope,
+    'createdAt': ?createdAt?.toIso8601String(),
+    'labels': labels,
+    'options': options,
+    'nativeId': ?nativeId,
+    'usedBy': usedBy
+        .map(
+          (usage) => <String, Object?>{
+            'containerId': usage.containerId,
+            'destination': usage.destination,
+            'readOnly': usage.readOnly,
+          },
+        )
+        .toList(growable: false),
+  };
+}
+
+/// Result of `docker volume prune --force`.
+class VolumePruneResult {
+  const VolumePruneResult({
+    required this.deletedVolumes,
+    this.reclaimedBytes,
+    required this.rawOutput,
+  });
+
+  final List<String> deletedVolumes;
+  final int? reclaimedBytes;
+  final String rawOutput;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'deletedVolumes': deletedVolumes,
+    'reclaimedBytes': ?reclaimedBytes,
+    'rawOutput': rawOutput,
+  };
+}
+
+/// Aggregates container mounts and manages Docker named volumes.
 ///
 /// Mount reads cover every container regardless of state (default
 /// [ContainerQuery] includes stopped containers).
@@ -79,12 +146,15 @@ class MountService {
     required ContainerService containerService,
     ContainerBridge? bridge,
     this.onChanged,
+    ReadResourceProtection? readProtection,
   }) : _containerService = containerService,
-       _bridge = bridge;
+       _bridge = bridge,
+       _readProtection = readProtection;
 
   final ContainerService _containerService;
   final ContainerBridge? _bridge;
   final void Function()? onChanged;
+  final ReadResourceProtection? _readProtection;
 
   static const int _inspectBatchSize = 100;
 
@@ -120,6 +190,255 @@ class MountService {
       throw const GcmException(GcmErrorCode.conflict, 'Docker 卷清单已改变，请刷新。');
     }
     return volumes;
+  }
+
+  /// Creates a Docker named volume (`docker volume create`).
+  Future<VolumeInfo> createVolume({
+    required String name,
+    String? driver,
+    Map<String, String> labels = const <String, String>{},
+    Map<String, String> opts = const <String, String>{},
+  }) async {
+    final bridge = _requireBridge();
+    final validName = _validVolumeName(name);
+    final normalizedDriver = driver?.trim();
+    if (driver != null &&
+        (normalizedDriver!.isEmpty ||
+            normalizedDriver.startsWith('-') ||
+            RegExp(r'[\s\u0000]').hasMatch(normalizedDriver))) {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        'Invalid volume driver "$driver".',
+      );
+    }
+    final normalizedLabels = validateDockerKeyValueMap(labels, kind: 'label');
+    final normalizedOpts = validateDockerKeyValueMap(opts, kind: 'option');
+    final result = await bridge.volumeCreate(
+      name: validName,
+      driver: normalizedDriver,
+      labels: normalizedLabels,
+      opts: normalizedOpts,
+    );
+    _ensureVolumeOk(result, operation: 'volume create', name: validName);
+    onChanged?.call();
+    return inspectVolume(validName);
+  }
+
+  /// Inspects a single Docker named volume (`docker volume inspect`).
+  Future<VolumeInfo> inspectVolume(String name) async {
+    final bridge = _requireBridge();
+    final validName = _validVolumeName(name);
+    final result = await bridge.volumeInspect(validName);
+    _ensureVolumeOk(result, operation: 'volume inspect', name: validName);
+    final Map<String, dynamic> row;
+    try {
+      final decoded = jsonDecode(result.stdout);
+      if (decoded is List && decoded.length == 1 && decoded.single is Map) {
+        row = Map<String, dynamic>.from(decoded.single as Map);
+      } else if (decoded is Map) {
+        row = Map<String, dynamic>.from(decoded);
+      } else {
+        throw const FormatException('Docker volume inspect shape');
+      }
+    } on FormatException catch (error) {
+      throw GcmException(
+        GcmErrorCode.internal,
+        'Failed to parse Docker volume inspect JSON for "$validName".',
+        source: 'cli',
+        cause: error,
+      );
+    }
+    final engine = await _containerService.readEngineId();
+    final mounts = await listMounts();
+    final usedBy = mounts
+        .where((mount) => mount.type == 'volume' && mount.name == validName)
+        .expand((mount) => mount.usedBy)
+        .toList(growable: false);
+    final rawLabels = row['Labels'];
+    final rawOptions = row['Options'];
+    final createdRaw = row['CreatedAt'] as String?;
+    return VolumeInfo(
+      name: row['Name'] as String? ?? validName,
+      driver: row['Driver'] as String? ?? '',
+      mountpoint: row['Mountpoint'] as String?,
+      scope: row['Scope'] as String?,
+      createdAt: createdRaw == null ? null : DateTime.tryParse(createdRaw),
+      labels: rawLabels is Map
+          ? Map<String, String>.unmodifiable(
+              rawLabels.map((k, v) => MapEntry('$k', '$v')),
+            )
+          : const <String, String>{},
+      options: rawOptions is Map
+          ? Map<String, String>.unmodifiable(
+              rawOptions.map((k, v) => MapEntry('$k', '$v')),
+            )
+          : const <String, String>{},
+      nativeId: engine == null ? null : dockerVolumeIdentity(row, engine),
+      usedBy: List<MountUsage>.unmodifiable(usedBy),
+      raw: Map<String, Object?>.unmodifiable(row.cast<String, Object?>()),
+    );
+  }
+
+  /// Deletes a Docker named volume after checking container usage and
+  /// configured retention/protection rules. [force] defaults to `false`.
+  Future<void> deleteVolume(
+    String name, {
+    bool force = false,
+    ReadResourceProtection? readProtection,
+  }) async {
+    final bridge = _requireBridge();
+    final validName = _validVolumeName(name);
+    VolumeInfo? volume;
+    try {
+      volume = await inspectVolume(validName);
+    } on GcmException catch (error) {
+      if (error.code == GcmErrorCode.notFound && force) {
+        return;
+      }
+      rethrow;
+    }
+    if (volume.usedBy.isNotEmpty) {
+      final holders = volume.usedBy
+          .map((u) => u.containerId)
+          .toSet()
+          .join(', ');
+      throw GcmException(
+        GcmErrorCode.conflict,
+        'Volume "$validName" is in use by containers: $holders.',
+        hint: 'Stop and remove referencing containers before deleting the volume.',
+      );
+    }
+    if (volume.labels['com.ghost233.resource.role']?.isNotEmpty == true) {
+      throw GcmException(
+        GcmErrorCode.conflict,
+        'Volume "$validName" is marked as a built-in/protected resource.',
+      );
+    }
+    final reader = readProtection ?? _readProtection;
+    if (reader != null) {
+      final protections = await reader('volume');
+      final protection =
+          (volume.nativeId == null
+              ? null
+              : protections[(kind: 'volume', identity: volume.nativeId!)]) ??
+          protections[(kind: 'volume', identity: validName)];
+      if (protection != null &&
+          (protection.builtin || protection.inUse || protection.retained)) {
+        final reasons = protection.reasons.isEmpty
+            ? protection.group.label
+            : protection.reasons.join(', ');
+        throw GcmException(
+          GcmErrorCode.conflict,
+          'Volume "$validName" is protected ($reasons).',
+          hint: 'Use the explicit directory cleanup flow to release or confirm deletion.',
+        );
+      }
+    }
+    final result = await bridge.volumeDelete(validName, force: force);
+    _ensureVolumeOk(result, operation: 'volume delete', name: validName);
+    onChanged?.call();
+  }
+
+  /// Explicitly prunes unused Docker volumes (`all: false` prunes anonymous
+  /// volumes only, matching Docker CLI defaults).
+  Future<VolumePruneResult> pruneVolumes({
+    bool all = false,
+    List<String> filters = const <String>[],
+    ReadResourceProtection? readProtection,
+  }) async {
+    final bridge = _requireBridge();
+    final normalizedFilters = validateDockerFilters(filters);
+    final reader = readProtection ?? _readProtection;
+    if (reader != null) {
+      final protections = await reader('volume');
+      final blocked = protections.entries
+          .where(
+            (entry) =>
+                !entry.value.inUse &&
+                (entry.value.retained || entry.value.builtin),
+          )
+          .map((entry) => entry.key.identity)
+          .toList(growable: false);
+      if (blocked.isNotEmpty) {
+        throw GcmException(
+          GcmErrorCode.conflict,
+          'Protected or retained volumes exist (${blocked.length}); refusing blind volume prune.',
+          hint: 'Release or delete specific unprotected volumes instead.',
+        );
+      }
+    }
+    final result = await bridge.volumePrune(
+      all: all,
+      filters: normalizedFilters,
+    );
+    _ensureVolumeOk(result, operation: 'volume prune');
+    onChanged?.call();
+    final summary = parseDockerPruneOutput(result.stdout);
+    return VolumePruneResult(
+      deletedVolumes: summary.deletedItems,
+      reclaimedBytes: summary.reclaimedBytes,
+      rawOutput: summary.rawOutput,
+    );
+  }
+
+  ContainerBridge _requireBridge() =>
+      _bridge ??
+      (throw const GcmException(
+        GcmErrorCode.internal,
+        'Docker volume bridge is unavailable.',
+      ));
+
+  static String _validVolumeName(String raw) {
+    final value = raw.trim();
+    if (!dockerVolumeName.hasMatch(value)) {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        'Invalid volume name "$raw". Must start with an alphanumeric character and contain only letters, numbers, dot, underscore, or dash.',
+      );
+    }
+    return value;
+  }
+
+  static void _ensureVolumeOk(
+    BridgeCommandResult result, {
+    required String operation,
+    String? name,
+  }) {
+    if (result.ok && !result.outputMayBeIncomplete) return;
+    if (result.timedOut) {
+      throw GcmException(
+        GcmErrorCode.timeout,
+        'Docker $operation timed out.',
+        source: 'cli',
+      );
+    }
+    final detail = result.stderr.trim().isNotEmpty
+        ? result.stderr.trim()
+        : result.stdout.trim();
+    final lower = detail.toLowerCase();
+    if (lower.contains('no such volume') || lower.contains('not found')) {
+      throw GcmException(
+        GcmErrorCode.notFound,
+        'Volume "${name ?? ''}" was not found.',
+        hint: detail.isEmpty ? null : detail,
+        source: 'cli',
+      );
+    }
+    if (lower.contains('in use') ||
+        lower.contains('already exists') ||
+        lower.contains('conflict')) {
+      throw GcmException(
+        GcmErrorCode.conflict,
+        'Docker $operation conflict: $detail',
+        source: 'cli',
+      );
+    }
+    throw GcmException(
+      GcmErrorCode.internal,
+      'Docker $operation failed (exit ${result.exitCode}).',
+      hint: detail.isEmpty ? null : detail,
+      source: 'cli',
+    );
   }
 
   static Future<Map<String, Map<String, dynamic>>> _inspectDockerVolumes(
