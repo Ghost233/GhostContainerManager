@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,9 +10,54 @@ import 'package:ghost_container_manager/features/settings/settings_page.dart';
 import 'package:ghost_container_manager/features/system/readiness_controller.dart';
 import 'package:ghost_container_manager/mcp/tool_audit.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
+import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/errors.dart';
+import 'package:ghost_container_manager/services/project_service.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
 import 'package:ghost_container_manager/ui/colors.dart';
 import 'package:ghost_container_manager/ui/components.dart';
+
+class _FakeProjects implements ProjectService {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+
+  List<String> directories = const ['/workspace/demo'];
+  int revision = 0; // 偶数表示开启
+  Object? listError;
+  Object? readError;
+  Object? writeError;
+  Completer<void>? pendingWrite;
+  int writeCalls = 0;
+
+  @override
+  Future<List<String>> registeredCleanupDirectories() async {
+    if (listError case final error?) throw error;
+    return directories;
+  }
+
+  @override
+  Future<DirectoryCleanupPolicy> readDirectoryCleanupPolicy(String path) async {
+    if (readError case final error?) throw error;
+    return DirectoryCleanupPolicy(
+      path: path,
+      directoryIdentity: 'fixture',
+      workspacePreauthorization: null,
+      treePreauthorization: false,
+      longTermRetention: false,
+      inheritedFrom: null,
+      imageHistoryGlobalRevision: revision,
+      imageHistoryRevision: 0,
+    );
+  }
+
+  @override
+  Future<void> setImageHistoryGlobalEnabled(bool enabled) async {
+    writeCalls++;
+    if (pendingWrite case final completer?) await completer.future;
+    if (writeError case final error?) throw error;
+    if (enabled != revision.isEven) revision++;
+  }
+}
 
 McpSettingsController _controller() {
   final bridge = FakeContainerBridge();
@@ -445,5 +492,81 @@ void main() {
     expect(find.text('5ms'), findsOneWidget);
     final successIcon = find.byIcon(Icons.check_circle_outline);
     expect(tester.widget<Icon>(successIcon).color, GcmColors.success);
+  });
+
+  testWidgets('窗口关闭行为仅展示只读说明，不提供假开关', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SettingsPage(mcp: _controller(), menuBar: _menuBar()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final note = find.byKey(const Key('settings-window-close-note'));
+    expect(note, findsOneWidget);
+    expect(tester.widget<Text>(note).data, contains('关闭主窗口时会保留在 macOS 菜单栏运行'));
+    expect(find.byKey(const Key('settings-global-auto-reclaim')), findsNothing);
+    // 仅有「显示菜单栏图标」和「启用内置 MCP server」两个开关。
+    expect(find.byType(SwitchListTile, skipOffstage: false), findsNWidgets(2));
+  });
+
+  testWidgets('全局 A 级自动回收开关：加载、切换、在飞防重入与错误重试', (tester) async {
+    tester.view.physicalSize = const Size(1280, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final projects = _FakeProjects()
+      ..readError = const GcmException(GcmErrorCode.internal, '目录不可读');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SettingsPage(
+            mcp: _controller(),
+            menuBar: _menuBar(),
+            projects: projects,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('目录不可读'), findsOneWidget);
+    final toggleFinder = find.byKey(const Key('settings-global-auto-reclaim'));
+    expect(tester.widget<SwitchListTile>(toggleFinder).onChanged, isNull);
+
+    projects.readError = null;
+    await tester.tap(find.widgetWithText(OutlinedButton, '重试'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(toggleFinder).value, isTrue);
+
+    // 在飞期间禁用，重复点击不会二次写入。
+    final pending = Completer<void>();
+    projects.pendingWrite = pending;
+    await tester.tap(toggleFinder);
+    await tester.pump();
+    expect(projects.writeCalls, 1);
+    expect(find.text('正在保存回收策略…'), findsOneWidget);
+    expect(tester.widget<SwitchListTile>(toggleFinder).onChanged, isNull);
+    await tester.tap(toggleFinder);
+    await tester.pump();
+    expect(projects.writeCalls, 1);
+
+    pending.complete();
+    projects.pendingWrite = null;
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(toggleFinder).value, isFalse);
+
+    // 写入失败时保留旧值并显示错误。
+    projects.writeError = const GcmException(
+      GcmErrorCode.permissionDenied,
+      '拒绝写入',
+    );
+    await tester.tap(toggleFinder);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(toggleFinder).value, isFalse);
+    expect(find.textContaining('拒绝写入'), findsOneWidget);
   });
 }

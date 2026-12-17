@@ -5,6 +5,7 @@ library;
 import 'package:flutter/material.dart';
 
 import '../services/errors.dart';
+import '../ui/colors.dart';
 
 /// 页头：标题 + 说明 + 刷新按钮（含加载指示）。
 class SectionHeader extends StatelessWidget {
@@ -27,26 +28,39 @@ class SectionHeader extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 20, 16, 12),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title, style: theme.textTheme.titleLarge),
+                Text(
+                  title,
+                  style: theme.textTheme.titleLarge,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 2),
                 Text(
                   subtitle,
                   style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.outline,
+                    color: GcmColors.textSecondary(context),
                   ),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ],
             ),
           ),
+          const SizedBox(width: 8),
           if (loading)
-            const SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(strokeWidth: 2),
+            const Padding(
+              padding: EdgeInsets.all(10),
+              child: SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
             ),
           IconButton(
             tooltip: '刷新',
@@ -73,24 +87,63 @@ class SectionErrorBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final message = error.hint == null
+        ? error.message
+        : '${error.message}\n${error.hint}';
     return Material(
       color: theme.colorScheme.errorContainer,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                error.hint == null
-                    ? error.message
-                    : '${error.message}\n${error.hint}',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onErrorContainer,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final stacked =
+                constraints.maxWidth < 460 ||
+                MediaQuery.textScalerOf(context).scale(1) >= 1.5;
+            final textRow = Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Icon(
+                    Icons.error_outline,
+                    size: 16,
+                    color: theme.colorScheme.onErrorContainer,
+                  ),
                 ),
-              ),
-            ),
-            TextButton(onPressed: onRetry, child: const Text('重试')),
-          ],
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    message,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onErrorContainer,
+                    ),
+                  ),
+                ),
+              ],
+            );
+            final retry = TextButton(
+              onPressed: onRetry,
+              child: const Text('重试'),
+            );
+            if (stacked) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  textRow,
+                  const SizedBox(height: 6),
+                  Align(alignment: Alignment.centerRight, child: retry),
+                ],
+              );
+            }
+            return Row(
+              children: [
+                Expanded(child: textRow),
+                const SizedBox(width: 8),
+                retry,
+              ],
+            );
+          },
         ),
       ),
     );

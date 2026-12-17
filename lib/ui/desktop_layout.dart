@@ -233,14 +233,23 @@ class _PaneDividerState extends State<PaneDivider> {
             behavior: HitTestBehavior.opaque,
             onHorizontalDragUpdate: (details) =>
                 widget.onResize(details.delta.dx),
-            child: SizedBox(
-              width: 7,
-              child: Center(
-                child: Container(
-                  width: active ? 2 : 1,
-                  color: active
-                      ? theme.colorScheme.primary
-                      : theme.dividerColor,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: _focused
+                    ? theme.colorScheme.primary.withValues(alpha: 0.14)
+                    : null,
+              ),
+              child: SizedBox(
+                width: 7,
+                child: Center(
+                  child: Container(
+                    width: active ? 2 : 1,
+                    color: _focused
+                        ? theme.colorScheme.primary
+                        : _hovered
+                        ? theme.colorScheme.primary.withValues(alpha: 0.7)
+                        : theme.dividerColor,
+                  ),
                 ),
               ),
             ),
