@@ -543,7 +543,7 @@ class _KubernetesCleanupPreview {
           if (children.isNotEmpty || item.owners.isNotEmpty)
             'controllerRelationship',
           if (run?.keep == true) 'keep',
-          if (run != null && !run.finished) 'testActive',
+          if (run != null && run.isActive) 'testActive',
           if (run != null && identical(run, latest)) 'latestExecutedTest',
           if (run != null && !run.executed) 'testEvidenceNotConfirmed',
           if (run != null && run.executed && !identical(run, latest))

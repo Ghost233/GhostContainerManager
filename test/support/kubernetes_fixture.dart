@@ -53,6 +53,15 @@ class KubernetesFixture implements KubernetesReadSession {
       ], 'next+page'),
       '/api/v1/namespaces/workspace' => _namespace('workspace'),
       '/api/v1/namespaces/workspace/services' => _list([]),
+      '/api/v1/namespaces/workspace/configmaps' => _list([]),
+      '/api/v1/namespaces/workspace/secrets' => _list([]),
+      '/api/v1/namespaces/workspace/persistentvolumeclaims' => _list([]),
+      '/apis/networking.k8s.io/v1/namespaces/workspace/ingresses' => _list([]),
+      '/apis/apps/v1/namespaces/workspace/statefulsets' => _list([]),
+      '/apis/apps/v1/namespaces/workspace/daemonsets' => _list([]),
+      '/apis/batch/v1/namespaces/workspace/cronjobs' => _list([]),
+      '/apis/autoscaling/v2/namespaces/workspace/horizontalpodautoscalers' =>
+        _list([]),
       '/apis/apps/v1/namespaces/workspace/deployments' => _list([
         _resource('web'),
       ]),

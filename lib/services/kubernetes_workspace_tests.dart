@@ -279,7 +279,9 @@ extension KubernetesWorkspaceTests on KubernetesService {
                 await registry.recordKubernetesTestSubmission(
                   id,
                   rejected: true,
+                  finished: true,
                 );
+                _notifyChanged();
                 rethrow;
               }
               if (session is KubernetesTestDeleteSession) _watchTest(run);
@@ -349,8 +351,14 @@ extension KubernetesWorkspaceTests on KubernetesService {
       return await registry.withKubernetesWorkspaceLock(
         run.workspace,
         () async {
-          final current = (await registry.kubernetesTestRuns(run.workspace))
-              .firstWhere((item) => item.id == run.id);
+          final current =
+              (await registry.kubernetesTestRuns(run.workspace))
+                  .where((item) => item.id == run.id)
+                  .firstOrNull ??
+              (throw const GcmException(
+                GcmErrorCode.notFound,
+                'Kubernetes 测试轮次不存在。',
+              ));
           if (current.cancellation == KubernetesTestCancellation.confirmed &&
               !current.keep) {
             return KubernetesTestCancellationOperations._cancelledStatus(
@@ -382,8 +390,14 @@ extension KubernetesWorkspaceTests on KubernetesService {
   }) async {
     final (registry, run) = await _findTestRun(directory, runId);
     return registry.withKubernetesWorkspaceLock(run.workspace, () async {
-      final stored = (await registry.kubernetesTestRuns(run.workspace))
-          .firstWhere((item) => item.id == run.id);
+      final stored =
+          (await registry.kubernetesTestRuns(run.workspace))
+              .where((item) => item.id == run.id)
+              .firstOrNull ??
+          (throw const GcmException(
+            GcmErrorCode.notFound,
+            'Kubernetes 测试轮次不存在。',
+          ));
       return _read((session) async {
         if (session is! KubernetesLogSession) throw _logsUnavailable;
         try {
@@ -475,6 +489,120 @@ extension KubernetesWorkspaceTests on KubernetesService {
       );
     }
     return (registry, run);
+  }
+
+  Future<KubernetesTestStatus> abandonTestRun(
+    String directory,
+    String runId, {
+    bool forceStale = false,
+  }) async {
+    final (registry, run) = await _findTestRun(directory, runId);
+    if (!run.isActive) {
+      return KubernetesTestStatus(
+        run,
+        run.rejected
+            ? KubernetesTestState.rejected
+            : KubernetesTestState.cancelled,
+      );
+    }
+    if (!forceStale) {
+      await _read((session) async {
+        if (session.target.id != run.targetId) {
+          throw const GcmException(
+            GcmErrorCode.conflict,
+            '当前 Kubernetes 集群目标已变更，请确认集群已重建后使用 forceStale 放弃该测试轮次。',
+          );
+        }
+        final ns = await KubernetesService._getIfPresent(
+          session,
+          '/api/v1/namespaces/${run.namespace}',
+        );
+        if (ns != null && _object(ns['metadata'])['uid'] == run.namespaceUid) {
+          final job = await KubernetesService._getIfPresent(
+            session,
+            '${_jobCollection(run)}/${run.jobName}',
+          );
+          if (job != null &&
+              (run.jobUid == null ||
+                  _object(job['metadata'])['uid'] == run.jobUid)) {
+            throw const GcmException(
+              GcmErrorCode.conflict,
+              '测试 Job 仍在集群中存在，无法直接放弃，请先取消测试。',
+            );
+          }
+        }
+      });
+    }
+    return registry.withKubernetesWorkspaceLock(run.workspace, () async {
+      final updated = await registry.recordKubernetesTestSubmission(
+        run.id,
+        finished: true,
+        cleanup: KubernetesTestCleanup.gone,
+      );
+      _testObservers.remove(run.workspace)?.cancel();
+      _notifyChanged();
+      return KubernetesTestStatus(updated, KubernetesTestState.cancelled);
+    });
+  }
+
+  Future<bool> unregisterStaleWorkspaceNamespace(
+    String directory, {
+    String? targetId,
+    String? namespaceUid,
+    bool verifyCluster = true,
+  }) async {
+    final registry = directoryRegistry;
+    if (registry == null) throw KubernetesService._writeUnavailable;
+    final workspace = await KubernetesService._canonicalWorkspace(
+      registry,
+      directory,
+    );
+    if (verifyCluster) {
+      final registrations = await registry.kubernetesNamespaceRegistrations(
+        workspace,
+      );
+      final matching = [
+        for (final entry in registrations.entries)
+          if (targetId == null || entry.key == targetId)
+            for (final uid in entry.value)
+              if (namespaceUid == null || uid == namespaceUid)
+                (targetId: entry.key, namespaceUid: uid),
+      ];
+      if (matching.isNotEmpty) {
+        try {
+          await _read((session) async {
+            final liveNamespaces = await KubernetesService._list(
+              session,
+              '/api/v1/namespaces',
+            );
+            for (final entry in matching) {
+              if (session.target.id != entry.targetId) continue;
+              final stillPresent = liveNamespaces.any(
+                (ns) => _object(ns['metadata'])['uid'] == entry.namespaceUid,
+              );
+              if (stillPresent) {
+                throw const GcmException(
+                  GcmErrorCode.conflict,
+                  '该工作区命名空间仍在集群中存在，不能作为失效记录注销。',
+                );
+              }
+            }
+          });
+        } on GcmException catch (error) {
+          if (error.code == GcmErrorCode.conflict) rethrow;
+          if (targetId == null && namespaceUid == null) rethrow;
+        }
+      }
+    }
+    // Calls DirectoryRegistry method added by w1-docker-bridge.
+    final removed =
+        await (registry as dynamic).unregisterStaleKubernetesNamespace(
+          workspace,
+          targetId: targetId,
+          namespaceUid: namespaceUid,
+        ) as bool;
+    if (removed) _notifyChanged();
+    return removed;
   }
 
   Future<KubernetesTestStatus> _observeTestJob(
