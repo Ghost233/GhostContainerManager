@@ -5,10 +5,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
+import 'package:ghost_container_manager/features/compose/compose_dialogs.dart';
 import 'package:ghost_container_manager/features/compose/compose_page.dart';
 import 'package:ghost_container_manager/features/system/readiness_controller.dart';
+import 'package:ghost_container_manager/services/compose_event.dart';
 import 'package:ghost_container_manager/services/compose_service.dart';
 import 'package:ghost_container_manager/services/compose_project_input.dart';
+import 'package:ghost_container_manager/services/container_models.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
@@ -170,6 +173,8 @@ void main() {
     expect(find.text('服务'), findsOneWidget);
     expect(find.text('日志'), findsOneWidget);
     expect(find.text('配置'), findsOneWidget);
+    expect(find.text('事件'), findsOneWidget);
+    expect(find.text('任务'), findsOneWidget);
   });
 
   testWidgets('刷新后丢弃先前的延迟配置结果', (tester) async {
@@ -210,10 +215,7 @@ void main() {
       '/long/path',
     );
     await tester.pump();
-    expect(
-      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '服务')).selected,
-      isTrue,
-    );
+    expect(tester.widget<TabBar>(find.byType(TabBar)).controller!.index, 1);
     await tester.enterText(
       find.widgetWithText(TextField, '搜索 Compose 项目'),
       'no match',
@@ -249,18 +251,28 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('未核实目录时 down 不执行', (tester) async {
+  testWidgets('未核实目录时 down 需确认并提示风险，取消不执行', (tester) async {
+    fake.containers = [
+      snapshotPayload(
+        id: 'shop-web',
+        labels: const {
+          'com.docker.compose.project': 'shop',
+          'com.docker.compose.service': 'web',
+        },
+      ),
+    ];
     await pump(tester);
-    await tester.enterText(
-      find.widgetWithText(TextField, 'compose 文件绝对路径'),
-      '/tmp/compose.yaml',
-    );
+    await tester.tap(find.byTooltip('停止并移除 (down)'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('未关联已核实的管理目录'), findsOneWidget);
     expect(
       tester
-          .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'down'))
-          .onPressed,
-      isNull,
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
     );
+    await tester.tap(find.widgetWithText(TextButton, '取消'));
+    await tester.pumpAndSettle();
     expect(fake.calls.where((call) => call.contains(' down')), isEmpty);
   });
 
@@ -352,7 +364,7 @@ void main() {
     expect(find.byKey(const Key('copy-value-$second')), findsOneWidget);
   });
 
-  testWidgets('插件已装：项目列表 + up/down 表单，dry-run 透传计划输出', (tester) async {
+  testWidgets('插件已装：up 选项弹窗支持多文件、envFiles、profiles 与 dry-run', (tester) async {
     fake.containers = [
       snapshotPayload(
         id: 'shop-web',
@@ -373,34 +385,35 @@ void main() {
 
     expect(find.text('未检测到 compose 插件'), findsNothing);
     expect(find.text('shop'), findsOneWidget);
-    expect(find.text('up / down'), findsOneWidget);
 
-    await tester.enterText(
-      find.widgetWithText(TextField, 'compose 文件绝对路径'),
-      '/tmp/compose.yaml',
-    );
-    await tester.tap(find.byType(Checkbox));
-    await tester.pump();
-    await tester.ensureVisible(find.widgetWithText(FilledButton, 'up'));
+    await tester.tap(find.text('启动 Compose'));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(FilledButton, 'up'));
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'compose 文件绝对路径'),
+      '/tmp/compose.yaml\n/tmp/override.yaml',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'env 文件绝对路径（可选）'),
+      '/tmp/.env',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Profiles（可选）'),
+      'dev, debug',
+    );
+    final dryRunBox = find.text('dry-run（只打印计划，不改动资源）');
+    await tester.ensureVisible(dryRunBox);
+    await tester.tap(dryRunBox);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '执行 dry-run'));
     await tester.pumpAndSettle();
 
     expect(
       fake.calls,
       contains(
-        'composeRun --file /tmp/compose.yaml --dry-run up --detach --pull missing',
+        'composeRun --file /tmp/compose.yaml --file /tmp/override.yaml '
+        '--env-file /tmp/.env --profile dev --profile debug '
+        '--dry-run up --detach --pull missing',
       ),
-    );
-    await tester.scrollUntilVisible(
-      find.text('插件输出'),
-      200,
-      scrollable: find
-          .descendant(
-            of: find.byType(ListView).first,
-            matching: find.byType(Scrollable),
-          )
-          .first,
     );
     expect(find.text('插件输出'), findsOneWidget);
     expect(
@@ -496,6 +509,345 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('打开引导检查'), findsOneWidget);
-    expect(find.text('up / down'), findsNothing);
+    expect(find.text('启动 Compose'), findsNothing);
   });
+
+  test('parseComposeCommandArgs splits quoted tokens and rejects unclosed', () {
+    expect(parseComposeCommandArgs('sh -c "echo hello world"'), [
+      'sh',
+      '-c',
+      'echo hello world',
+    ]);
+    expect(parseComposeCommandArgs("python -c 'print(1)'"), [
+      'python',
+      '-c',
+      'print(1)',
+    ]);
+    expect(parseComposeCommandArgs('echo "unterminated'), isNull);
+  });
+
+  testWidgets('托管项目支持逐服务 stop/logs/exec、配置校验、事件、任务与多服务确认', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final service = _ManagedComposeService(fake);
+    composeService = service;
+    await pump(tester);
+
+    // Multi-service inline quick start asks confirmation with cancel autofocus.
+    await tester.tap(find.byTooltip('启动项目'));
+    await tester.pumpAndSettle();
+    expect(find.text('确认启动 Compose 项目「shop」的全部 2 个服务？'), findsOneWidget);
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.text('确认启动'));
+    await tester.pumpAndSettle();
+    expect(service.upCalls, 1);
+
+    // Open project details and inspect Services tab.
+    await tester.tap(find.text('shop'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('服务'));
+    await tester.pumpAndSettle();
+
+    // Stop service with confirmation.
+    await tester.tap(find.widgetWithText(OutlinedButton, '停止').first);
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.text('确认停止'));
+    await tester.pumpAndSettle();
+    expect(service.stoppedServices, ['web']);
+
+    // Exec command on service.
+    await tester.tap(find.widgetWithText(TextButton, '执行命令').first);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, '命令参数'),
+      'echo "hi compose"',
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '执行'));
+    await tester.pumpAndSettle();
+    expect(find.text('exec-ok'), findsOneWidget);
+    expect(service.execCommands.single, ['echo', 'hi compose']);
+    await tester.tap(find.widgetWithText(TextButton, '关闭'));
+    await tester.pumpAndSettle();
+
+    // Jump to logs tab for service.
+    await tester.tap(find.widgetWithText(TextButton, '查看日志').first);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('web log line'), findsOneWidget);
+
+    // Config tab: validateConfig.
+    await tester.tap(find.text('配置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(OutlinedButton, '校验配置'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('配置校验通过'), findsOneWidget);
+
+    // Events tab: readEvents.
+    await tester.tap(find.text('事件'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('start · web'), findsOneWidget);
+
+    // Tasks tab: submit, refresh, cancel with confirmation.
+    await tester.tap(find.text('任务'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '新建任务'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, '命令参数（可选）'),
+      'pytest -q',
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '提交任务'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('gcm-task-1'), findsWidgets);
+
+    await tester.tap(find.byTooltip('刷新任务状态'));
+    await tester.pumpAndSettle();
+    expect(find.text('running'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(TextButton, '取消任务'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.text('确认取消'));
+    await tester.pumpAndSettle();
+    expect(service.cancelledTasks, ['gcm-task-1']);
+    expect(find.textContaining('exited'), findsOneWidget);
+
+    // Confirm down with removeOrphans.
+    await tester.tap(find.widgetWithText(OutlinedButton, 'down'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('同时移除孤立容器 (--remove-orphans)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认执行 down'));
+    await tester.pumpAndSettle();
+    expect(service.downCalls.single, (
+      file: '/managed/compose.yaml',
+      projectName: 'shop',
+      removeOrphans: true,
+    ));
+  });
+}
+
+class _ManagedComposeService extends ComposeService {
+  _ManagedComposeService(FakeContainerBridge bridge)
+    : super(
+        bridge: bridge,
+        containerService: ContainerService(bridge: bridge),
+      );
+
+  int upCalls = 0;
+  final stoppedServices = <String>[];
+  final execCommands = <List<String>>[];
+  final cancelledTasks = <String>[];
+  final downCalls =
+      <({String? file, String? projectName, bool removeOrphans})>[];
+
+  @override
+  Future<List<ComposeBrowseProject>> listBrowseProjects() async => [
+    ComposeBrowseProject(
+      name: 'shop',
+      identity: 'shop-id',
+      managedDirectory: '/managed',
+      workingDirectory: '/managed',
+      configFiles: '/managed/compose.yaml',
+      directoryIdentity: 'dir-1',
+      source: ComposeProjectInput(
+        files: ['/managed/compose.yaml'],
+        projectName: 'shop',
+      ),
+      services: const [
+        ComposeProjectService(
+          serviceName: 'web',
+          containerId: 'cid-web',
+          state: ContainerState.running,
+        ),
+        ComposeProjectService(
+          serviceName: 'db',
+          containerId: 'cid-db',
+          state: ContainerState.stopped,
+        ),
+      ],
+    ),
+  ];
+
+  @override
+  Future<ComposeRunResult> upProject(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const [],
+    bool noDeps = false,
+    bool wait = false,
+    bool build = false,
+    bool noBuild = false,
+    bool dryRun = false,
+    bool forceRecreate = false,
+    String? pull,
+    bool protectRollout = false,
+  }) async {
+    upCalls++;
+    return const ComposeRunResult(
+      exitCode: 0,
+      output: 'up ok',
+      truncated: false,
+    );
+  }
+
+  @override
+  Future<ComposeRunResult> down({
+    String? file,
+    String? projectName,
+    bool removeOrphans = false,
+  }) async {
+    downCalls.add((
+      file: file,
+      projectName: projectName,
+      removeOrphans: removeOrphans,
+    ));
+    return const ComposeRunResult(
+      exitCode: 0,
+      output: 'down ok',
+      truncated: false,
+    );
+  }
+
+  @override
+  Future<ComposeRunResult> stopService(
+    ComposeProjectInput input, {
+    required String path,
+    required String service,
+  }) async {
+    stoppedServices.add(service);
+    return const ComposeRunResult(
+      exitCode: 0,
+      output: 'stopped',
+      truncated: false,
+    );
+  }
+
+  @override
+  Future<ContainerExecResult> execService(
+    ComposeProjectInput input, {
+    required String path,
+    required String service,
+    required List<String> command,
+    int? index,
+  }) async {
+    execCommands.add(command);
+    return const ContainerExecResult(
+      exitCode: 0,
+      stdout: 'exec-ok',
+      stderr: '',
+      stdoutTruncated: false,
+      stderrTruncated: false,
+    );
+  }
+
+  @override
+  Future<({String stdout, String stderr, bool truncated})> readServiceLogs(
+    ComposeProjectInput input, {
+    required String path,
+    required String service,
+    required int tail,
+    int? index,
+    String? since,
+  }) async => (stdout: '$service log line\n', stderr: '', truncated: false);
+
+  @override
+  Future<Map<String, Object?>> effectiveConfig(
+    ComposeProjectInput input,
+  ) async => {
+    'name': 'shop',
+    'services': {
+      'web': {'image': 'nginx:1'},
+    },
+  };
+
+  @override
+  Future<Map<String, Object?>> validateConfig(
+    String file, {
+    bool summary = false,
+  }) async => {
+    'valid': true,
+    'services': [
+      {
+        'service': 'web',
+        'readOnlyRoot': true,
+        'networkDisabled': false,
+        'neverPull': false,
+        'readOnlyBindCount': 1,
+        'writableBindCount': 0,
+      },
+    ],
+  };
+
+  @override
+  Future<List<ComposeEvent>> readEvents({
+    String? path,
+    String? projectName,
+    String? service,
+    String? containerId,
+    String? since,
+  }) async => [
+    ComposeEvent.fromDocker({
+      'Type': 'container',
+      'Action': 'start',
+      'Actor': {
+        'ID': 'a' * 64,
+        'Attributes': {
+          'com.docker.compose.project': 'shop',
+          'com.docker.compose.service': 'web',
+        },
+      },
+      'time': 1766000000,
+      'timeNano': 1766000000000000000,
+    })!,
+  ];
+
+  @override
+  Map<String, Object?> submitTask(
+    ComposeProjectInput input, {
+    required String path,
+    required String service,
+    List<String> command = const [],
+    String? entrypoint,
+    String? stdin,
+    List<String> volumes = const [],
+    bool noDeps = false,
+    bool rm = true,
+  }) => {'taskId': 'gcm-task-1', 'state': 'starting'};
+
+  @override
+  Future<Map<String, Object?>> taskStatus(String taskId) async => {
+    'taskId': taskId,
+    'state': 'running',
+    'containerId': 'b' * 64,
+  };
+
+  @override
+  Future<Map<String, Object?>> cancelTask(String taskId) async {
+    cancelledTasks.add(taskId);
+    return {
+      'taskId': taskId,
+      'state': 'exited',
+      'exitCode': 143,
+      'stopStatus': 'stopConfirmed',
+    };
+  }
 }

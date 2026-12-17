@@ -194,4 +194,130 @@ spec:
     await tester.tap(find.text('关闭'));
     await tester.pumpAndSettle();
   });
+
+  testWidgets(
+    'desktop unbinds a workspace member and deletes a joint test group with confirmation',
+    (tester) async {
+      final (fixture, manifestA, manifestB) = (await tester.runAsync(() async {
+        final storage = await Directory('.tooling').create(recursive: true);
+        final fixture = await storage.createTemp('gcm-joint-unbind-');
+        final dirA = await Directory('${fixture.absolute.path}/ws-a').create();
+        final dirB = await Directory('${fixture.absolute.path}/ws-b').create();
+        final fileA = await File('${dirA.path}/service.yaml').writeAsString('''
+apiVersion: v1
+kind: Service
+metadata: {name: api, namespace: ns-a}
+spec: {ports: [{port: 80}]}
+''');
+        final fileB = await File('${dirB.path}/service.yaml').writeAsString('''
+apiVersion: v1
+kind: Service
+metadata: {name: worker, namespace: ns-b}
+spec: {ports: [{port: 80}]}
+''');
+        return (fixture, fileA, fileB);
+      }))!;
+      addTearDown(() => fixture.delete(recursive: true));
+      final cluster = JointTestCluster();
+      final registry = DirectoryRegistry(File('${fixture.path}/registry.json'));
+      final service = KubernetesService(
+        open: () async => cluster,
+        directoryRegistry: registry,
+      );
+      addTearDown(service.dispose);
+      await tester.runAsync(() async {
+        await service.bindJointTestMember(
+          group: 'team-alpha',
+          targetId: cluster.targetId,
+          service: 'api',
+          directory: manifestA.parent.path,
+          manifest: manifestA.path,
+        );
+        await service.bindJointTestMember(
+          group: 'team-alpha',
+          targetId: cluster.targetId,
+          service: 'worker',
+          directory: manifestB.parent.path,
+          manifest: manifestB.path,
+        );
+        await service.bindJointTestMember(
+          group: 'team-beta',
+          targetId: cluster.targetId,
+          service: 'api',
+          directory: manifestA.parent.path,
+          manifest: manifestA.path,
+        );
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: KubernetesPage(service: service)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      Future<void> waitFor(Finder finder) async {
+        await tester.runAsync(() async {
+          for (var i = 0; i < 150 && finder.evaluate().isEmpty; i++) {
+            await tester.pump(const Duration(milliseconds: 17));
+            await Future<void>.delayed(const Duration(milliseconds: 15));
+          }
+        });
+        await tester.pumpAndSettle();
+        expect(finder, findsWidgets);
+      }
+
+      await tester.tap(find.byTooltip('联测组'));
+      await waitFor(find.text('ns-a/api'));
+
+      // Unbind member ws-b -> cancel first, then confirm.
+      await tester.tap(find.widgetWithText(TextButton, '解绑').last);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+            .autofocus,
+        isTrue,
+      );
+      await tester.tap(find.widgetWithText(TextButton, '取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('ns-b/worker'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(TextButton, '解绑').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认解绑'));
+      await tester.runAsync(() async {
+        for (
+          var i = 0;
+          i < 150 && find.text('ns-b/worker').evaluate().isNotEmpty;
+          i++
+        ) {
+          await tester.pump(const Duration(milliseconds: 17));
+          await Future<void>.delayed(const Duration(milliseconds: 15));
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('ns-b/worker'), findsNothing);
+      expect(find.text('ns-a/api'), findsOneWidget);
+
+      // Delete group -> confirm, falls back cleanly to remaining group.
+      await tester.tap(find.widgetWithText(TextButton, '删除'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+            .autofocus,
+        isTrue,
+      );
+      await tester.tap(find.text('确认删除'));
+      await waitFor(find.text('team-beta'));
+      expect(find.text('team-alpha'), findsNothing);
+
+      // External deletion of remaining selected group does not crash DropdownButton.
+      await tester.runAsync(() => service.deleteJointTest('team-beta'));
+      await tester.tap(find.byTooltip('刷新联测状态'));
+      await waitFor(find.text('暂无联测组'));
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
