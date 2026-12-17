@@ -5,7 +5,7 @@ import 'package:yaml/yaml.dart';
 import 'errors.dart';
 import 'kubernetes_service.dart';
 
-/// Deployment and Service documents maintained as native project manifests.
+/// Native project manifests for supported namespaced Kubernetes resources.
 class KubernetesProjectConfig {
   KubernetesProjectConfig._(this.documents);
 
@@ -56,20 +56,41 @@ class KubernetesProjectConfig {
             {'apiVersion': 'apps/v1', 'kind': 'Deployment'} =>
               KubernetesKind.deployment,
             {'apiVersion': 'v1', 'kind': 'Service'} => KubernetesKind.service,
+            {'apiVersion': 'v1', 'kind': 'ConfigMap'} =>
+              KubernetesKind.configMap,
+            {'apiVersion': 'v1', 'kind': 'Secret'} => KubernetesKind.secret,
+            {'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim'} =>
+              KubernetesKind.persistentVolumeClaim,
+            {'apiVersion': 'networking.k8s.io/v1', 'kind': 'Ingress'} =>
+              KubernetesKind.ingress,
+            {'apiVersion': 'apps/v1', 'kind': 'StatefulSet'} =>
+              KubernetesKind.statefulSet,
+            {'apiVersion': 'apps/v1', 'kind': 'DaemonSet'} =>
+              KubernetesKind.daemonSet,
+            {'apiVersion': 'batch/v1', 'kind': 'CronJob'} =>
+              KubernetesKind.cronJob,
+            {
+              'apiVersion': 'autoscaling/v2',
+              'kind': 'HorizontalPodAutoscaler',
+            } =>
+              KubernetesKind.horizontalPodAutoscaler,
             _ => throw const GcmException(
               GcmErrorCode.invalidArgument,
-              '服务配置仅接受原生 apps/v1 Deployment 和 v1 Service。',
+              '服务配置仅接受受支持的原生命名空间工作负载与配置资源（Deployment/Service/ConfigMap/Secret/PVC/Ingress/StatefulSet/DaemonSet/CronJob/HPA），拒绝集群级资源。',
             ),
           };
           final metadata = body['metadata'];
           final name = metadata is Map<String, dynamic>
               ? metadata['name']
               : null;
+          final requiresSpec =
+              kind != KubernetesKind.configMap && kind != KubernetesKind.secret;
           if (name is! String ||
               name.length > 253 ||
               !_objectName.hasMatch(name) ||
-              !body.containsKey('spec') ||
-              body['spec'] is! Map<String, dynamic> ||
+              (requiresSpec &&
+                  (!body.containsKey('spec') ||
+                      body['spec'] is! Map<String, dynamic>)) ||
               body.containsKey('status') ||
               metadata.keys.any(
                 const {

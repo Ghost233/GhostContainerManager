@@ -50,13 +50,17 @@ extension KubernetesWorkspaceRelease on KubernetesService {
   }) async {
     final registry = directoryRegistry;
     if (registry == null) throw KubernetesService._registryUnavailable;
+    final canonicalDirectory = await KubernetesService._canonicalWorkspace(
+      registry,
+      directory,
+    );
     final retained = <Map<String, Object?>>[];
     final unavailable = <Map<String, Object?>>[];
     final unassociated = <Map<String, Object?>>[];
     final inspection = _KubernetesReleaseInspection(
-      directory,
+      canonicalDirectory,
       registry,
-      await registry.kubernetesServiceOwnerships(directory),
+      await registry.kubernetesServiceOwnerships(canonicalDirectory),
       executing: executing,
       workspaceAction: workspaceAction,
       preauthorized: preauthorized,
@@ -70,10 +74,10 @@ extension KubernetesWorkspaceRelease on KubernetesService {
     )..targetId = session.target.id;
     await preview.observe(
       session,
-      directory,
-      await registry.kubernetesNamespaceRegistrations(directory),
+      canonicalDirectory,
+      await registry.kubernetesNamespaceRegistrations(canonicalDirectory),
       CleanupPreviewMode.workspace,
-      await registry.directoryIdentity(directory),
+      await registry.directoryIdentity(canonicalDirectory),
       false,
     );
     for (final row in inspection.rows) {
@@ -188,35 +192,41 @@ extension KubernetesWorkspaceRelease on KubernetesService {
         }
 
         if (await validate() == null) return skip('protectionChanged');
-        final route = workspaceDrainUri(candidate['drainUrl'] as String?)!;
-        final proof = _releaseDrainIdentity(candidate);
+        final drainUrl = candidate['drainUrl'] as String?;
+        final route = drainUrl == null ? null : workspaceDrainUri(drainUrl);
+        if (preauthorized && route == null) return skip('protectionChanged');
         await beforeMutation();
         if (approvalCurrent?.call() == false) return skip('planExpired');
-        if (!await readWorkspaceDrain(
-          route,
-          proof,
-          initiate: !preauthorized,
-          requireTaskEnd: preauthorized,
-          beforePost: approvalCurrent,
-          onPost: () => drainStarted = true,
-        )) {
-          if (drainStarted) return fail('drainResultUnverified');
-          return skip(
-            approvalCurrent?.call() == false
-                ? 'planExpired'
-                : 'drainUnverified',
-          );
-        }
-        if (await validate() == null ||
-            !await readWorkspaceDrain(
-              route,
-              proof,
-              requireDrained: true,
-              requireTaskEnd: preauthorized,
-            )) {
-          return drainStarted
-              ? fail('drainedProtectionChanged')
-              : skip('protectionChanged');
+        if (route != null) {
+          final proof = _releaseDrainIdentity(candidate);
+          if (!await readWorkspaceDrain(
+            route,
+            proof,
+            initiate: !preauthorized,
+            requireTaskEnd: preauthorized,
+            beforePost: approvalCurrent,
+            onPost: () => drainStarted = true,
+          )) {
+            if (drainStarted) return fail('drainResultUnverified');
+            return skip(
+              approvalCurrent?.call() == false
+                  ? 'planExpired'
+                  : 'drainUnverified',
+            );
+          }
+          if (await validate() == null ||
+              !await readWorkspaceDrain(
+                route,
+                proof,
+                requireDrained: true,
+                requireTaskEnd: preauthorized,
+              )) {
+            return drainStarted
+                ? fail('drainedProtectionChanged')
+                : skip('protectionChanged');
+          }
+        } else if (await validate() == null) {
+          return skip('protectionChanged');
         }
         if (approvalCurrent?.call() == false) {
           return drainStarted
@@ -428,7 +438,7 @@ class _KubernetesReleaseInspection {
           (run) =>
               run.targetId == target &&
               run.namespaceUid == namespace.uid &&
-              !run.finished,
+              run.isActive,
         ) ||
         groups.any(
           (group) => group.members.any(
@@ -686,7 +696,9 @@ class _KubernetesReleaseInspection {
             }
           }
         }
-        if (route == null) reasons.add('exclusiveUseUnknown');
+        if (source == null || (route == null && preauthorized)) {
+          reasons.add('exclusiveUseUnknown');
+        }
         if (_optionalText(item.metadata['resourceVersion']) == null) {
           reasons.add('identityUnverified');
         }
@@ -747,13 +759,15 @@ class _KubernetesReleaseInspection {
         });
       }
       // Only the in-memory approval snapshot needs the endpoint.
-      if (row['reason'] == 'eligible') row['drainUrl'] = route.toString();
+      if (row['reason'] == 'eligible' && route != null) {
+        row['drainUrl'] = route.toString();
+      }
       rows.add(row);
     }
   }
 }
 
-Future<({Uri route, String? digest, Set<String> claims})?> _releaseSource(
+Future<({Uri? route, String? digest, Set<String> claims})?> _releaseSource(
   KubernetesServiceOwnership registration,
   String directory,
   String namespace,
@@ -769,8 +783,7 @@ Future<({Uri route, String? digest, Set<String> claims})?> _releaseSource(
     if (config.namespaceFor(namespace) != namespace) return null;
     final item = config.documents.singleWhere(
       (item) =>
-          item.kind.plural ==
-              (registration.kind == 'Service' ? 'services' : 'deployments') &&
+          item.kind.label == registration.kind &&
           item.name == registration.name,
     );
     final sourceUrl = _optionalText(
@@ -782,8 +795,8 @@ Future<({Uri route, String? digest, Set<String> claims})?> _releaseSource(
         sourceUrl) {
       return null;
     }
-    final route = workspaceDrainUri(sourceUrl);
-    if (route == null) return null;
+    final route = sourceUrl == null ? null : workspaceDrainUri(sourceUrl);
+    if (sourceUrl != null && route == null) return null;
     return (
       route: route,
       claims: _podClaimNames(
@@ -901,13 +914,24 @@ Future<List<_CleanupKubeObject>> _additionalObjects(
   KubernetesReadSession session,
   String namespace,
 ) async {
-  final groups = _array((await session.get('/apis'))['groups']).map(_object);
-  final versions = {
-    '/api/v1',
-    for (final group in groups)
-      for (final version in _array(group['versions']).map(_object))
-        '/apis/${_text(version['groupVersion'])}',
+  const skippedGroups = {
+    'events.k8s.io',
+    'metrics.k8s.io',
+    'coordination.k8s.io',
+    'discovery.k8s.io',
+    'authorization.k8s.io',
+    'authentication.k8s.io',
   };
+  const skippedResources = {'events', 'secrets', 'leases'};
+  final groups = _array((await session.get('/apis'))['groups']).map(_object);
+  final versions = <String>{'/api/v1'};
+  for (final group in groups) {
+    final groupName = _optionalText(group['name']);
+    if (groupName != null && skippedGroups.contains(groupName)) continue;
+    for (final version in _array(group['versions']).map(_object)) {
+      versions.add('/apis/${_text(version['groupVersion'])}');
+    }
+  }
   final safePath = RegExp(r'^/apis/[a-z0-9.-]+/v[a-z0-9]+$');
   final safeCollection = RegExp(r'^[a-z][a-z0-9-]*$');
   final objects = <_CleanupKubeObject>[];
@@ -919,7 +943,11 @@ Future<List<_CleanupKubeObject>> _additionalObjects(
         .map(_object);
     for (final info in resources) {
       final resource = _text(info['name']);
-      if (resource.contains('/') || info['namespaced'] != true) continue;
+      if (resource.contains('/') ||
+          info['namespaced'] != true ||
+          skippedResources.contains(resource)) {
+        continue;
+      }
       final verbs = _array(info['verbs']);
       if (!verbs.contains('list')) {
         // Virtual resources such as bindings cannot be deleted by GC. A

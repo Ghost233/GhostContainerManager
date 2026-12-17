@@ -12,6 +12,7 @@ import 'image_service.dart' show ImageDeletionBlocked;
 import 'kubernetes_joint_test.dart';
 import 'kubernetes_project_config.dart';
 import 'kubernetes_test_run.dart';
+import 'local_kubernetes.dart' show LocalKubernetes;
 import 'project_cleanup.dart'
     show CleanupPreviewMode, ReadImageHistoryReplacement, WorkspacePowerAction;
 import 'project_service.dart';
@@ -125,6 +126,20 @@ abstract interface class KubernetesReleaseDeleteSession
   );
 }
 
+abstract interface class KubernetesResourceManageSession
+    implements KubernetesReadSession {
+  Future<Map<String, dynamic>> patchResource(
+    String path,
+    Map<String, dynamic> body,
+  );
+  Future<void> deleteResourceObject(
+    String path,
+    String uid,
+    String resourceVersion, {
+    String propagationPolicy = 'Background',
+  });
+}
+
 class KubernetesNamespace {
   const KubernetesNamespace(this.name, this.uid, this.phase, this.ownership);
 
@@ -145,16 +160,44 @@ class KubernetesNamespace {
 }
 
 enum KubernetesKind {
-  deployment('Deployment', '/apis/apps/v1', 'deployments'),
-  service('Service', '/api/v1', 'services'),
-  replicaSet('ReplicaSet', '/apis/apps/v1', 'replicasets'),
-  job('Job', '/apis/batch/v1', 'jobs'),
-  pod('Pod', '/api/v1', 'pods');
+  deployment('Deployment', '/apis/apps/v1', 'deployments', applyOrder: 20),
+  service('Service', '/api/v1', 'services', applyOrder: 10),
+  replicaSet('ReplicaSet', '/apis/apps/v1', 'replicasets', applyOrder: 30),
+  job('Job', '/apis/batch/v1', 'jobs', applyOrder: 30),
+  pod('Pod', '/api/v1', 'pods', applyOrder: 30),
+  configMap('ConfigMap', '/api/v1', 'configmaps', applyOrder: 0),
+  secret('Secret', '/api/v1', 'secrets', applyOrder: 0),
+  persistentVolumeClaim(
+    'PersistentVolumeClaim',
+    '/api/v1',
+    'persistentvolumeclaims',
+    applyOrder: 0,
+  ),
+  ingress('Ingress', '/apis/networking.k8s.io/v1', 'ingresses', applyOrder: 30),
+  statefulSet('StatefulSet', '/apis/apps/v1', 'statefulsets', applyOrder: 20),
+  daemonSet('DaemonSet', '/apis/apps/v1', 'daemonsets', applyOrder: 20),
+  cronJob('CronJob', '/apis/batch/v1', 'cronjobs', applyOrder: 20),
+  horizontalPodAutoscaler(
+    'HorizontalPodAutoscaler',
+    '/apis/autoscaling/v2',
+    'horizontalpodautoscalers',
+    applyOrder: 30,
+  );
 
-  const KubernetesKind(this.label, this.apiPath, this.plural);
+  const KubernetesKind(
+    this.label,
+    this.apiPath,
+    this.plural, {
+    required this.applyOrder,
+  });
   final String label;
   final String apiPath;
   final String plural;
+  final int applyOrder;
+
+  static const Set<KubernetesKind> _optionalExtendedKinds = {
+    horizontalPodAutoscaler,
+  };
 }
 
 class KubernetesOwnerReference {
@@ -254,6 +297,7 @@ class KubernetesService {
     this.directoryRegistry,
     this.projectService,
     this.readComposeImageReferences,
+    this.onChanged,
     this.previewObservationTimeout = const Duration(seconds: 60),
     this.previewObservationInterval = const Duration(seconds: 1),
     this.testObservationInterval = const Duration(seconds: 1),
@@ -264,11 +308,14 @@ class KubernetesService {
   final DirectoryRegistry? directoryRegistry;
   final ProjectService? projectService;
   final ReadImageHistoryReplacement? readComposeImageReferences;
+  final void Function()? onChanged;
   final Duration previewObservationTimeout;
   final Duration previewObservationInterval;
   final Duration testObservationInterval;
   final _testObservers = <String, Timer>{};
   bool _disposed = false;
+
+  void _notifyChanged() => onChanged?.call();
 
   void dispose() {
     _disposed = true;
@@ -276,6 +323,33 @@ class KubernetesService {
       timer.cancel();
     }
     _testObservers.clear();
+    LocalKubernetes.closeCachedSessions();
+  }
+
+  Future<T> _withNamespaceLock<T>(
+    DirectoryRegistry registry,
+    String targetId,
+    String namespace,
+    Future<T> Function() action, {
+    bool onlyIfIdle = false,
+  }) async {
+    try {
+      return await registry.withKubernetesNamespaceLock(
+        targetId,
+        namespace,
+        action,
+        onlyIfIdle: onlyIfIdle,
+      );
+    } on GcmException catch (error) {
+      if (error.code == GcmErrorCode.conflict &&
+          error.message == 'Compose 项目仍有操作在执行。') {
+        throw const GcmException(
+          GcmErrorCode.conflict,
+          'Kubernetes 命名空间仍有操作在执行。',
+        );
+      }
+      rethrow;
+    }
   }
 
   bool get canStartWorkspaceServices => directoryRegistry != null;
@@ -424,117 +498,117 @@ class KubernetesService {
       _checkNamespaceName(name);
       if (_systemNamespaces.contains(name)) throw _namespaceProtected;
       final expectedUid = expectedNamespaceUid ?? observedNamespaceUids[name];
-      return registry.withKubernetesNamespaceLock(
-        session.target.id,
-        name,
-        () async {
-          if (await _canonicalWorkspace(registry, directory) != workspace) {
-            throw const GcmException(GcmErrorCode.conflict, '管理目录已变更，请重选目录。');
+      return _withNamespaceLock(registry, session.target.id, name, () async {
+        if (await _canonicalWorkspace(registry, directory) != workspace) {
+          throw const GcmException(GcmErrorCode.conflict, '管理目录已变更，请重选目录。');
+        }
+        final path = '/api/v1/namespaces/$name';
+        final existing = await _getIfPresent(session, path);
+        if (expectedUid != null &&
+            (existing == null ||
+                _object(existing['metadata'])['uid'] != expectedUid)) {
+          throw _namespaceChanged;
+        }
+        if (preview != null && existing == null) throw _namespaceChanged;
+        final raw =
+            existing ??
+            await session.post('/api/v1/namespaces', {
+              'apiVersion': 'v1',
+              'kind': 'Namespace',
+              'metadata': {'name': name},
+            });
+        final selected = await _workspaceNamespace(
+          session,
+          raw,
+          name,
+          workspace,
+        );
+        if (preview != null) {
+          if (selected.ownership.workspacePath != workspace) {
+            throw _namespaceProtected;
           }
-          final path = '/api/v1/namespaces/$name';
-          final existing = await _getIfPresent(session, path);
-          if (expectedUid != null &&
-              (existing == null ||
-                  _object(existing['metadata'])['uid'] != expectedUid)) {
-            throw _namespaceChanged;
-          }
-          if (preview != null && existing == null) throw _namespaceChanged;
-          final raw =
-              existing ??
-              await session.post('/api/v1/namespaces', {
-                'apiVersion': 'v1',
-                'kind': 'Namespace',
-                'metadata': {'name': name},
-              });
-          final selected = await _workspaceNamespace(
+          return _rolloutPreview(
             session,
-            raw,
-            name,
+            registry,
+            selected,
             workspace,
+            files,
+            preview,
           );
-          if (preview != null) {
-            if (selected.ownership.workspacePath != workspace) {
-              throw _namespaceProtected;
-            }
-            return _rolloutPreview(
+        }
+        await registry.registerKubernetesNamespace(
+          workspace,
+          session.target.id,
+          selected.uid,
+          name: name,
+        );
+        final resources = <KubernetesResource>[];
+        // Apply in dependency order: ConfigMap/Secret/PVC -> Service -> Workloads -> Ingress/HPA.
+        final ordered = [...config.documents]
+          ..sort((a, b) => a.kind.applyOrder.compareTo(b.kind.applyOrder));
+        // The namespace lock serializes GCM calls. Native controllers may
+        // still change resourceVersion between read and apply.
+        for (final item in ordered) {
+          final collection =
+              '${item.kind.apiPath}/namespaces/$name/${item.kind.plural}';
+          final objectPath = '$collection/${item.name}';
+          final metadata = item.body['metadata'] as Map<String, dynamic>;
+          metadata['namespace'] = name;
+          final applied = await _applyService(
+            session,
+            objectPath,
+            item.body,
+            verifyNamespace: () => _assertWorkspaceNamespace(
               session,
-              registry,
-              selected,
+              path,
+              name,
               workspace,
-              files,
-              preview,
-            );
-          }
-          await registry.registerKubernetesNamespace(
-            workspace,
-            session.target.id,
-            selected.uid,
-            name: name,
+              selected.uid,
+            ),
           );
-          final resources = <KubernetesResource>[];
-          // The namespace lock serializes GCM calls. Native controllers may
-          // still change resourceVersion between read and apply.
-          for (final item in config.documents) {
-            final collection =
-                '${item.kind.apiPath}/namespaces/$name/${item.kind.plural}';
-            final objectPath = '$collection/${item.name}';
-            final metadata = item.body['metadata'] as Map<String, dynamic>;
-            metadata['namespace'] = name;
-            final applied = await _applyService(
+          final resource = _resource(item.kind, name, applied.object);
+          if (resource.name != item.name ||
+              (metadata.containsKey('uid') &&
+                  resource.uid != metadata['uid'])) {
+            throw const FormatException();
+          }
+          if (applied.created) {
+            await _assertWorkspaceNamespace(
               session,
-              objectPath,
-              item.body,
-              verifyNamespace: () => _assertWorkspaceNamespace(
-                session,
-                path,
-                name,
-                workspace,
-                selected.uid,
+              path,
+              name,
+              workspace,
+              selected.uid,
+            );
+            await registry.registerKubernetesServiceOwnership(
+              workspace,
+              KubernetesServiceOwnership(
+                targetId: session.target.id,
+                namespaceUid: selected.uid,
+                kind: item.kind.label,
+                name: resource.name,
+                uid: resource.uid,
+                files: List.unmodifiable(files),
               ),
             );
-            final resource = _resource(item.kind, name, applied.object);
-            if (resource.name != item.name ||
-                (metadata.containsKey('uid') &&
-                    resource.uid != metadata['uid'])) {
-              throw const FormatException();
-            }
-            if (applied.created) {
-              await _assertWorkspaceNamespace(
-                session,
-                path,
-                name,
-                workspace,
-                selected.uid,
-              );
-              await registry.registerKubernetesServiceOwnership(
-                workspace,
-                KubernetesServiceOwnership(
-                  targetId: session.target.id,
-                  namespaceUid: selected.uid,
-                  kind: item.kind.label,
-                  name: resource.name,
-                  uid: resource.uid,
-                  files: List.unmodifiable(files),
-                ),
-              );
-            }
-            resources.add(resource);
           }
-          final associated = await _assertWorkspaceNamespace(
-            session,
-            path,
-            name,
-            workspace,
-            selected.uid,
-          );
-          return (
-            target: session.target,
-            namespace: associated,
-            resources: resources,
-            previewRollout: null,
-          );
-        },
-      );
+          resources.add(resource);
+        }
+        final associated = await _assertWorkspaceNamespace(
+          session,
+          path,
+          name,
+          workspace,
+          selected.uid,
+        );
+        _notifyChanged();
+        return (
+          target: session.target,
+          namespace: associated,
+          resources: resources,
+          previewRollout: null,
+        );
+      });
     });
   }
 
@@ -703,10 +777,19 @@ class KubernetesService {
       };
       final groups = await Future.wait(
         KubernetesKind.values.map((kind) async {
-          final items = await _list(
-            session,
-            '${kind.apiPath}/namespaces/$namespace/${kind.plural}',
-          );
+          final List<Map<String, dynamic>> items;
+          try {
+            items = await _list(
+              session,
+              '${kind.apiPath}/namespaces/$namespace/${kind.plural}',
+            );
+          } on GcmException catch (error) {
+            if (error.code == GcmErrorCode.notFound &&
+                KubernetesKind._optionalExtendedKinds.contains(kind)) {
+              return const <KubernetesResource>[];
+            }
+            rethrow;
+          }
           return items
               .map((item) => _resource(kind, namespace, item, runsByPodUid))
               .toList()
@@ -1031,6 +1114,427 @@ class KubernetesService {
       }
     }
     return null;
+  }
+
+  static final _resourceName = RegExp(
+    r'^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$',
+  );
+
+  static void _checkResourceName(String name) {
+    if (!_resourceName.hasMatch(name)) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Kubernetes 资源名称无效。',
+      );
+    }
+  }
+
+  Future<
+    ({
+      KubernetesTarget target,
+      String namespace,
+      String pod,
+      String? container,
+      String logs,
+    })
+  >
+  readPodLog({
+    required String namespace,
+    required String pod,
+    String? container,
+    int? tailLines,
+    int? sinceSeconds,
+    bool previous = false,
+    bool timestamps = false,
+    String? expectedTargetId,
+    String? expectedNamespaceUid,
+  }) async {
+    _checkNamespaceName(namespace);
+    _checkResourceName(pod);
+    if (container != null && !_namespaceName.hasMatch(container)) {
+      throw const GcmException(GcmErrorCode.invalidArgument, '容器名称无效。');
+    }
+    return _read((session) async {
+      if (session is! KubernetesLogSession) {
+        throw const GcmException(
+          GcmErrorCode.runtimeUnavailable,
+          '当前 Kubernetes 会话不支持读取 Pod 日志。',
+        );
+      }
+      if (expectedTargetId != null && expectedTargetId != session.target.id) {
+        throw _targetChanged;
+      }
+      final nsRaw = await session.get('/api/v1/namespaces/$namespace');
+      final ns = await _namespace(session, nsRaw);
+      if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
+        throw _namespaceChanged;
+      }
+      final podPath = '/api/v1/namespaces/$namespace/pods/$pod';
+      await session.get(podPath);
+      final query = Uri(
+        queryParameters: {
+          'container': ?container,
+          if (tailLines != null) 'tailLines': '$tailLines',
+          if (sinceSeconds != null) 'sinceSeconds': '$sinceSeconds',
+          if (previous) 'previous': 'true',
+          if (timestamps) 'timestamps': 'true',
+        },
+      ).query;
+      final logPath = query.isEmpty ? '$podPath/log' : '$podPath/log?$query';
+      final logs = await session.readLog(logPath);
+      return (
+        target: session.target,
+        namespace: namespace,
+        pod: pod,
+        container: container,
+        logs: logs,
+      );
+    });
+  }
+
+  Future<
+    ({
+      KubernetesTarget target,
+      KubernetesNamespace namespace,
+      List<Map<String, dynamic>> events,
+    })
+  >
+  listEvents({
+    required String namespace,
+    String? involvedObjectName,
+    String? involvedObjectKind,
+    String? expectedTargetId,
+    String? expectedNamespaceUid,
+  }) async {
+    _checkNamespaceName(namespace);
+    return _read((session) async {
+      if (expectedTargetId != null && expectedTargetId != session.target.id) {
+        throw _targetChanged;
+      }
+      final nsRaw = await session.get('/api/v1/namespaces/$namespace');
+      final ns = await _namespace(session, nsRaw);
+      if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
+        throw _namespaceChanged;
+      }
+      final all = await _list(session, '/api/v1/namespaces/$namespace/events');
+      final filtered = all.where((event) {
+        final involved = event['involvedObject'];
+        if (involved is! Map) return false;
+        if (involvedObjectName != null &&
+            involved['name'] != involvedObjectName) {
+          return false;
+        }
+        if (involvedObjectKind != null &&
+            involved['kind'] != involvedObjectKind) {
+          return false;
+        }
+        return true;
+      }).toList();
+      return (target: session.target, namespace: ns, events: filtered);
+    });
+  }
+
+  Future<
+    ({
+      KubernetesTarget target,
+      KubernetesNamespace namespace,
+      Map<String, dynamic> resource,
+    })
+  >
+  readResource({
+    required KubernetesKind kind,
+    required String namespace,
+    required String name,
+    bool includeSecretData = false,
+    String? expectedTargetId,
+    String? expectedNamespaceUid,
+  }) async {
+    _checkNamespaceName(namespace);
+    _checkResourceName(name);
+    return _read((session) async {
+      if (expectedTargetId != null && expectedTargetId != session.target.id) {
+        throw _targetChanged;
+      }
+      final nsRaw = await session.get('/api/v1/namespaces/$namespace');
+      final ns = await _namespace(session, nsRaw);
+      if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
+        throw _namespaceChanged;
+      }
+      final raw = await session.get(
+        '${kind.apiPath}/namespaces/$namespace/${kind.plural}/$name',
+      );
+      final sanitized = kind == KubernetesKind.secret && !includeSecretData
+          ? _redactSecret(raw)
+          : raw;
+      return (target: session.target, namespace: ns, resource: sanitized);
+    });
+  }
+
+  static Map<String, dynamic> _redactSecret(Map<String, dynamic> raw) {
+    final copy = jsonDecode(jsonEncode(raw)) as Map<String, dynamic>;
+    for (final key in const ['data', 'stringData']) {
+      final map = copy[key];
+      if (map is Map) {
+        copy[key] = <String, dynamic>{
+          for (final entryKey in map.keys) entryKey.toString(): '[REDACTED]',
+        };
+      }
+    }
+    final metadata = copy['metadata'];
+    if (metadata is Map && metadata['annotations'] is Map) {
+      (metadata['annotations'] as Map).remove(
+        'kubectl.kubernetes.io/last-applied-configuration',
+      );
+    }
+    return copy;
+  }
+
+  Future<KubernetesResource> scaleWorkload({
+    required KubernetesKind kind,
+    required String namespace,
+    required String name,
+    required int replicas,
+    required String uid,
+    required String resourceVersion,
+    String? expectedTargetId,
+    String? expectedNamespaceUid,
+  }) async {
+    if (kind != KubernetesKind.deployment &&
+        kind != KubernetesKind.statefulSet) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        '仅支持对 Deployment 或 StatefulSet 执行扩缩容。',
+      );
+    }
+    _checkNamespaceName(namespace);
+    _checkResourceName(name);
+    if (_systemNamespaces.contains(namespace)) throw _namespaceProtected;
+    if (replicas < 0 || uid.isEmpty || resourceVersion.isEmpty) {
+      throw const GcmException(GcmErrorCode.invalidArgument, '扩缩容参数或前置条件无效。');
+    }
+    return _read((session) async {
+      if (session is! KubernetesResourceManageSession) {
+        throw _writeUnavailable;
+      }
+      if (expectedTargetId != null && expectedTargetId != session.target.id) {
+        throw _targetChanged;
+      }
+      final nsRaw = await session.get('/api/v1/namespaces/$namespace');
+      final ns = await _namespace(session, nsRaw);
+      if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
+        throw _namespaceChanged;
+      }
+      final path = '${kind.apiPath}/namespaces/$namespace/${kind.plural}/$name';
+      final updated = await session.patchResource(path, {
+        'metadata': {'uid': uid, 'resourceVersion': resourceVersion},
+        'spec': {'replicas': replicas},
+      });
+      _notifyChanged();
+      return _resource(kind, namespace, updated);
+    });
+  }
+
+  Future<KubernetesResource> rolloutRestartWorkload({
+    required KubernetesKind kind,
+    required String namespace,
+    required String name,
+    required String uid,
+    required String resourceVersion,
+    String? expectedTargetId,
+    String? expectedNamespaceUid,
+  }) async {
+    if (kind != KubernetesKind.deployment &&
+        kind != KubernetesKind.statefulSet &&
+        kind != KubernetesKind.daemonSet) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        '仅支持对 Deployment、StatefulSet 或 DaemonSet 执行重启。',
+      );
+    }
+    _checkNamespaceName(namespace);
+    _checkResourceName(name);
+    if (_systemNamespaces.contains(namespace)) throw _namespaceProtected;
+    if (uid.isEmpty || resourceVersion.isEmpty) {
+      throw const GcmException(GcmErrorCode.invalidArgument, '重启前置条件无效。');
+    }
+    return _read((session) async {
+      if (session is! KubernetesResourceManageSession) {
+        throw _writeUnavailable;
+      }
+      if (expectedTargetId != null && expectedTargetId != session.target.id) {
+        throw _targetChanged;
+      }
+      final nsRaw = await session.get('/api/v1/namespaces/$namespace');
+      final ns = await _namespace(session, nsRaw);
+      if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
+        throw _namespaceChanged;
+      }
+      final path = '${kind.apiPath}/namespaces/$namespace/${kind.plural}/$name';
+      final updated = await session.patchResource(path, {
+        'metadata': {'uid': uid, 'resourceVersion': resourceVersion},
+        'spec': {
+          'template': {
+            'metadata': {
+              'annotations': {
+                'kubectl.kubernetes.io/restartedAt': DateTime.now()
+                    .toUtc()
+                    .toIso8601String(),
+              },
+            },
+          },
+        },
+      });
+      _notifyChanged();
+      return _resource(kind, namespace, updated);
+    });
+  }
+
+  Future<void> deleteResource({
+    required KubernetesKind kind,
+    required String namespace,
+    required String name,
+    required String uid,
+    required String resourceVersion,
+    String? expectedTargetId,
+    String? expectedNamespaceUid,
+    String propagationPolicy = 'Background',
+  }) async {
+    _checkNamespaceName(namespace);
+    _checkResourceName(name);
+    if (_systemNamespaces.contains(namespace)) throw _namespaceProtected;
+    if (uid.isEmpty || resourceVersion.isEmpty) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        '删除资源必须提供有效的 uid 和 resourceVersion 前置条件。',
+      );
+    }
+    return _read((session) async {
+      if (session is! KubernetesResourceManageSession) {
+        throw _writeUnavailable;
+      }
+      if (expectedTargetId != null && expectedTargetId != session.target.id) {
+        throw _targetChanged;
+      }
+      final nsRaw = await session.get('/api/v1/namespaces/$namespace');
+      final ns = await _namespace(session, nsRaw);
+      if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
+        throw _namespaceChanged;
+      }
+      final path = '${kind.apiPath}/namespaces/$namespace/${kind.plural}/$name';
+      await session.deleteResourceObject(
+        path,
+        uid,
+        resourceVersion,
+        propagationPolicy: propagationPolicy,
+      );
+      _notifyChanged();
+    });
+  }
+
+  Future<
+    ({
+      KubernetesTarget target,
+      KubernetesNamespace namespace,
+      List<KubernetesResource> candidates,
+      List<String> deletedUids,
+      List<Map<String, Object?>> skipped,
+    })
+  >
+  cleanupTerminalPods({
+    required String namespace,
+    bool dryRun = true,
+    List<String> approvedUids = const [],
+    String? expectedTargetId,
+    String? expectedNamespaceUid,
+  }) async {
+    _checkNamespaceName(namespace);
+    if (_systemNamespaces.contains(namespace)) throw _namespaceProtected;
+    return _read((session) async {
+      if (expectedTargetId != null && expectedTargetId != session.target.id) {
+        throw _targetChanged;
+      }
+      if (!dryRun && session is! KubernetesResourceManageSession) {
+        throw _writeUnavailable;
+      }
+      final nsRaw = await session.get('/api/v1/namespaces/$namespace');
+      final ns = await _namespace(session, nsRaw);
+      if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
+        throw _namespaceChanged;
+      }
+      final workspace = ns.ownership.workspacePath;
+      final runs = workspace == null
+          ? const <KubernetesTestRun>[]
+          : await directoryRegistry?.kubernetesTestRuns(workspace) ?? const [];
+      final protectedPodUids = <String>{
+        for (final run in runs)
+          if (run.keep || run.isActive) ...?run.podUids?.values,
+      };
+      final pods = await _list(session, '/api/v1/namespaces/$namespace/pods');
+      final candidates = <KubernetesResource>[];
+      final candidateMeta = <String, ({String name, String rv})>{};
+      final skipped = <Map<String, Object?>>[];
+      for (final raw in pods) {
+        final metadata = _object(raw['metadata']);
+        final status = _object(raw['status'] ?? const <String, dynamic>{});
+        final phase = _optionalText(status['phase']);
+        final reason = _optionalText(status['reason']);
+        final isTerminal =
+            phase == 'Succeeded' || phase == 'Failed' || reason == 'Evicted';
+        if (!isTerminal) continue;
+        final uid = _text(metadata['uid']);
+        final name = _text(metadata['name']);
+        if (metadata['deletionTimestamp'] != null) {
+          skipped.add({'uid': uid, 'name': name, 'reason': 'terminating'});
+          continue;
+        }
+        if (protectedPodUids.contains(uid)) {
+          skipped.add({'uid': uid, 'name': name, 'reason': 'protectedTestRun'});
+          continue;
+        }
+        final rv = _optionalText(metadata['resourceVersion']);
+        if (rv == null) {
+          skipped.add({
+            'uid': uid,
+            'name': name,
+            'reason': 'missingResourceVersion',
+          });
+          continue;
+        }
+        candidates.add(_resource(KubernetesKind.pod, namespace, raw));
+        candidateMeta[uid] = (name: name, rv: rv);
+      }
+      final deletedUids = <String>[];
+      if (!dryRun) {
+        final manager = session as KubernetesResourceManageSession;
+        final approved = approvedUids.toSet();
+        for (final candidate in candidates) {
+          if (!approved.contains(candidate.uid)) continue;
+          final meta = candidateMeta[candidate.uid]!;
+          try {
+            await manager.deleteResourceObject(
+              '/api/v1/namespaces/$namespace/pods/${meta.name}',
+              candidate.uid,
+              meta.rv,
+            );
+            deletedUids.add(candidate.uid);
+          } on GcmException catch (error) {
+            skipped.add({
+              'uid': candidate.uid,
+              'name': candidate.name,
+              'reason': error.code.name,
+            });
+          }
+        }
+        if (deletedUids.isNotEmpty) _notifyChanged();
+      }
+      return (
+        target: session.target,
+        namespace: ns,
+        candidates: candidates,
+        deletedUids: deletedUids,
+        skipped: skipped,
+      );
+    });
   }
 }
 

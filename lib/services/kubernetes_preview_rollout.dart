@@ -7,13 +7,21 @@ const _previewContainer = 'io.ghost233.gcm.rollout.container';
 const _previewRollback = 'io.ghost233.gcm.rollout.rollback-image';
 
 class _PreviewConfig {
-  _PreviewConfig(this.name, this.container, this.image, this.url, this.service);
+  _PreviewConfig(
+    this.name,
+    this.container,
+    this.image,
+    this.url,
+    this.service, {
+    this.rollback,
+  });
 
   final String name;
   final String container;
   final String image;
   final Uri? url;
   final String? service;
+  final String? rollback;
 
   static _PreviewConfig? from(KubernetesProjectConfig config) {
     Map<String, dynamic> annotations(Map<String, dynamic> body) =>
@@ -75,6 +83,9 @@ class _PreviewConfig {
       _text(container['image']),
       uri,
       service as String?,
+      rollback: options[_previewRollback] is String
+          ? options[_previewRollback] as String
+          : null,
     );
   }
 }
@@ -281,6 +292,7 @@ extension _KubernetesPreview on KubernetesService {
           'metadata': {
             'uid': expected.uid,
             'resourceVersion': _text(expected.metadata['resourceVersion']),
+            'annotations': {_previewRollback: config.rollback ?? 'none'},
           },
           'spec': {
             'template': {
@@ -361,7 +373,8 @@ extension _KubernetesPreview on KubernetesService {
           final rollback = await patch(current, previousReference);
           final restored = await waitFor(rollback, before.imageId, {
             for (final pod in candidatePods)
-              if (!before.pods.contains(pod.uid)) pod.uid,
+              if (!before.pods.contains(pod.uid) && _previewPodReady(pod))
+                pod.uid,
           });
           if (restored != null) {
             return report(
@@ -384,7 +397,10 @@ extension _KubernetesPreview on KubernetesService {
         if (transition.path != workspace ||
             transition.previousImageId != before.imageId ||
             transition.currentImageId != builds.currentImageId) {
-          return null;
+          throw const ImageDeletionBlocked(
+            'replacementIdentityMismatch',
+            'Preview 换版记录与当前目录或镜像身份不一致。',
+          );
         }
         await assertScope();
         final current = _CleanupKubeObject(
@@ -393,13 +409,44 @@ extension _KubernetesPreview on KubernetesService {
         );
         if (current.uid != updated.uid ||
             current.metadata['generation'] != updated.metadata['generation']) {
-          return null;
+          throw const ImageDeletionBlocked(
+            'deploymentGenerationChanged',
+            'Deployment 在回收校验期间发生变更。',
+          );
         }
-        final latest = await observe(current, before.pods);
-        if (latest?.imageId != verified.imageId ||
-            !latest!.pods.containsAll(verified.pods) ||
-            latest.pods.length != verified.pods.length) {
-          return null;
+        _PreviewObservation? latest;
+        for (var attempt = 0; attempt < 3; attempt++) {
+          try {
+            latest = await observe(current, before.pods);
+            if (latest != null &&
+                latest.imageId == verified.imageId &&
+                latest.pods.isNotEmpty) {
+              break;
+            }
+          } on GcmException {
+            if (attempt == 2) rethrow;
+          }
+          if (attempt < 2) {
+            await Future<void>.delayed(const Duration(milliseconds: 250));
+          }
+        }
+        if (latest == null) {
+          throw const ImageDeletionBlocked(
+            'previewObservationUnverified',
+            'Preview 接管探针或 Pod 就绪状态在回收前未能确认。',
+          );
+        }
+        if (latest.imageId != verified.imageId) {
+          throw const ImageDeletionBlocked(
+            'previewImageChanged',
+            '线上 Pod 运行的镜像在回收校验期间发生变更。',
+          );
+        }
+        if (latest.pods.isEmpty) {
+          throw const ImageDeletionBlocked(
+            'podSetChanged',
+            'Preview 接管后的健康 Pod 集合为空。',
+          );
         }
         final source = await KubernetesProjectConfig.load(workspace, files);
         final desired = _PreviewConfig.from(source);
@@ -410,7 +457,10 @@ extension _KubernetesPreview on KubernetesService {
             desired.url != config.url ||
             desired.service != config.service ||
             source.namespaceFor(session.defaultNamespace) != name) {
-          return null;
+          throw const ImageDeletionBlocked(
+            'manifestDrifted',
+            '项目清单在 Preview 换版后发生漂移。',
+          );
         }
         final aliases = {
           transition.previousReference,
@@ -433,8 +483,10 @@ extension _KubernetesPreview on KubernetesService {
         }
         return composeUses;
       },
-      readKubernetesImages: () =>
-          readImageReferences(expectedTargetId: session.target.id),
+      readKubernetesImages: () => readImageReferences(
+        expectedTargetId: session.target.id,
+        session: session,
+      ),
     );
     return report(
       'verified',
@@ -458,12 +510,41 @@ bool _previewServiceSelects(
       selector.entries.every((entry) => labels[entry.key] == entry.value);
 }
 
+const _admissionDefaultedSpecKeys = {
+  'revisionHistoryLimit',
+  'progressDeadlineSeconds',
+  'strategy',
+  'restartPolicy',
+  'dnsPolicy',
+  'schedulerName',
+  'securityContext',
+  'terminationGracePeriodSeconds',
+  'terminationMessagePath',
+  'terminationMessagePolicy',
+  'imagePullPolicy',
+  'resources',
+  'protocol',
+  'defaultMode',
+};
+
+bool _previewPodReady(_CleanupKubeObject pod) =>
+    _array(pod.status['conditions'])
+        .map(_object)
+        .any((c) => c['type'] == 'Ready' && c['status'] == 'True');
+
 bool _previewSameSpec(Object? a, Object? b) {
   if (a is Map && b is Map) {
-    return a.length == b.length &&
-        a.keys.every(
-          (key) => b.containsKey(key) && _previewSameSpec(a[key], b[key]),
-        );
+    for (final key in b.keys) {
+      if (!a.containsKey(key) || !_previewSameSpec(a[key], b[key])) {
+        return false;
+      }
+    }
+    for (final key in a.keys) {
+      if (!b.containsKey(key) && !_admissionDefaultedSpecKeys.contains(key)) {
+        return false;
+      }
+    }
+    return true;
   }
   if (a is List && b is List) {
     return a.length == b.length &&

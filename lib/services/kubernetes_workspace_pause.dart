@@ -59,22 +59,25 @@ extension KubernetesWorkspacePower on KubernetesService {
         var current = await validate();
         if (current == null) return result('identityOrProtectionChanged');
         if (!resume) {
-          final route = workspaceDrainUri(current['drainUrl'] as String?)!;
-          final proof = _releaseDrainIdentity(current);
-          final scope = await scopeChanged();
-          if (scope != null) return result(scope);
-          if (!await readWorkspaceDrain(
-            route,
-            proof,
-            initiate: true,
-            beforePost: approvalCurrent,
-          )) {
-            return result('drainUnverified', failed: true);
-          }
-          current = await validate();
-          if (current == null ||
-              !await readWorkspaceDrain(route, proof, requireDrained: true)) {
-            return result('drainedProtectionChanged', failed: true);
+          final drainUrl = current['drainUrl'] as String?;
+          if (drainUrl != null) {
+            final route = workspaceDrainUri(drainUrl)!;
+            final proof = _releaseDrainIdentity(current);
+            final scope = await scopeChanged();
+            if (scope != null) return result(scope);
+            if (!await readWorkspaceDrain(
+              route,
+              proof,
+              initiate: true,
+              beforePost: approvalCurrent,
+            )) {
+              return result('drainUnverified', failed: true);
+            }
+            current = await validate();
+            if (current == null ||
+                !await readWorkspaceDrain(route, proof, requireDrained: true)) {
+              return result('drainedProtectionChanged', failed: true);
+            }
           }
         }
         final scope = await scopeChanged();
@@ -147,7 +150,7 @@ extension KubernetesWorkspacePower on KubernetesService {
     } on GcmException catch (error) {
       if (error.code == GcmErrorCode.conflict ||
           error.code == GcmErrorCode.notFound) {
-        return (saved: null, reason: 'identityOrVersionChanged', failed: false);
+        return result('identityOrVersionChanged');
       }
       return result(error.code.name, failed: true);
     } on Object {
