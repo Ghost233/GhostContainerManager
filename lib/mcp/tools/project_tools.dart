@@ -517,6 +517,168 @@ void registerProjectTools(
       return (data: result, summary: '已解除资源 ${result['id']} 的保留');
     }),
   );
+
+  registerCatalogTool(
+    service,
+    'project_cleanup_preview',
+    callback: (args, extra) => guardToolCall(() async {
+      final path = args['path'] as String;
+      final mode = args['mode'] as String;
+      final preview = await projectService.previewDirectoryCleanup(
+        path: path,
+        mode: CleanupPreviewMode.values.byName(mode),
+        kubernetes: kubernetes,
+      );
+      return (
+        data: preview,
+        summary:
+            '${preview['path']} · $mode，只读预览：'
+            '${(preview['candidates'] as List).length} 个候选，'
+            '${(preview['confirmationRequired'] as List).length} 项待确认，'
+            '${(preview['unavailable'] as List).length} 项无法读取',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'directory_list',
+    callback: (args, extra) => guardToolCall(() async {
+      final statuses = await projectService.managedDirectoryStatuses();
+      final sorted = statuses.entries.toList(growable: false)
+        ..sort((a, b) => a.key.compareTo(b.key));
+      final page = listPageArguments(args);
+      final slice = listPageSlice(
+        sorted,
+        limit: page.limit,
+        offset: page.offset,
+      );
+      return (
+        data: <String, Object?>{
+          'directories': slice
+              .map(
+                (entry) => <String, Object?>{
+                  'path': entry.key,
+                  'status': entry.value,
+                },
+              )
+              .toList(growable: false),
+          ...listPageEnvelope(
+            total: sorted.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary:
+            '共 ${sorted.length} 个已登记管理目录，本页 ${slice.length} 个'
+            '${listSummaryPreview(slice.map((e) => '${e.key}(${e.value})'))}',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'resource_protection_list',
+    callback: (args, extra) => guardToolCall(() async {
+      final kind = args['kind'] as String;
+      final protection = await projectService.readResourceProtection(
+        kind,
+        kubernetes: kubernetes,
+      );
+      final sorted = protection.entries.toList(growable: false)
+        ..sort((a, b) => a.key.identity.compareTo(b.key.identity));
+      final page = listPageArguments(args);
+      final slice = listPageSlice(
+        sorted,
+        limit: page.limit,
+        offset: page.offset,
+      );
+      return (
+        data: <String, Object?>{
+          'kind': kind,
+          'resources': slice
+              .map((entry) {
+                final value = entry.value;
+                return <String, Object?>{
+                  'kind': entry.key.kind,
+                  'identity': entry.key.identity,
+                  'group': value.group.name,
+                  'groupLabel': value.group.label,
+                  'builtin': value.builtin,
+                  'inUse': value.inUse,
+                  'retained': value.retained,
+                  'eligible': value.eligible,
+                  'incomplete': value.incomplete,
+                  'directoryKnown': value.directoryKnown,
+                  'directories': value.directories.toList()..sort(),
+                  'references': value.references.toList()..sort(),
+                  'reasons': value.reasons.toList()..sort(),
+                };
+              })
+              .toList(growable: false),
+          ...listPageEnvelope(
+            total: sorted.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary:
+            '共 ${sorted.length} 个 $kind 资源保护记录，本页 ${slice.length} 个'
+            '${listSummaryPreview(slice.map((e) => '${e.key.identity}(${e.value.group.name})'))}',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'project_image_history',
+    callback: (args, extra) => guardToolCall(() async {
+      final path = args['path'] as String;
+      final records = await projectService.imageHistoryRecords(path);
+      final page = listPageArguments(args);
+      final slice = listPageSlice(
+        records,
+        limit: page.limit,
+        offset: page.offset,
+      );
+      return (
+        data: <String, Object?>{
+          'path': path,
+          'records': slice,
+          ...listPageEnvelope(
+            total: records.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary: '目录 $path 共 ${records.length} 条历史镜像审计记录，本页 ${slice.length} 条。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'project_build_logs',
+    callback: (args, extra) => guardToolCall(() async {
+      final project = args['project'] as String;
+      final name = args['name'] as String;
+      final content = await projectService.buildLogStore.readLatest(
+        project: project,
+        imageName: name,
+      );
+      return (
+        data: <String, Object?>{
+          'project': project,
+          'name': name,
+          'found': content != null,
+          'content': ?content,
+        },
+        summary: content == null
+            ? '未找到项目 $project 镜像 $name 的构建失败日志。'
+            : '已读取项目 $project 镜像 $name 的最新构建失败日志（${content.length} 字符）。',
+      );
+    }),
+  );
 }
 
 Future<T> _withCancellation<T>(

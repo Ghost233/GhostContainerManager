@@ -311,12 +311,18 @@ void main() {
       final negotiatedVersion = initialization['protocolVersion'] as String?;
       expect(
         initialization['instructions'],
-        allOf(
+        allOf(<Matcher>[
           contains('after failure or cancellation'),
           contains('kubernetes_workspace_test_status'),
           contains('kubernetes_resource_list'),
-          contains('has no dedicated Deployment stop tool'),
-        ),
+          contains('kubernetes_workload_scale'),
+          contains('gcm_query'),
+          contains('workspaceAction: pause'),
+          contains('Tier A'),
+          contains('Tier B'),
+          contains('Tier C'),
+          isNot(contains('docker compose config')),
+        ]),
       );
 
       // notifications/initialized（必须先于 tools/list）。
@@ -366,6 +372,7 @@ void main() {
         'system_status',
         'system_start',
         'system_stop',
+        'system_df',
         'container_list',
         'container_inspect',
         'container_logs',
@@ -384,8 +391,10 @@ void main() {
         'image_pull',
         'image_save',
         'image_load',
+        'image_archive_checksum',
         'mount_list',
         'mount_inspect',
+        'mount_volume_list',
         'network_list',
         'network_get',
         'compose_list',
@@ -400,6 +409,7 @@ void main() {
         'compose_logs',
         'compose_stop',
         'compose_down',
+        'compose_detect',
         'project_list',
         'project_get',
         'project_init',
@@ -419,6 +429,11 @@ void main() {
         'project_resource_release_keep',
         'project_publish',
         'project_restore',
+        'project_cleanup_preview',
+        'directory_list',
+        'resource_protection_list',
+        'project_image_history',
+        'project_build_logs',
         'registry_status',
         'registry_start',
         'registry_stop',
@@ -434,6 +449,17 @@ void main() {
         'kubernetes_workspace_test_status',
         'kubernetes_workspace_test_logs',
         'kubernetes_workspace_test_cancel',
+        'kubernetes_pod_logs',
+        'kubernetes_event_list',
+        'kubernetes_resource_get',
+        'kubernetes_workload_scale',
+        'kubernetes_workload_restart',
+        'kubernetes_resource_delete',
+        'kubernetes_terminal_pods_cleanup',
+        'kubernetes_joint_test_unbind',
+        'kubernetes_joint_test_delete',
+        'kubernetes_workspace_test_abandon',
+        'kubernetes_namespace_unregister_stale',
       };
       expect(
         catalogNames,
@@ -467,7 +493,7 @@ void main() {
       Future<Map> query(String tool, Map<String, Object?> arguments) =>
           call('gcm_call', {'tool': tool, 'arguments': arguments});
       final help = await call('gcm_help', {'domain': 'kubernetes'});
-      expect(help['totalTools'], 12);
+      expect(help['totalTools'], 23);
       final cancelHelp = await call('gcm_help', {
         'tool': 'kubernetes_workspace_test_cancel',
       });

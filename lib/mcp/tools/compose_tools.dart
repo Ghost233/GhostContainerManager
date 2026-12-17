@@ -282,6 +282,23 @@ void registerComposeTools(
       );
     }),
   );
+
+  registerCatalogTool(
+    service,
+    'compose_detect',
+    callback: (args, extra) => guardToolCall(() async {
+      final status = await composeService.detect();
+      return (
+        data: <String, Object?>{
+          'installed': status.installed,
+          'detail': status.detail,
+        },
+        summary: status.installed
+            ? 'Docker Compose 插件可用。'
+            : 'Docker Compose 插件不可用。',
+      );
+    }),
+  );
 }
 
 /// Converts registry-validated options into Compose global arguments.

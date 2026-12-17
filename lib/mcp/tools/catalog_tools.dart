@@ -57,7 +57,13 @@ ToolCallbackRegistry buildBusinessToolRegistry({
   KubernetesService? kubernetesService,
 }) {
   final registry = ToolCallbackRegistry();
-  registerSystemTools(registry, systemService);
+  registerSystemTools(
+    registry,
+    systemService,
+    containerService: containerService,
+    composeService: composeService,
+    projectService: projectService,
+  );
   registerContainerTools(registry, containerService);
   final image = imageService;
   if (image != null) registerImageTools(registry, image);

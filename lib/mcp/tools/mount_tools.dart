@@ -62,4 +62,50 @@ void registerMountTools(ToolRegistrar service, MountService mountService) {
       );
     }),
   );
+
+  registerCatalogTool(
+    service,
+    'mount_volume_list',
+    callback: (args, extra) => guardToolCall(() async {
+      final mounts = await mountService.listMounts();
+      final List<MountInfo> volumes;
+      try {
+        volumes = await mountService.listVolumes(mounts);
+      } on FormatException catch (error) {
+        throw GcmException(
+          GcmErrorCode.internal,
+          '无法解析 Docker 卷详情。',
+          cause: error,
+        );
+      }
+      final sorted = List.of(volumes)..sort((a, b) => a.name.compareTo(b.name));
+      final page = listPageArguments(args);
+      final slice = listPageSlice(
+        sorted,
+        limit: page.limit,
+        offset: page.offset,
+      );
+      return (
+        data: <String, Object?>{
+          'volumes': slice
+              .map(
+                (v) => <String, Object?>{
+                  ...v.toWire(),
+                  'driver': ?v.driver,
+                  'nativeId': ?v.nativeId,
+                },
+              )
+              .toList(growable: false),
+          ...listPageEnvelope(
+            total: sorted.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary:
+            '共 ${sorted.length} 个命名卷，本页 ${slice.length} 个'
+            '${listSummaryPreview(slice.map((v) => v.name))}',
+      );
+    }),
+  );
 }
