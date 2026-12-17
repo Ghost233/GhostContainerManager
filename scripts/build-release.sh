@@ -137,6 +137,16 @@ else
   info "编译 gcm-mcp-proxy → ${proxy_exe} …"
   "$dart_bin" compile exe lib/mcp/stdio_proxy.dart -o "$proxy_exe"
   REQUIRE_MCP_PROXY=1
+  if cs_info="$(/usr/bin/codesign -dv "$APP_PATH" 2>&1)"; then
+    if ! printf '%s\n' "$cs_info" | grep -q 'Signature=adhoc'; then
+      die "内嵌 gcm-mcp-proxy 后无法保留非 ad-hoc 签名，请重新签名 .app"
+    fi
+    info "重新 ad-hoc 签名 .app 以纳入 gcm-mcp-proxy …"
+    /usr/bin/codesign --force --sign - \
+      --preserve-metadata=identifier,entitlements "$APP_PATH"
+    /usr/bin/codesign --verify --deep --strict "$APP_PATH" \
+      || die ".app 签名校验失败: $APP_PATH"
+  fi
 fi
 
 # ---- 校验 .app ----
