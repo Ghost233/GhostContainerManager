@@ -3,6 +3,7 @@ library;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../features/compose/compose_page.dart';
 import '../features/containers/containers_page.dart';
@@ -11,8 +12,8 @@ import '../features/kubernetes/kubernetes_page.dart';
 import '../features/mounts/mounts_page.dart';
 import '../features/networks/networks_page.dart';
 import '../features/projects/directory_cleanup_preview_dialog.dart';
-import '../features/projects/projects_page.dart';
 import '../features/projects/management_directories_page.dart';
+import '../features/projects/projects_page.dart';
 import '../features/projects/reclamation_page.dart';
 import '../features/settings/mcp_settings_controller.dart';
 import '../features/settings/settings_page.dart';
@@ -30,17 +31,43 @@ import '../services/system_service.dart';
 import '../ui/colors.dart';
 import '../ui/components.dart';
 import '../ui/desktop_layout.dart';
-import '../ui/motion.dart';
 import 'menu_bar_controller.dart';
-import 'placeholders.dart';
 
-/// 主窗口侧栏导航项。
+/// 内部路由枚举，替代易漂移的中文字符串硬编码。
+enum GcmRoute {
+  containers('容器', Icons.inventory_2_outlined),
+  directories('管理目录', Icons.folder_outlined),
+  compose('Compose 项目', Icons.widgets_outlined),
+  images('镜像', Icons.layers_outlined),
+  mounts('数据卷与挂载', Icons.storage_outlined),
+  networks('网络', Icons.hub_outlined),
+  runtime('运行时', Icons.memory_outlined),
+  settings('设置', Icons.settings_outlined),
+  mcp('MCP', Icons.cable_outlined),
+  kubernetes('Kubernetes', Icons.account_tree_outlined),
+  reclamation('资源回收', Icons.delete_sweep_outlined);
+
+  const GcmRoute(this.label, this.icon);
+
+  final String label;
+  final IconData icon;
+
+  static GcmRoute? fromName(String name) {
+    final normalized = normalizeStartPageName(name);
+    for (final route in GcmRoute.values) {
+      if (route.label == normalized || route.name == name) return route;
+    }
+    return null;
+  }
+}
+
+/// 主窗口侧栏导航项（与 [GcmRoute.values] 顺序一致，兼容已有调用方）。
 const List<String> kSidebarItems = [
   '容器',
-  '项目',
+  '管理目录',
   'Compose 项目',
   '镜像',
-  '挂载',
+  '数据卷与挂载',
   '网络',
   '运行时',
   '设置',
@@ -64,6 +91,7 @@ class AppShell extends StatefulWidget {
     required this.kubernetes,
     this.initialIndex = 0,
     this.layout,
+    this.refreshSignal,
   });
 
   final ReadinessController readiness;
@@ -91,14 +119,28 @@ class AppShell extends StatefulWidget {
   final int initialIndex;
   final DesktopLayout? layout;
 
+  /// 可选外部刷新信号（如 ResourceChangeBus）。
+  final Listenable? refreshSignal;
+
   @override
   State<AppShell> createState() => _AppShellState();
 }
 
 class _AppShellState extends State<AppShell> {
-  late int _selected = widget.initialIndex;
+  late int _selected = _clampIndex(widget.initialIndex);
   late final DesktopLayout _layout = widget.layout ?? DesktopLayout();
   late final StreamSubscription<String> _navigationSubscription;
+  late final StreamSubscription<String> _errorSubscription;
+  final ValueNotifier<int> _refreshTick = ValueNotifier<int>(0);
+  final List<Widget?> _pages = List<Widget?>.filled(
+    GcmRoute.values.length,
+    null,
+  );
+
+  static int _clampIndex(int index) {
+    if (index < 0 || index >= GcmRoute.values.length) return 0;
+    return index;
+  }
 
   @override
   void initState() {
@@ -106,93 +148,146 @@ class _AppShellState extends State<AppShell> {
     _navigationSubscription = widget.menuBar.navigationRequests.listen(
       _handleNavigation,
     );
+    _errorSubscription = widget.menuBar.actionErrors.listen(_showMenuBarError);
+    widget.readiness.addListener(_syncPolling);
+    _layout.windowVisible.addListener(_syncPolling);
+    _layout.windowKey.addListener(_syncPolling);
+    widget.refreshSignal?.addListener(_onExternalRefresh);
+    _syncPolling();
   }
 
-  void _handleNavigation(String page) {
-    if (mounted && kSidebarItems.contains(page)) {
-      setState(() => _selected = kSidebarItems.indexOf(page));
+  @override
+  void didUpdateWidget(covariant AppShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.refreshSignal != widget.refreshSignal) {
+      oldWidget.refreshSignal?.removeListener(_onExternalRefresh);
+      widget.refreshSignal?.addListener(_onExternalRefresh);
     }
   }
 
-  static const _groups = {
-    '工作区': [1],
-    'Docker': [0, 2, 3, 4, 5],
-    'Kubernetes 工作区': [9],
-    '系统': [6, 8, 7, 10],
+  void _onExternalRefresh() {
+    if (!mounted) return;
+    _refreshTick.value++;
+  }
+
+  bool _pollingActive = false;
+  bool _pollingForeground = true;
+
+  void _syncPolling() {
+    final shouldPoll =
+        _layout.windowVisible.value &&
+        widget.readiness.readiness?.level == ReadinessLevel.ready;
+    final foreground = _layout.windowKey.value;
+    if (shouldPoll == _pollingActive &&
+        (!shouldPoll || foreground == _pollingForeground)) {
+      return;
+    }
+    _pollingActive = shouldPoll;
+    _pollingForeground = foreground;
+    if (shouldPoll) {
+      widget.containers.startPolling(foreground: foreground);
+    } else {
+      widget.containers.stopPolling();
+    }
+  }
+
+  void _showMenuBarError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 4)),
+      );
+  }
+
+  void _handleNavigation(String page) {
+    final route = GcmRoute.fromName(page);
+    if (mounted && route != null) {
+      setState(() => _selected = route.index);
+    }
+  }
+
+  void _selectRoute(GcmRoute route) {
+    if (_selected == route.index) return;
+    setState(() => _selected = route.index);
+  }
+
+  void _refreshActivePage() {
+    _refreshTick.value++;
+    final route = GcmRoute.values[_selected];
+    switch (route) {
+      case GcmRoute.containers:
+        unawaited(widget.containers.refresh());
+      case GcmRoute.runtime:
+        unawaited(widget.readiness.refresh());
+      default:
+        break;
+    }
+  }
+
+  static const _groups = <String, List<GcmRoute>>{
+    '工作区': [GcmRoute.directories, GcmRoute.reclamation],
+    'Docker': [
+      GcmRoute.containers,
+      GcmRoute.compose,
+      GcmRoute.images,
+      GcmRoute.mounts,
+      GcmRoute.networks,
+    ],
+    'Kubernetes': [GcmRoute.kubernetes],
+    '系统': [GcmRoute.runtime, GcmRoute.mcp, GcmRoute.settings],
   };
-  static const _icons = [
-    Icons.inventory_2_outlined,
-    Icons.folder_outlined,
-    Icons.widgets_outlined,
-    Icons.layers_outlined,
-    Icons.storage_outlined,
-    Icons.hub_outlined,
-    Icons.memory_outlined,
-    Icons.settings_outlined,
-    Icons.cable_outlined,
-    Icons.account_tree_outlined,
-    Icons.delete_sweep_outlined,
-  ];
 
   Widget _sidebarItem(
     BuildContext context,
-    int index,
+    GcmRoute route,
     bool compact,
     int running,
   ) {
     final scheme = Theme.of(context).colorScheme;
-    final selected = index == _selected;
-    final page = kSidebarItems[index];
-    final label = switch (page) {
-      '项目' => '管理目录',
-      '挂载' => '数据卷与挂载',
-      _ => page,
-    };
-    final iconColor = switch (index) {
-      1 || 2 || 9 => scheme.tertiary,
-      6 || 7 || 8 => scheme.onSurfaceVariant,
-      _ => scheme.primary,
-    };
-    final icon = Icon(
-      _icons[index],
-      size: 16,
-      color: selected ? scheme.onPrimary : iconColor,
-    );
+    final selected = route.index == _selected;
+    final iconColor = selected ? scheme.primary : scheme.onSurfaceVariant;
+    final icon = Icon(route.icon, size: 16, color: iconColor);
+    final pillColor = selected
+        ? scheme.primary.withValues(alpha: 0.14)
+        : Colors.transparent;
+
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
       child: Material(
-        color: selected ? scheme.primary : Colors.transparent,
+        color: pillColor,
         borderRadius: BorderRadius.circular(7),
         child: Semantics(
           selected: selected,
           child: compact
               ? IconButton(
-                  tooltip: label,
-                  onPressed: () => _handleNavigation(page),
+                  tooltip: route.label,
+                  onPressed: () => _selectRoute(route),
                   icon: icon,
                 )
               : ListTile(
                   dense: true,
                   selected: selected,
-                  selectedColor: scheme.onPrimary,
-                  minTileHeight: 32,
-                  minVerticalPadding: 4,
+                  selectedColor: scheme.onSurface,
+                  minTileHeight: 30,
+                  minVerticalPadding: 2,
                   contentPadding: const EdgeInsets.symmetric(horizontal: 8),
                   visualDensity: VisualDensity.compact,
                   horizontalTitleGap: 8,
                   leading: icon,
-                  title: Tooltip(
-                    message: label,
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                  title: Text(
+                    route.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                      color: selected ? scheme.onSurface : null,
                     ),
                   ),
-                  trailing: index == 0 && running > 0
+                  trailing: route == GcmRoute.containers && running > 0
                       ? CountBadge(count: running)
                       : null,
-                  onTap: () => _handleNavigation(page),
+                  onTap: () => _selectRoute(route),
                 ),
         ),
       ),
@@ -205,26 +300,25 @@ class _AppShellState extends State<AppShell> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Align(
-            alignment: compact ? Alignment.center : Alignment.centerRight,
-            child: PopupMenuButton<String>(
-              tooltip: '窗口布局',
-              icon: const Icon(Icons.view_sidebar_outlined, size: 18),
-              onSelected: (action) {
-                if (action == 'reset') {
-                  _layout.reset();
-                } else {
-                  _layout.setSidebarCollapsed(!compact);
-                }
-              },
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  enabled: !forcedCompact,
-                  value: 'sidebar',
-                  child: Text(compact ? '展开侧栏' : '折叠侧栏'),
+          SizedBox(
+            height: 36,
+            child: Padding(
+              padding: EdgeInsets.only(left: compact ? 0 : 68, right: 4),
+              child: Align(
+                alignment: compact ? Alignment.center : Alignment.centerRight,
+                child: IconButton(
+                  tooltip: compact ? '展开侧栏' : '折叠侧栏',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 28,
+                  ),
+                  icon: const Icon(Icons.view_sidebar_outlined, size: 16),
+                  onPressed: forcedCompact
+                      ? null
+                      : () => _layout.setSidebarCollapsed(!compact),
                 ),
-                const PopupMenuItem(value: 'reset', child: Text('恢复默认布局')),
-              ],
+              ),
             ),
           ),
           Expanded(
@@ -236,19 +330,27 @@ class _AppShellState extends State<AppShell> {
                     .where((c) => c.state == ContainerState.running)
                     .length;
                 return ListView(
+                  padding: const EdgeInsets.only(bottom: 8),
                   children: [
                     for (final group in _groups.entries) ...[
                       if (compact)
                         const Divider(indent: 10, endIndent: 10)
                       else
                         SidebarSection(title: group.key),
-                      for (final index in group.value)
-                        _sidebarItem(context, index, compact, running),
+                      for (final route in group.value)
+                        _sidebarItem(context, route, compact, running),
                     ],
                   ],
                 );
               },
             ),
+          ),
+          _SidebarStatusStrip(
+            compact: compact,
+            readiness: widget.readiness,
+            mcp: widget.mcp,
+            onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
+            onOpenMcp: () => _selectRoute(GcmRoute.mcp),
           ),
         ],
       ),
@@ -257,100 +359,150 @@ class _AppShellState extends State<AppShell> {
 
   @override
   void dispose() {
+    if (_pollingActive) {
+      widget.containers.stopPolling();
+      _pollingActive = false;
+    }
+    widget.readiness.removeListener(_syncPolling);
+    _layout.windowVisible.removeListener(_syncPolling);
+    _layout.windowKey.removeListener(_syncPolling);
+    widget.refreshSignal?.removeListener(_onExternalRefresh);
     unawaited(_navigationSubscription.cancel());
+    unawaited(_errorSubscription.cancel());
+    _refreshTick.dispose();
     if (widget.layout == null) _layout.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: ListenableBuilder(
-        listenable: _layout,
-        builder: (context, _) => LayoutBuilder(
-          builder: (context, constraints) {
-            final narrow = constraints.maxWidth < 720;
-            final compact = narrow || _layout.sidebarCollapsed;
-            return Row(
-              children: [
-                SizedBox(
-                  key: const Key('navigation-pane'),
-                  width: compact ? 56 : _layout.sidebarWidth,
-                  child: _sidebar(context, compact, narrow),
-                ),
-                if (compact)
-                  const VerticalDivider(width: 1)
-                else
-                  PaneDivider(
-                    key: const Key('navigation-divider'),
-                    label: '调整侧栏宽度',
-                    onResize: (delta) =>
-                        _layout.setSidebarWidth(_layout.sidebarWidth + delta),
-                  ),
-                Expanded(
-                  child: ListenableBuilder(
-                    listenable: widget.readiness,
-                    builder: (context, _) {
-                      return Column(
-                        children: [
-                          if (_showDegradedBanner)
-                            _DegradedBanner(
-                              controller: widget.readiness,
-                              onOpenRuntime: () => setState(
-                                () => _selected = kSidebarItems.indexOf('运行时'),
-                              ),
-                            ),
-                          Expanded(
-                            child: AnimatedSwitcher(
-                              duration: MediaQuery.disableAnimationsOf(context)
-                                  ? Duration.zero
-                                  : GcmMotion.pageSwitchDuration,
-                              switchInCurve: GcmMotion.pageSwitchCurve,
-                              switchOutCurve: GcmMotion.pageSwitchCurve,
-                              child: KeyedSubtree(
-                                key: ValueKey(
-                                  kSidebarItems[_selected] == 'MCP'
-                                      ? '设置'
-                                      : kSidebarItems[_selected],
-                                ),
-                                child: _page(context),
-                              ),
-                            ),
-                          ),
-                        ],
-                      );
-                    },
-                  ),
-                ),
-              ],
-            );
+    final content = CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.comma, meta: true): () =>
+            _selectRoute(GcmRoute.settings),
+        const SingleActivator(LogicalKeyboardKey.keyR, meta: true):
+            _refreshActivePage,
+        const SingleActivator(
+          LogicalKeyboardKey.keyS,
+          meta: true,
+          alt: true,
+        ): () =>
+            _layout.setSidebarCollapsed(!_layout.sidebarCollapsed),
+        for (var i = 0; i < 9; i++)
+          SingleActivator(
+            LogicalKeyboardKey(LogicalKeyboardKey.digit1.keyId + i),
+            meta: true,
+          ): () {
+            if (i < GcmRoute.values.length) {
+              _selectRoute(GcmRoute.values[i]);
+            }
           },
+      },
+      child: Scaffold(
+        body: ListenableBuilder(
+          listenable: _layout,
+          builder: (context, _) => LayoutBuilder(
+            builder: (context, constraints) {
+              final narrow = constraints.maxWidth < 720;
+              final compact = narrow || _layout.sidebarCollapsed;
+              return Row(
+                children: [
+                  SizedBox(
+                    key: const Key('navigation-pane'),
+                    width: compact ? 56 : _layout.sidebarWidth,
+                    child: _sidebar(context, compact, narrow),
+                  ),
+                  if (compact)
+                    const VerticalDivider(width: 1)
+                  else
+                    PaneDivider(
+                      key: const Key('navigation-divider'),
+                      label: '调整侧栏宽度',
+                      onResize: (delta) =>
+                          _layout.setSidebarWidth(_layout.sidebarWidth + delta),
+                    ),
+                  Expanded(
+                    child: ListenableBuilder(
+                      listenable: widget.readiness,
+                      builder: (context, _) {
+                        return Column(
+                          children: [
+                            if (_showDegradedBanner)
+                              _DegradedBanner(
+                                controller: widget.readiness,
+                                onOpenRuntime: () =>
+                                    _selectRoute(GcmRoute.runtime),
+                              ),
+                            Expanded(
+                              child: ValueListenableBuilder<int>(
+                                valueListenable: _refreshTick,
+                                builder: (context, tick, _) {
+                                  _pages[_selected] ??= _buildPage(
+                                    context,
+                                    GcmRoute.values[_selected],
+                                  );
+                                  return IndexedStack(
+                                    index: _selected,
+                                    children: [
+                                      for (
+                                        var i = 0;
+                                        i < GcmRoute.values.length;
+                                        i++
+                                      )
+                                        _pages[i] ?? const SizedBox.shrink(),
+                                    ],
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
         ),
       ),
+    );
+
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: _layout.themeMode,
+      builder: (context, mode, _) {
+        if (mode == ThemeMode.system) return content;
+        final brightness = mode == ThemeMode.dark
+            ? Brightness.dark
+            : Brightness.light;
+        return Theme(
+          data: GcmColors.desktopTheme(brightness, _layout.accent.value),
+          child: content,
+        );
+      },
     );
   }
 
   bool get _showDegradedBanner {
     final level = widget.readiness.readiness?.level;
     return level == ReadinessLevel.serviceNotRunning &&
-        kSidebarItems[_selected] != 'Kubernetes';
+        GcmRoute.values[_selected] != GcmRoute.kubernetes;
   }
 
-  Widget _page(BuildContext context) {
-    final title = kSidebarItems[_selected];
-    switch (title) {
-      case '资源回收':
+  Widget _buildPage(BuildContext context, GcmRoute route) {
+    switch (route) {
+      case GcmRoute.reclamation:
         return ReclamationPage(
           service: widget.projects,
           kubernetes: widget.kubernetes,
         );
-      case '容器':
+      case GcmRoute.containers:
         return ContainersPage(
           service: widget.containers,
           layout: _layout,
           directoryRegistry: widget.projects.directoryRegistry,
-          onOpenKubernetes: () => _handleNavigation('Kubernetes'),
-          onOpenCompose: () => _handleNavigation('Compose 项目'),
+          onOpenKubernetes: () => _selectRoute(GcmRoute.kubernetes),
+          onOpenCompose: () => _selectRoute(GcmRoute.compose),
           onOpenProtection: (directory) {
             unawaited(
               showDialog<void>(
@@ -364,24 +516,22 @@ class _AppShellState extends State<AppShell> {
             );
           },
           controller: widget.readiness,
-          onOpenRuntime: () =>
-              setState(() => _selected = kSidebarItems.indexOf('运行时')),
+          onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
         );
-      case 'Kubernetes':
+      case GcmRoute.kubernetes:
         return KubernetesPage(
           service: widget.kubernetes,
           containers: widget.containers,
           layout: _layout,
         );
-      case 'Compose 项目':
+      case GcmRoute.compose:
         return ComposePage(
           service: widget.compose,
           layout: _layout,
           controller: widget.readiness,
-          onOpenRuntime: () =>
-              setState(() => _selected = kSidebarItems.indexOf('运行时')),
+          onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
         );
-      case '镜像':
+      case GcmRoute.images:
         return ImagesPage(
           service: widget.images,
           layout: _layout,
@@ -390,10 +540,9 @@ class _AppShellState extends State<AppShell> {
             kubernetes: widget.kubernetes,
           ),
           controller: widget.readiness,
-          onOpenRuntime: () =>
-              setState(() => _selected = kSidebarItems.indexOf('运行时')),
+          onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
         );
-      case '挂载':
+      case GcmRoute.mounts:
         return MountsPage(
           service: widget.mounts,
           layout: _layout,
@@ -402,10 +551,9 @@ class _AppShellState extends State<AppShell> {
             kubernetes: widget.kubernetes,
           ),
           controller: widget.readiness,
-          onOpenRuntime: () =>
-              setState(() => _selected = kSidebarItems.indexOf('运行时')),
+          onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
         );
-      case '网络':
+      case GcmRoute.networks:
         return NetworksPage(
           service: widget.networks,
           layout: _layout,
@@ -414,10 +562,9 @@ class _AppShellState extends State<AppShell> {
             kubernetes: widget.kubernetes,
           ),
           controller: widget.readiness,
-          onOpenRuntime: () =>
-              setState(() => _selected = kSidebarItems.indexOf('运行时')),
+          onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
         );
-      case '项目':
+      case GcmRoute.directories:
         return ManagementDirectoriesPage(
           service: widget.projects,
           layout: _layout,
@@ -428,28 +575,183 @@ class _AppShellState extends State<AppShell> {
             imageService: widget.images,
             kubernetes: widget.kubernetes,
             controller: widget.readiness,
-            onOpenRuntime: () =>
-                setState(() => _selected = kSidebarItems.indexOf('运行时')),
+            onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
           ),
         );
-      case '运行时':
+      case GcmRoute.runtime:
         return RuntimePage(controller: widget.readiness);
-      case '设置':
-      case 'MCP': // MCP 是设置页内的区块（ui-ia.md D9）
+      case GcmRoute.settings:
         return SettingsPage(
           mcp: widget.mcp,
           menuBar: widget.menuBar,
           readiness: widget.readiness,
-          mcpFirst: title == 'MCP',
+          layout: _layout,
         );
-      default:
-        return PlaceholderSectionPage(
-          title: title,
-          controller: widget.readiness,
-          onOpenRuntime: () =>
-              setState(() => _selected = kSidebarItems.indexOf('运行时')),
+      case GcmRoute.mcp:
+        return SettingsPage(
+          mcp: widget.mcp,
+          menuBar: widget.menuBar,
+          readiness: widget.readiness,
+          layout: _layout,
+          mcpFirst: true,
         );
     }
+  }
+}
+
+class _SidebarStatusStrip extends StatelessWidget {
+  const _SidebarStatusStrip({
+    required this.compact,
+    required this.readiness,
+    required this.mcp,
+    required this.onOpenRuntime,
+    required this.onOpenMcp,
+  });
+
+  final bool compact;
+  final ReadinessController readiness;
+  final McpSettingsController mcp;
+  final VoidCallback onOpenRuntime;
+  final VoidCallback onOpenMcp;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([readiness, mcp]),
+      builder: (context, _) {
+        final level = readiness.readiness?.level;
+        final runtimeState = switch (level) {
+          ReadinessLevel.ready => 'running',
+          ReadinessLevel.serviceNotRunning => 'warning',
+          ReadinessLevel.notInstalled => 'failed',
+          null => 'stopped',
+        };
+        final mcpState = mcp.running
+            ? 'running'
+            : (mcp.lastError != null ? 'failed' : 'stopped');
+        var abnormalCount = 0;
+        if (level != null && level != ReadinessLevel.ready) abnormalCount++;
+        if (mcp.enabled && !mcp.running && mcp.lastError != null) {
+          abnormalCount++;
+        }
+
+        if (compact) {
+          return Container(
+            decoration: BoxDecoration(
+              border: Border(
+                top: BorderSide(color: Theme.of(context).dividerColor),
+              ),
+            ),
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Tooltip(
+                  message: level == ReadinessLevel.ready
+                      ? 'Docker 运行中'
+                      : 'Docker 未就绪',
+                  child: InkWell(
+                    onTap: onOpenRuntime,
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: StateDot(state: runtimeState, size: 8),
+                    ),
+                  ),
+                ),
+                Tooltip(
+                  message: mcp.running
+                      ? 'MCP :${mcp.boundPort ?? mcp.port}'
+                      : 'MCP 未运行',
+                  child: InkWell(
+                    onTap: onOpenMcp,
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: StateDot(state: mcpState, size: 8),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+
+        final theme = Theme.of(context);
+        return Container(
+          decoration: BoxDecoration(
+            border: Border(top: BorderSide(color: theme.dividerColor)),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              InkWell(
+                onTap: onOpenRuntime,
+                borderRadius: BorderRadius.circular(4),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 2,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      StateDot(state: runtimeState, size: 8),
+                      const SizedBox(width: 6),
+                      Text(
+                        level == ReadinessLevel.ready ? 'Docker' : '离线',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: GcmColors.textSecondary(context),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              InkWell(
+                onTap: onOpenMcp,
+                borderRadius: BorderRadius.circular(4),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 2,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      StateDot(state: mcpState, size: 8),
+                      const SizedBox(width: 6),
+                      Text(
+                        mcp.running
+                            ? 'MCP :${mcp.boundPort ?? mcp.port}'
+                            : 'MCP 停用',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: GcmColors.textSecondary(context),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (abnormalCount > 0)
+                Tooltip(
+                  message: '$abnormalCount 项异常',
+                  child: InkWell(
+                    onTap: onOpenRuntime,
+                    child: CountBadge(
+                      count: abnormalCount,
+                      tone: theme.colorScheme.errorContainer,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
   }
 }
 

@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -11,6 +12,7 @@ import '../../mcp/tool_audit.dart';
 import '../../services/app_constants.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
+import '../../ui/desktop_layout.dart';
 import '../../ui/text.dart';
 import 'mcp_settings_controller.dart';
 import '../system/readiness_controller.dart';
@@ -21,6 +23,7 @@ class SettingsPage extends StatefulWidget {
     required this.mcp,
     required this.menuBar,
     this.readiness,
+    this.layout,
     this.selectDirectory,
     this.mcpFirst = false,
   });
@@ -28,6 +31,7 @@ class SettingsPage extends StatefulWidget {
   final McpSettingsController mcp;
   final MenuBarController menuBar;
   final ReadinessController? readiness;
+  final DesktopLayout? layout;
   final Future<String?> Function()? selectDirectory;
   final bool mcpFirst;
 
@@ -57,6 +61,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final general = _GeneralSection(
       key: const ValueKey('general'),
       menuBar: widget.menuBar,
+      layout: widget.layout,
     );
     final mcpSection = _McpSection(key: const ValueKey('mcp'), mcp: widget.mcp);
     return LayoutBuilder(
@@ -110,9 +115,10 @@ class _SettingsPageState extends State<SettingsPage> {
 }
 
 class _GeneralSection extends StatelessWidget {
-  const _GeneralSection({super.key, required this.menuBar});
+  const _GeneralSection({super.key, required this.menuBar, this.layout});
 
   final MenuBarController menuBar;
+  final DesktopLayout? layout;
 
   @override
   Widget build(BuildContext context) {
@@ -130,6 +136,27 @@ class _GeneralSection extends StatelessWidget {
                 color: GcmColors.textSecondary(context),
               ),
             ),
+            if (layout case final desktopLayout?) ...[
+              const SizedBox(height: 8),
+              ValueListenableBuilder<ThemeMode>(
+                valueListenable: desktopLayout.themeMode,
+                builder: (context, mode, _) => SegmentedButton<ThemeMode>(
+                  key: const Key('settings-theme-mode'),
+                  segments: const [
+                    ButtonSegment(value: ThemeMode.system, label: Text('跟随系统')),
+                    ButtonSegment(value: ThemeMode.light, label: Text('浅色')),
+                    ButtonSegment(value: ThemeMode.dark, label: Text('深色')),
+                  ],
+                  selected: {mode},
+                  onSelectionChanged: (selection) {
+                    if (selection.isNotEmpty) {
+                      desktopLayout.setThemeMode(selection.first);
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
             SwitchListTile(
               key: const Key('settings-menu-bar-visible'),
               contentPadding: EdgeInsets.zero,
@@ -194,7 +221,7 @@ class _GeneralSection extends StatelessWidget {
               isExpanded: true,
               decoration: const InputDecoration(
                 labelText: '语言',
-                helperText: 'v1 仅支持中文',
+                helperText: '当前仅支持中文',
                 helperMaxLines: 2,
                 border: OutlineInputBorder(),
                 isDense: true,
@@ -232,6 +259,28 @@ class _McpSection extends StatelessWidget {
 
   final McpSettingsController mcp;
 
+  static String _mcpConfigSnippet(String endpoint) {
+    return const JsonEncoder.withIndent('  ').convert(<String, Object?>{
+      'mcpServers': <String, Object?>{
+        'ghost-container-manager': <String, Object?>{
+          'type': 'http',
+          'url': endpoint,
+        },
+      },
+    });
+  }
+
+  Future<void> _copyText(BuildContext context, String text) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(content: Text('已复制'), duration: Duration(seconds: 1)),
+        );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -268,16 +317,54 @@ class _McpSection extends StatelessWidget {
                   ],
                 ),
                 if (mcp.running) ...[
-                  const SizedBox(height: 4),
-                  Tooltip(
-                    message: mcp.endpoint,
-                    child: CopyValue(value: mcp.endpoint),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Tooltip(
+                        message: mcp.endpoint,
+                        child: CopyValue(value: mcp.endpoint),
+                      ),
+                      OutlinedButton.icon(
+                        key: const Key('mcp-copy-endpoint'),
+                        onPressed: () => _copyText(context, mcp.endpoint),
+                        icon: const Icon(Icons.link, size: 14),
+                        label: const Text('复制端点 URL'),
+                      ),
+                      OutlinedButton.icon(
+                        key: const Key('mcp-copy-config'),
+                        onPressed: () =>
+                            _copyText(context, _mcpConfigSnippet(mcp.endpoint)),
+                        icon: const Icon(Icons.code, size: 14),
+                        label: const Text('复制 Claude/Codex 配置'),
+                      ),
+                    ],
                   ),
                 ],
                 if (mcp.busy) const Text('正在应用 MCP 设置…'),
                 if (mcp.lastError case final message?) ...[
                   const SizedBox(height: 8),
-                  _SettingsError(message: message),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.error_outline,
+                        size: 16,
+                        color: GcmColors.stateFailed(context),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(child: _SettingsError(message: message)),
+                      if (mcp.enabled && !mcp.running && !mcp.busy) ...[
+                        const SizedBox(width: 8),
+                        OutlinedButton(
+                          onPressed: () => unawaited(mcp.setEnabled(true)),
+                          child: const Text('重试启动'),
+                        ),
+                      ],
+                    ],
+                  ),
                 ],
               ],
             ),

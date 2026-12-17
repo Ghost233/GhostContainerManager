@@ -7,8 +7,6 @@
 /// presentation state (busy flags, last error).
 library;
 
-// 公共命名参数名（systemService、bridge）需保持与私有字段解耦的可见名，
-// 与 T1a 服务侧一致关闭该 lint。
 // ignore_for_file: prefer_initializing_formals
 
 import 'package:flutter/foundation.dart';
@@ -25,9 +23,11 @@ class ReadinessController extends ChangeNotifier {
   ReadinessController({
     required SystemService systemService,
     required ContainerBridge bridge,
-  }) : _systemService = systemService;
+  }) : _systemService = systemService,
+       _bridge = bridge;
 
   final SystemService _systemService;
+  final ContainerBridge _bridge;
 
   /// Latest readiness evaluation; null before the first check completes.
   ReadinessResult? readiness;
@@ -45,13 +45,54 @@ class ReadinessController extends ChangeNotifier {
   /// Last action/check failure, cleared on the next attempt.
   GcmException? lastError;
 
+  bool _disposed = false;
+
   bool get busy => action != SystemAction.none;
 
-  /// Full re-check: readiness state machine + daemon status.
+  /// Full re-check: readiness state machine + daemon status in a single
+  /// `docker info` invocation.
   Future<void> refresh() => _run(SystemAction.checking, () async {
-    final info = await _systemService.status();
-    readiness = info.readiness;
-    statusData = info.statusData;
+    final path = await _bridge.locateBinary();
+    if (path == null) {
+      readiness = const ReadinessResult(
+        level: ReadinessLevel.notInstalled,
+        detail: '未找到 Docker CLI，请安装并配置 Docker 兼容端点。',
+      );
+      statusData = null;
+    } else {
+      final versionResult = await _bridge.systemVersion();
+      RuntimeVersions? versions;
+      try {
+        versions = parseSystemVersions(versionResult.stdout);
+      } on FormatException {
+        /* Endpoint diagnostics below retain raw errors. */
+      }
+      final info = await _bridge.systemStatus();
+      readiness = ReadinessResult(
+        level: info.ok
+            ? ReadinessLevel.ready
+            : ReadinessLevel.serviceNotRunning,
+        cliVersion: versions?.cli,
+        apiServerVersion: versions?.apiServer,
+        installPath: path,
+        detail: info.ok
+            ? null
+            : 'Docker 端点不可达：${info.combinedOutput.trim()}。请检查当前 context、DOCKER_HOST 和引擎状态。',
+      );
+      if (info.ok) {
+        try {
+          statusData = parseSystemStatus(info.stdout);
+        } on FormatException catch (e) {
+          throw GcmException(
+            GcmErrorCode.internal,
+            '无法解析 Docker info',
+            cause: e,
+          );
+        }
+      } else {
+        statusData = null;
+      }
+    }
     appRootLoaded = false;
     savedAppRoot = await _systemService.getAppRoot();
     appRootLoaded = true;
@@ -82,7 +123,7 @@ class ReadinessController extends ChangeNotifier {
   }
 
   Future<void> _run(SystemAction a, Future<void> Function() body) async {
-    if (busy) return; // 执行中阻止重复提交（macos-ui-standards 控件状态）
+    if (busy || _disposed) return;
     action = a;
     lastError = null;
     notifyListeners();
@@ -96,7 +137,13 @@ class ReadinessController extends ChangeNotifier {
       lastError = GcmException(GcmErrorCode.internal, '未预期的错误', cause: e);
     } finally {
       action = SystemAction.none;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
   }
 }

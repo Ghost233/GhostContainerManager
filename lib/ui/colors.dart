@@ -6,28 +6,145 @@ import 'package:flutter/material.dart';
 
 /// 容器/镜像/项目状态与操作的语义色。
 abstract final class GcmColors {
+  static double _contrast(Color a, Color b) {
+    final l1 = a.computeLuminance();
+    final l2 = b.computeLuminance();
+    return l1 >= l2 ? (l1 + 0.05) / (l2 + 0.05) : (l2 + 0.05) / (l1 + 0.05);
+  }
+
+  static Color _bestOnColor(Color background) {
+    return _contrast(Colors.white, background) >=
+            _contrast(Colors.black, background)
+        ? Colors.white
+        : Colors.black;
+  }
+
   static ThemeData desktopTheme(Brightness brightness, Color? accent) {
-    final scheme = ColorScheme.fromSeed(
-      seedColor: accent ?? const Color(0xFF007AFF),
+    final isDark = brightness == Brightness.dark;
+    final effectiveAccent = accent ?? const Color(0xFF007AFF);
+    final baseScheme = ColorScheme.fromSeed(
+      seedColor: effectiveAccent,
       brightness: brightness,
-      dynamicSchemeVariant: DynamicSchemeVariant.fidelity,
+      dynamicSchemeVariant: DynamicSchemeVariant.neutral,
     );
+
+    // Crisp OrbStack-like neutral surfaces while honoring exact macOS accent.
+    final surface = isDark ? const Color(0xFF1C1C1E) : const Color(0xFFFFFFFF);
+    final surfaceContainerLowest = surface;
+    final surfaceContainerLow = isDark
+        ? const Color(0xFF161618)
+        : const Color(0xFFF3F3F5);
+    final surfaceContainer = isDark
+        ? const Color(0xFF242426)
+        : const Color(0xFFF8F8FA);
+    final surfaceContainerHigh = isDark
+        ? const Color(0xFF2C2C2E)
+        : const Color(0xFFEAEAEE);
+    final onSurface = isDark
+        ? const Color(0xFFF2F2F7)
+        : const Color(0xFF1C1C1E);
+    final onSurfaceVariant = isDark
+        ? const Color(0xFFAEAEB2)
+        : const Color(0xFF5C5C60);
+    final outlineVariant = isDark
+        ? const Color(0xFF38383A)
+        : const Color(0xFFE2E2E6);
+
+    final scheme = baseScheme.copyWith(
+      primary: effectiveAccent,
+      onPrimary: _bestOnColor(effectiveAccent),
+      surface: surface,
+      onSurface: onSurface,
+      onSurfaceVariant: onSurfaceVariant,
+      surfaceContainerLowest: surfaceContainerLowest,
+      surfaceContainerLow: surfaceContainerLow,
+      surfaceContainer: surfaceContainer,
+      surfaceContainerHigh: surfaceContainerHigh,
+      outlineVariant: outlineVariant,
+    );
+
     final base = ThemeData(colorScheme: scheme, useMaterial3: true);
+    final buttonShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(6),
+    );
+    const buttonPadding = EdgeInsets.symmetric(horizontal: 12, vertical: 6);
+    const buttonMinSize = Size(0, 30);
+
     return base.copyWith(
       scaffoldBackgroundColor: scheme.surfaceContainerLowest,
       dividerColor: scheme.outlineVariant,
+      dividerTheme: DividerThemeData(
+        thickness: 1,
+        space: 1,
+        color: scheme.outlineVariant,
+      ),
+      cardTheme: CardThemeData(
+        elevation: 0,
+        margin: EdgeInsets.zero,
+        color: isDark ? surfaceContainer : surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(color: scheme.outlineVariant),
+        ),
+      ),
+      dialogTheme: DialogThemeData(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: scheme.outlineVariant),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(6),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(6),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          minimumSize: buttonMinSize,
+          padding: buttonPadding,
+          shape: buttonShape,
+          visualDensity: VisualDensity.compact,
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          minimumSize: buttonMinSize,
+          padding: buttonPadding,
+          shape: buttonShape,
+          side: BorderSide(color: scheme.outlineVariant),
+          visualDensity: VisualDensity.compact,
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          minimumSize: buttonMinSize,
+          padding: buttonPadding,
+          shape: buttonShape,
+          visualDensity: VisualDensity.compact,
+        ),
+      ),
       textTheme: base.textTheme.copyWith(
         titleLarge: base.textTheme.titleLarge?.copyWith(
           fontSize: 22,
           height: 26 / 22,
+          fontWeight: FontWeight.w600,
         ),
         titleMedium: base.textTheme.titleMedium?.copyWith(
           fontSize: 17,
           height: 22 / 17,
+          fontWeight: FontWeight.w600,
         ),
         titleSmall: base.textTheme.titleSmall?.copyWith(
           fontSize: 15,
           height: 20 / 15,
+          fontWeight: FontWeight.w600,
         ),
         bodyMedium: base.textTheme.bodyMedium?.copyWith(
           fontSize: 13,
@@ -36,6 +153,10 @@ abstract final class GcmColors {
         bodySmall: base.textTheme.bodySmall?.copyWith(
           fontSize: 12,
           height: 15 / 12,
+        ),
+        labelSmall: base.textTheme.labelSmall?.copyWith(
+          fontSize: 10,
+          height: 13 / 10,
         ),
       ),
     );
@@ -70,29 +191,35 @@ abstract final class GcmColors {
       Theme.of(context).colorScheme.onSurfaceVariant;
 
   /// 卡片/详情面板背景（内容层材质）。
-  static Color surfaceCard(BuildContext context) =>
-      Theme.of(context).colorScheme.surfaceContainerLowest;
+  static Color surfaceCard(BuildContext context) {
+    final theme = Theme.of(context);
+    return theme.brightness == Brightness.dark
+        ? theme.colorScheme.surfaceContainer
+        : theme.colorScheme.surfaceContainerLowest;
+  }
 
   /// 侧栏背景（导航层材质）。
   static Color surfaceSidebar(BuildContext context) =>
       Theme.of(context).colorScheme.surfaceContainerLow;
 
   /// Selected lists keep semantic status colors readable against the surface.
-  static Color selectedRowSurface(BuildContext context) {
-    final theme = Theme.of(context);
-    return theme.brightness == Brightness.dark
-        ? theme.colorScheme.surfaceContainerHigh
-        : theme.colorScheme.surfaceContainerLow;
-  }
+  static Color selectedRowSurface(BuildContext context) =>
+      Theme.of(context).colorScheme.surfaceContainerHigh;
 
   /// 无主题上下文时使用固定语义色。
   /// 页面用 [stateColorOf]，停止和未知取主题的 onSurfaceVariant。
   static Color stateColor(String state) {
     return switch (state) {
       'running' || 'started' || 'ready' => stateRunning,
-      'starting' || 'stopping' || 'deleting' || 'restarting' => stateTransition,
+      'starting' ||
+      'stopping' ||
+      'deleting' ||
+      'restarting' ||
+      'pending' ||
+      'warning' ||
+      'degraded' => stateTransition,
       // 失败色需 context；此处返回固定警示色仅供无 context 的映射测试。
-      'failed' || 'error' => const Color(0xFFC62828),
+      'failed' || 'error' || 'dead' => const Color(0xFFC62828),
       _ => const Color(0xFF6E6E73), // stopped/unknown 中性灰占位
     };
   }
@@ -107,9 +234,12 @@ abstract final class GcmColors {
       'starting' ||
       'stopping' ||
       'deleting' ||
-      'restarting' => dark ? _stateTransitionDark : stateTransition,
-      'failed' || 'error' => stateFailed(context),
-      _ => stateStopped(context),
+      'restarting' ||
+      'pending' ||
+      'warning' ||
+      'degraded' => dark ? _stateTransitionDark : stateTransition,
+      'failed' || 'error' || 'dead' => stateFailed(context),
+      'paused' || 'created' || 'exited' || _ => stateStopped(context),
     };
   }
 }

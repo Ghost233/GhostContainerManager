@@ -40,6 +40,7 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
   late Future<Map<String, String>> _directories;
   String? _selectedPath;
   bool _legacy = false;
+  bool _wide = false;
 
   @override
   void initState() {
@@ -84,8 +85,13 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
   @override
   Widget build(BuildContext context) => CallbackShortcuts(
     bindings: {
-      const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
-          _returnToSearch,
+      const SingleActivator(LogicalKeyboardKey.keyF, meta: true): () {
+        if (_wide) {
+          _searchFocus.requestFocus();
+        } else {
+          _returnToSearch();
+        }
+      },
       if (_selectedPath != null || _legacy)
         const SingleActivator(LogicalKeyboardKey.escape): _returnToSearch,
     },
@@ -121,6 +127,7 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
     AsyncSnapshot<Map<String, String>> snapshot,
     double width,
   ) {
+    _wide = width >= 690;
     final paths = snapshot.data ?? const <String, String>{};
     final selected = _selectedPath;
     final status = paths[selected];
@@ -133,14 +140,15 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
             service: widget.service,
             kubernetes: widget.kubernetes,
             layout: widget.layout,
+            showBack: !_wide,
             onBack: _returnToSearch,
             onRefresh: _refresh,
             onPreview: () => _openPreview(selected),
             revision: _directories,
           );
-    if (width < 690 && detail != null) return detail;
+    if (!_wide && detail != null) return detail;
     final list = _buildList(context, snapshot);
-    if (width < 690) return list;
+    if (!_wide) return list;
     final listWidth = widget.layout
         .listWidth(_layoutPage)
         .clamp(280.0, width - 320.0);
@@ -354,6 +362,7 @@ class _DirectoryDetail extends StatefulWidget {
     required this.status,
     required this.service,
     required this.layout,
+    required this.showBack,
     required this.onBack,
     required this.onPreview,
     required this.onRefresh,
@@ -365,6 +374,7 @@ class _DirectoryDetail extends StatefulWidget {
   final KubernetesService? kubernetes;
   final ProjectService service;
   final DesktopLayout layout;
+  final bool showBack;
   final VoidCallback onBack, onPreview, onRefresh;
   final Future<Map<String, String>> revision;
 
@@ -391,61 +401,66 @@ class _DirectoryDetailState extends State<_DirectoryDetail> {
   });
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Padding(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: TextButton.icon(
-                      autofocus: true,
-                      onPressed: widget.onBack,
-                      icon: const Icon(Icons.chevron_left),
-                      label: const Text('返回列表'),
+  Widget build(BuildContext context) => Focus(
+    autofocus: widget.showBack,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  if (widget.showBack)
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          onPressed: widget.onBack,
+                          icon: const Icon(Icons.chevron_left),
+                          label: const Text('返回列表'),
+                        ),
+                      ),
+                    )
+                  else
+                    const Spacer(),
+                  IconButton(
+                    tooltip: '刷新目录详情',
+                    onPressed: widget.onRefresh,
+                    icon: const Icon(Icons.refresh),
+                  ),
+                ],
+              ),
+              Text(
+                _directoryName(widget.path),
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              Tooltip(
+                message: widget.path,
+                child: CopyValue(value: widget.path),
+              ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  for (final section in _DirectorySection.values)
+                    ChoiceChip(
+                      label: Text(section.label),
+                      selected: _section == section,
+                      onSelected: (selected) {
+                        if (selected) _switchSection(section);
+                      },
                     ),
-                  ),
-                ),
-                IconButton(
-                  tooltip: '刷新目录详情',
-                  onPressed: widget.onRefresh,
-                  icon: const Icon(Icons.refresh),
-                ),
-              ],
-            ),
-            Text(
-              _directoryName(widget.path),
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-            Tooltip(
-              message: widget.path,
-              child: CopyValue(value: widget.path),
-            ),
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              children: [
-                for (final section in _DirectorySection.values)
-                  ChoiceChip(
-                    label: Text(section.label),
-                    selected: _section == section,
-                    onSelected: (selected) {
-                      if (selected) _switchSection(section);
-                    },
-                  ),
-              ],
-            ),
-          ],
+                ],
+              ),
+            ],
+          ),
         ),
-      ),
-      Expanded(child: _buildSection()),
-    ],
+        Expanded(child: _buildSection()),
+      ],
+    ),
   );
 
   Widget _buildSection() {
@@ -587,9 +602,11 @@ class _DirectoryDetailState extends State<_DirectoryDetail> {
             ),
           for (final record in imageRecords)
             ListTile(
-              title: Text('${record['reference'] ?? record['id'] ?? '镜像'}'),
+              title: Text(
+                '${record['reference'] ?? record['imageId'] ?? record['id'] ?? '镜像'}',
+              ),
               subtitle: Text(
-                '${record['time'] ?? ''} · ${record['status'] ?? ''}',
+                '${record['time'] ?? ''} · ${record['result'] ?? record['status'] ?? ''}',
               ),
             ),
         ],

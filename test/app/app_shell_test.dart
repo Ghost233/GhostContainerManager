@@ -14,6 +14,7 @@ import 'package:ghost_container_manager/features/kubernetes/kubernetes_inventory
 import 'package:ghost_container_manager/features/settings/settings_page.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
+import 'package:ghost_container_manager/ui/components.dart';
 
 import '../support/kubernetes_fixture.dart';
 
@@ -251,7 +252,11 @@ void main() {
     addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
     await tester.pumpAndSettle();
     expect(Theme.of(tester.element(list)).brightness, Brightness.dark);
-    expect(Theme.of(tester.element(list)).colorScheme.primary, isNot(primary));
+    expect(Theme.of(tester.element(list)).colorScheme.primary, primary);
+    expect(
+      Theme.of(tester.element(list)).scaffoldBackgroundColor,
+      isNot(const Color(0xFFFFFFFF)),
+    );
     await messenger.handlePlatformMessage(
       channel.name,
       channel.codec.encodeMethodCall(
@@ -265,13 +270,13 @@ void main() {
       Theme.of(tester.element(list)).colorScheme.primary,
       isNot(darkPrimary),
     );
-    await tester.tap(find.byTooltip('窗口布局'));
+    await tester.tap(find.byTooltip('折叠侧栏'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('恢复默认布局'));
+    expect(tester.getSize(navigation).width, 56);
+    await tester.tap(find.byTooltip('展开侧栏'));
     await tester.pumpAndSettle();
-    expect(tester.getSize(navigation).width, 192);
-    expect(tester.getSize(list).width, 340);
-    expect(find.text('stopped-fixture'), findsNothing);
+    expect(tester.getSize(navigation).width, greaterThan(160));
+    expect(find.text('stopped-fixture'), findsOneWidget);
   });
 
   testWidgets('640 pt 双倍文字下逐级进入详情并返回键盘搜索', (tester) async {
@@ -319,7 +324,7 @@ void main() {
       FakeContainerBridge(),
       kubernetesService: fixture.service,
     );
-    await tester.tap(find.text('Kubernetes'));
+    await tester.tap(find.widgetWithText(ListTile, 'Kubernetes'));
     await tester.pumpAndSettle();
     expect(tester.getSemantics(find.byTooltip('刷新')).label, contains('刷新'));
     expect(tester.getSemantics(find.byTooltip('联测组')).label, contains('联测组'));
@@ -335,7 +340,7 @@ void main() {
       FakeContainerBridge(),
       kubernetesService: fixture.service,
     );
-    await tester.tap(find.text('Kubernetes'));
+    await tester.tap(find.widgetWithText(ListTile, 'Kubernetes'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'workspace');
     await tester.pumpAndSettle();
@@ -357,7 +362,7 @@ void main() {
     final service = _WorkspaceKubernetesService(KubernetesFixture());
     service.deployment.complete();
     await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
-    await tester.tap(find.text('Kubernetes'));
+    await tester.tap(find.widgetWithText(ListTile, 'Kubernetes'));
     await tester.pumpAndSettle();
     await _openAllKubernetesResources(tester);
     await tester.pumpAndSettle();
@@ -394,7 +399,8 @@ void main() {
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       final service = _WorkspaceKubernetesService(KubernetesFixture());
       await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
-      await tester.tap(find.text('Kubernetes'));
+      await tester.ensureVisible(find.widgetWithText(ListTile, 'Kubernetes'));
+      await tester.tap(find.widgetWithText(ListTile, 'Kubernetes'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilledButton, '启动工作区服务'));
       await tester.pumpAndSettle();
@@ -481,7 +487,8 @@ void main() {
           ],
         };
       await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
-      await tester.tap(find.text('Kubernetes'));
+      await tester.ensureVisible(find.widgetWithText(ListTile, 'Kubernetes'));
+      await tester.tap(find.widgetWithText(ListTile, 'Kubernetes'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilledButton, '启动工作区服务'));
       await tester.pumpAndSettle();
@@ -521,7 +528,7 @@ void main() {
         hint: '请刷新命名空间列表。',
       );
     await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
-    await tester.tap(find.text('Kubernetes'));
+    await tester.tap(find.widgetWithText(ListTile, 'Kubernetes'));
     await tester.pumpAndSettle();
     final open = find.widgetWithText(FilledButton, '启动工作区服务');
     await tester.tap(open);
@@ -580,7 +587,8 @@ void main() {
         kubernetesService: fixture.service,
       );
       expect(fixture.closes, 0);
-      await tester.tap(find.text('Kubernetes'));
+      await tester.ensureVisible(find.widgetWithText(ListTile, 'Kubernetes'));
+      await tester.tap(find.widgetWithText(ListTile, 'Kubernetes'));
       await tester.pumpAndSettle();
       expect(
         find.text('fixture-local · https://127.0.0.1:16443'),
@@ -640,7 +648,8 @@ void main() {
         FakeContainerBridge()..statusResult = _stopped(),
         kubernetesService: fixture.service,
       );
-      await tester.tap(find.text('Kubernetes'));
+      await tester.ensureVisible(find.widgetWithText(ListTile, 'Kubernetes'));
+      await tester.tap(find.widgetWithText(ListTile, 'Kubernetes'));
       await tester.pumpAndSettle();
       expect(find.text('Docker 端点不可达，请检查 context 或引擎状态'), findsNothing);
       final inventory = find
@@ -681,7 +690,8 @@ void main() {
           FakeContainerBridge(),
           kubernetesService: KubernetesFixture().service,
         );
-        await tester.tap(find.text('Kubernetes'));
+        await tester.ensureVisible(find.widgetWithText(ListTile, 'Kubernetes'));
+        await tester.tap(find.widgetWithText(ListTile, 'Kubernetes'));
         await tester.pumpAndSettle();
         final search = find.widgetWithText(TextField, '搜索名称或命名空间');
         final editable = tester.widget<EditableText>(
@@ -746,7 +756,7 @@ void main() {
       FakeContainerBridge(),
       kubernetesService: fixture.service,
     );
-    await tester.tap(find.text('Kubernetes'));
+    await tester.tap(find.widgetWithText(ListTile, 'Kubernetes'));
     await tester.pumpAndSettle();
     final search = find.widgetWithText(TextField, '搜索名称或命名空间');
     await tester.enterText(search, 'web-pod');
@@ -772,7 +782,7 @@ void main() {
       ),
     );
     await _pumpApp(tester, FakeContainerBridge(), kubernetesService: service);
-    await tester.tap(find.text('Kubernetes'));
+    await tester.tap(find.widgetWithText(ListTile, 'Kubernetes'));
     await tester.pumpAndSettle();
     expect(find.textContaining('远程或无法核实为本机'), findsOneWidget);
     expect(find.text('命名空间'), findsNothing);
@@ -795,7 +805,7 @@ void main() {
         reason: '侧栏缺 $label',
       );
     }
-    expect(find.text('Kubernetes'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, 'Kubernetes'), findsOneWidget);
     expect(kSidebarItems.length, 11);
     expect(find.text('暂无容器'), findsOneWidget); // 容器页空态（#17）
     expect(find.text('Docker 端点不可达，请检查 context 或引擎状态'), findsNothing);
@@ -933,43 +943,33 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('主内容 180ms easeInOut 渐隐渐现，侧栏高亮即时更新', (tester) async {
+  testWidgets('主内容使用惰性 IndexedStack 保活，侧栏高亮即时更新', (tester) async {
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     await _pumpApp(tester, FakeContainerBridge());
-    final switcherFinder = find.byType(AnimatedSwitcher);
-    expect(switcherFinder, findsOneWidget);
-    final switcher = tester.widget<AnimatedSwitcher>(switcherFinder);
-    expect(switcher.duration, const Duration(milliseconds: 180));
-    expect(switcher.switchInCurve, Curves.easeInOut);
-    expect(switcher.switchOutCurve, Curves.easeInOut);
+    expect(find.byType(IndexedStack), findsOneWidget);
+    expect(find.byType(ContainersPage), findsOneWidget);
+    expect(find.byType(ImagesPage), findsNothing);
 
-    await tester.tap(find.text('镜像'));
+    await tester.tap(find.widgetWithText(ListTile, '镜像'));
     await tester.pump();
     final imagesTile = tester.widget<ListTile>(
       find.ancestor(of: find.text('镜像'), matching: find.byType(ListTile)),
     );
     expect(imagesTile.selected, isTrue);
-
-    await tester.pump(const Duration(milliseconds: 90));
-    expect(find.byType(ContainersPage), findsOneWidget);
     expect(find.byType(ImagesPage), findsOneWidget);
-
-    await tester.pump(const Duration(milliseconds: 100));
-    await tester.pump();
-    expect(find.byType(ContainersPage), findsNothing);
-    expect(find.byType(ImagesPage), findsOneWidget);
+    expect(find.byType(ContainersPage, skipOffstage: false), findsOneWidget);
   });
 
   testWidgets('侧栏按四组保留原有入口', (tester) async {
     await _pumpApp(tester, FakeContainerBridge());
 
-    expect(find.text('工作区'), findsOneWidget);
-    expect(find.text('Docker'), findsOneWidget);
-    expect(find.text('Kubernetes 工作区'), findsOneWidget);
-    expect(find.text('系统'), findsOneWidget);
+    expect(find.widgetWithText(SidebarSection, '工作区'), findsOneWidget);
+    expect(find.widgetWithText(SidebarSection, 'Docker'), findsOneWidget);
+    expect(find.widgetWithText(SidebarSection, 'Kubernetes'), findsOneWidget);
+    expect(find.widgetWithText(SidebarSection, '系统'), findsOneWidget);
   });
 }
 

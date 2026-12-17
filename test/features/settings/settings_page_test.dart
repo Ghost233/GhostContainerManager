@@ -366,6 +366,8 @@ void main() {
     failStartPage = true;
     await tester.tap(picker);
     await tester.pumpAndSettle();
+    await tester.drag(find.byType(Scrollable).last, const Offset(0, -300));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('设置').last);
     await tester.pumpAndSettle();
     expect(tester.widget<DropdownButton<String>>(picker).value, '镜像');
@@ -374,6 +376,8 @@ void main() {
     failStartPage = false;
     readBackDefault = true;
     await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(Scrollable).last, const Offset(0, -300));
     await tester.pumpAndSettle();
     await tester.tap(find.text('设置').last);
     await tester.pumpAndSettle();

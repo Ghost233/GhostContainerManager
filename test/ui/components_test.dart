@@ -149,13 +149,24 @@ void main() {
   });
 
   group('MaskedValue', () {
-    testWidgets('默认打码，切换显示明文', (tester) async {
+    testWidgets('默认打码，切换显示明文并可复制', (tester) async {
+      String? clipboard;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              clipboard = (call.arguments as Map)['text'] as String?;
+            }
+            return null;
+          });
       await tester.pumpWidget(_wrap(const MaskedValue(value: 'secret-token')));
       expect(find.text('secret-token'), findsNothing);
       expect(find.textContaining('⦿'), findsOneWidget);
-      await tester.tap(find.byKey(const Key('masked-toggle-secret-token')));
+      await tester.tap(find.byKey(const Key('masked-toggle')));
       await tester.pump();
       expect(find.text('secret-token'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('masked-copy')));
+      await tester.pump();
+      expect(clipboard, 'secret-token');
     });
   });
 

@@ -44,4 +44,8 @@ class AppDelegate: FlutterAppDelegate {
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
     return true
   }
+
+  @IBAction func openSettings(_ sender: Any?) {
+    (mainFlutterWindow as? MainFlutterWindow)?.openSettings()
+  }
 }
