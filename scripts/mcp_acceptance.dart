@@ -9,14 +9,14 @@
 /// Subcommands:
 ///   smoke        initialize handshake on both channels; asserts
 ///                serverInfo.version != "0.0.0" and non-empty, protocolVersion
-///                present, tools/list == {gcm_help, gcm_call} exactly.
+///                present, tools/list == {gcm_help, gcm_query, gcm_call} exactly.
 ///   chain        gcm_call system_status -> project_list -> image_list on both
 ///                channels; prints real-data summaries.
 ///   concurrency  5 concurrent system_status calls per channel; asserts all
 ///                five results are identical.
 ///   pagination   walks image_list/container_list with a small limit; asserts
 ///                the walk is complete, stably ordered, non-overlapping and
-///                totals match; cross-checks totals against `container` CLI.
+///                totals match; cross-checks totals against `docker` CLI.
 ///   help-modes   exercises gcm_help default / domain / tool modes and prints
 ///                the outcome of each (evidence for docs).
 ///
@@ -124,7 +124,8 @@ Future<void> _smoke(Channel channel, String label, Check check) async {
   check(
     label,
     'tools/list',
-    tools.length == 2 && tools.containsAll(<String>{'gcm_help', 'gcm_call'}),
+    tools.length == 3 &&
+        tools.containsAll(<String>{'gcm_help', 'gcm_query', 'gcm_call'}),
     'tools=$sorted',
   );
 }
@@ -302,11 +303,10 @@ Future<void> _pagination(Channel channel, String label, Check check) async {
         .toSet();
     final missingImages = cliImageSet.difference(mcpImages);
     final extraImages = mcpImages.difference(cliImageSet);
-    final unexplainedExtra = extraImages;
     check(
       label,
       'cli-cross-check.images',
-      missingImages.isEmpty && unexplainedExtra.isEmpty,
+      missingImages.isEmpty && extraImages.isEmpty,
       'mcp=${mcpImages.length} cli=${cliImageSet.length} '
           'missingInMcp=${missingImages.length} '
           'extraInMcp=${extraImages.length}'
@@ -326,7 +326,7 @@ Future<void> _pagination(Channel channel, String label, Check check) async {
       label,
       'cli-cross-check',
       false,
-      'container CLI failed: ${cliImages.stderr} ${cliContainers.stderr}',
+      'docker CLI failed: ${cliImages.stderr} ${cliContainers.stderr}',
     );
   }
 }
@@ -379,10 +379,11 @@ Future<void> _helpModes(Channel channel, String label, Check check) async {
     'tool': 'container_create',
   });
   final toolStructured = toolResult['structuredContent'];
+  final toolDetail = toolStructured is Map ? toolStructured['tool'] : null;
   final toolOk =
       toolResult['isError'] != true &&
-      toolStructured is Map &&
-      toolStructured['name'] == 'container_create';
+      toolDetail is Map &&
+      toolDetail['name'] == 'container_create';
   check(
     label,
     'help.tool-mode',

@@ -5,7 +5,7 @@
 # Streamable HTTP 通道与 stdio 通道各做一次真实 initialize 握手，断言：
 #   - serverInfo.version 非空且 != "0.0.0"
 #   - 协议版本声明存在
-#   - tools/list 恰好为 {gcm_help, gcm_call}
+#   - tools/list 恰好为 {gcm_help, gcm_query, gcm_call}
 # 输出 ACCEPT/RESULT 结构化行；退出码 0=通过，1=失败，2=用法/环境错误。
 #
 # 用法：

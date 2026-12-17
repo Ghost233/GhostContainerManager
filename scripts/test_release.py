@@ -15,6 +15,41 @@ SOURCE = Path(__file__).resolve().parent
 REAL_GIT = shutil.which("git")
 
 
+def _resolve_flutter_sdk():
+    for env_var in ("GCM_FLUTTER_SDK", "FLUTTER_ROOT"):
+        value = os.environ.get(env_var)
+        if value:
+            return Path(value)
+    flutter_bin = os.environ.get("FLUTTER_BIN") or shutil.which("flutter")
+    if flutter_bin:
+        resolved = shutil.which(flutter_bin) or flutter_bin
+        path = Path(resolved).resolve()
+        if path.is_file():
+            return path.parent.parent
+    return Path.home() / "flutter"
+
+
+def _find_universal_macho_fixture():
+    sdk = _resolve_flutter_sdk()
+    for variant in ("darwin-x64-release", "darwin-x64", "darwin-x64-profile"):
+        candidate = (
+            sdk / "bin/cache/artifacts/engine" / variant
+            / "FlutterMacOS.xcframework/macos-arm64_x86_64"
+            / "FlutterMacOS.framework/Versions/A/FlutterMacOS"
+        )
+        if candidate.is_file():
+            return candidate
+    for system_bin in (Path("/usr/bin/true"), Path("/bin/ls")):
+        if system_bin.is_file():
+            arches = subprocess.run(
+                ["/usr/bin/lipo", "-archs", str(system_bin)],
+                capture_output=True, text=True,
+            ).stdout.split()
+            if len(arches) > 1:
+                return system_bin
+    return None
+
+
 class ReleaseTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="ghostcontainermanager-release-test-")
@@ -198,13 +233,12 @@ print('unexpected gh operation',file=sys.stderr);sys.exit(2)
     @unittest.skipUnless(os.uname().sysname == "Darwin", "macOS package validation")
     def test_prebuilt_universal_app_is_rejected_before_packaging(self):
         shutil.copy2(SOURCE / "build-release.sh", self.repo / "scripts/build-release.sh")
-        sdk = Path(os.environ.get("GCM_FLUTTER_SDK", "/Users/ghost233/flutter"))
-        universal = sdk / "bin/cache/artifacts/engine/darwin-x64-release/FlutterMacOS.xcframework/macos-arm64_x86_64/FlutterMacOS.framework/Versions/A/FlutterMacOS"
-        self.assertTrue(universal.is_file(), "fixed SDK native fixture missing")
+        universal = _find_universal_macho_fixture()
+        self.assertIsNotNone(universal, "universal Mach-O fixture missing")
         app = self.root / "Ghost Container Manager.app"
         (app / "Contents/MacOS").mkdir(parents=True)
-        # Reuse the SDK's existing universal binary; compile no Intel artifact.
-        shutil.copy2(universal, app / "Contents/MacOS/Ghost Container Manager")
+        # Reuse an existing universal binary; compile no Intel artifact.
+        shutil.copyfile(universal, app / "Contents/MacOS/Ghost Container Manager")
         with (app / "Contents/Info.plist").open("wb") as file:
             plistlib.dump({"CFBundleIdentifier": "com.ghost233.ghostcontainermanager",
                           "CFBundleShortVersionString": "0.1.3"}, file)
