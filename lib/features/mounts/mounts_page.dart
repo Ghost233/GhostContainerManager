@@ -33,24 +33,34 @@ class MountsController extends ChangeNotifier {
   bool _disposed = false;
   bool loading = false;
   GcmException? lastError;
+  GcmException? protectionError;
 
   Future<void> refresh() async {
     if (loading) return;
     loading = true;
     lastError = null;
+    protectionError = null;
     notifyListeners();
     try {
       mounts = await _service.listMounts();
       volumes = await _service.listVolumes(mounts);
-      protections = await readProtection?.call('volume') ?? const {};
+      try {
+        protections = await readProtection?.call('volume') ?? const {};
+      } on GcmException catch (error) {
+        protectionError = error;
+      } catch (error) {
+        protectionError = GcmException(
+          GcmErrorCode.internal,
+          '无法读取卷保护状态',
+          cause: error,
+        );
+      }
     } on GcmException catch (error) {
       lastError = error;
       volumes = const [];
-      protections = const {};
     } catch (error) {
       lastError = GcmException(GcmErrorCode.internal, '未预期的错误', cause: error);
       volumes = const [];
-      protections = const {};
     } finally {
       loading = false;
       if (!_disposed) notifyListeners();
@@ -143,6 +153,8 @@ class _MountsPageState extends State<MountsPage> {
           onRefresh: _mounts.refresh,
         ),
         if (_mounts.lastError case final error?)
+          SectionErrorBanner(error: error, onRetry: _mounts.refresh)
+        else if (_mounts.protectionError case final error?)
           SectionErrorBanner(error: error, onRetry: _mounts.refresh),
         Expanded(
           child: switch ((

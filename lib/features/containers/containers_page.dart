@@ -21,6 +21,7 @@ import '../../ui/components.dart';
 import '../../ui/desktop_layout.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart';
+import '../resource_browser.dart';
 import '../system/readiness_controller.dart';
 import 'container_detail.dart';
 import 'container_dialogs.dart';
@@ -37,6 +38,7 @@ class ContainersPage extends StatefulWidget {
     this.onOpenKubernetes,
     this.onOpenCompose,
     this.onOpenProtection,
+    this.managePolling = false,
   });
 
   final ContainerService service;
@@ -46,6 +48,7 @@ class ContainersPage extends StatefulWidget {
   final VoidCallback? onOpenKubernetes;
   final VoidCallback? onOpenCompose;
   final ValueChanged<String>? onOpenProtection;
+  final bool managePolling;
 
   /// 「打开引导检查」次按钮（跳到运行时页），与占位页语义一致。
   final VoidCallback onOpenRuntime;
@@ -103,10 +106,12 @@ class _ContainersPageState extends State<ContainersPage> {
       _activities = widget.service.currentActivities;
       _activitySub = widget.service.activityChanges.listen(_onActivities);
       _sub = widget.service.snapshots.listen(_onSnapshot);
-      widget.service.startPolling(
-        foreground: true,
-        onError: _showInventoryError,
-      );
+      if (widget.managePolling) {
+        widget.service.startPolling(
+          foreground: true,
+          onError: _showInventoryError,
+        );
+      }
       _refresh();
     } else if (!_ready && _sub != null) {
       _teardown();
@@ -120,7 +125,9 @@ class _ContainersPageState extends State<ContainersPage> {
     _activitySub?.cancel();
     _activitySub = null;
     _activities = const {};
-    widget.service.stopPolling();
+    if (widget.managePolling) {
+      widget.service.stopPolling();
+    }
   }
 
   void _onActivities(Map<String, ContainerActivity> activities) {
@@ -177,32 +184,30 @@ class _ContainersPageState extends State<ContainersPage> {
   }
 
   Future<void> _createContainer() async {
+    String? createdId;
     final draft = await showContainerCreateDialog(
       context,
       loadLocalImages: widget.service.listLocalImages,
+      onSubmit: (draft) async {
+        createdId = await widget.service.create(
+          id: draft.id,
+          image: draft.image,
+          command: draft.command,
+          env: draft.env,
+          ports: draft.ports,
+          network: draft.network,
+          mounts: draft.mounts,
+          labels: draft.labels,
+          start: draft.start,
+        );
+      },
     );
-    if (draft == null || !mounted) return;
-    try {
-      final id = await widget.service.create(
-        id: draft.id,
-        image: draft.image,
-        command: draft.command,
-        env: draft.env,
-        ports: draft.ports,
-        network: draft.network,
-        mounts: draft.mounts,
-        labels: draft.labels,
-        start: draft.start,
-      );
-      if (!mounted || draft.start) return;
-      for (final row in widget.service.currentContainers) {
-        if (row.id == id) {
-          setState(() => _createdIdentity = _identity(row));
-          break;
-        }
+    if (draft == null || !mounted || draft.start || createdId == null) return;
+    for (final row in widget.service.currentContainers) {
+      if (row.id == createdId) {
+        setState(() => _createdIdentity = _identity(row));
+        break;
       }
-    } catch (error) {
-      _showActionError(error);
     }
   }
 
@@ -392,7 +397,7 @@ class _ContainersPageState extends State<ContainersPage> {
       listenable: _layout,
       builder: (context, _) => LayoutBuilder(
         builder: (context, constraints) {
-          final narrow = constraints.maxWidth < 690;
+          final narrow = constraints.maxWidth < kWideDetailBreakpoint;
           final selected = _selected;
           final list = Column(
             key: const Key('containers-list-pane'),
@@ -405,12 +410,14 @@ class _ContainersPageState extends State<ContainersPage> {
           final detail = selected == null
               ? const _DetailEmptyState()
               : ContainerDetailView(
-                  key: ValueKey((_identity(selected), _detailRequest)),
+                  key: ValueKey(_identity(selected)),
                   service: widget.service,
                   containerId: selected.id,
                   dockerId: selected.dockerId,
                   snapshot: selected,
                   initialTab: _detailTab,
+                  tabRequest: _detailRequest,
+                  showBack: narrow,
                   registeredDirectory: _owners[selected.dockerId],
                   ownershipUnknown: _ownershipError,
                   onOpenKubernetes: widget.onOpenKubernetes,
@@ -670,7 +677,10 @@ class _ContainersPageState extends State<ContainersPage> {
               ? (_query.isEmpty
                     ? _EmptyState(onCreate: _createContainer)
                     : const Center(child: Text('没有匹配的容器')))
-              : ListView(children: entries),
+              : ListView.builder(
+                  itemCount: entries.length,
+                  itemBuilder: (context, index) => entries[index],
+                ),
         ),
       ],
     );

@@ -464,7 +464,9 @@ void main() {
 
     expect(find.text('未检测到 compose 插件'), findsOneWidget);
     expect(
-      find.textContaining('/usr/local/libexec/container-plugins/'),
+      find.textContaining(
+        'brew install docker-compose && docker compose version',
+      ),
       findsOneWidget,
     );
     expect(find.text('重新检测'), findsOneWidget);

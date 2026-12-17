@@ -9,6 +9,7 @@ library;
 // ignore_for_file: prefer_initializing_formals
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -17,6 +18,7 @@ import '../../services/compose_project_input.dart';
 import '../../services/compose_service.dart';
 import '../../services/errors.dart';
 import '../../services/project_cleanup.dart';
+import '../resource_browser.dart';
 import '../system/readiness_controller.dart';
 import '../projects/directory_cleanup_preview_dialog.dart';
 import '../../app/placeholders.dart';
@@ -160,18 +162,29 @@ class _ComposePageState extends State<ComposePage> {
   int _detailRequest = 0;
   bool _detailLoading = false;
   String? _detailText;
+  bool _ready = false;
 
   @override
   void initState() {
     super.initState();
     _compose = ComposeController(service: widget.service);
-    if (widget.controller.readiness?.ready ?? false) {
+    widget.controller.addListener(_syncWithReadiness);
+    _syncWithReadiness();
+  }
+
+  void _syncWithReadiness() {
+    final ready = widget.controller.readiness?.ready ?? false;
+    if (ready == _ready) return;
+    _ready = ready;
+    if (ready) {
       unawaited(_compose.refresh());
     }
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    widget.controller.removeListener(_syncWithReadiness);
     _compose.dispose();
     _fileController.dispose();
     _projectController.dispose();
@@ -205,12 +218,22 @@ class _ComposePageState extends State<ComposePage> {
               subtitle: '标准 Docker Compose· 项目按容器 label 聚合',
               loading: _compose.loading,
               onRefresh: () {
+                final selected = _compose.projects
+                    .where((p) => p.identity == _selectedProject)
+                    .firstOrNull;
+                final shouldReload =
+                    selected != null && _detailTab >= 2 && !_detailLoading;
                 setState(() {
                   _detailRequest++;
-                  _detailText = null;
-                  _detailLoading = false;
+                  if (!shouldReload) {
+                    _detailText = null;
+                    _detailLoading = false;
+                  }
                 });
                 unawaited(_compose.refresh());
+                if (shouldReload) {
+                  unawaited(_loadDetail(selected, _detailTab));
+                }
               },
             ),
             if (_compose.lastError case final error?)
@@ -226,12 +249,13 @@ class _ComposePageState extends State<ComposePage> {
   }
 
   Widget _buildBrowser(BuildContext context) {
-    final query = _searchController.text.toLowerCase();
+    final query = _searchController.text.trim().toLowerCase();
     final projects = _compose.projects
         .where(
-          (p) => '${p.name} ${p.workingDirectory ?? ""} ${p.configFiles ?? ""}'
-              .toLowerCase()
-              .contains(query),
+          (p) =>
+              '${p.name} ${p.managedDirectory ?? ""} ${p.workingDirectory ?? ""} ${p.configFiles ?? ""}'
+                  .toLowerCase()
+                  .contains(query),
         )
         .toList();
     final selected = _compose.projects
@@ -245,13 +269,14 @@ class _ComposePageState extends State<ComposePage> {
           focusNode: _searchFocus,
           decoration: const InputDecoration(labelText: '搜索 Compose 项目'),
           onChanged: (value) => setState(() {
+            final trimmed = value.trim().toLowerCase();
             if (_selectedProject != null &&
                 !_compose.projects.any(
                   (p) =>
                       p.identity == _selectedProject &&
-                      '${p.name} ${p.workingDirectory ?? ""} ${p.configFiles ?? ""}'
+                      '${p.name} ${p.managedDirectory ?? ""} ${p.workingDirectory ?? ""} ${p.configFiles ?? ""}'
                           .toLowerCase()
-                          .contains(value.toLowerCase()),
+                          .contains(trimmed),
                 )) {
               _selectedProject = null;
               _detailRequest++;
@@ -262,7 +287,11 @@ class _ComposePageState extends State<ComposePage> {
           },
         ),
         if (_compose.lastError == null && !_compose.loading)
-          _ProjectList(projects: projects, onSelect: _selectProject),
+          _ProjectList(
+            projects: projects,
+            selectedIdentity: _selectedProject,
+            onSelect: _selectProject,
+          ),
         const SizedBox(height: 16),
         _buildRunCard(context),
         if (_compose.lastRun case final run?) _OutputCard(result: run),
@@ -285,10 +314,11 @@ class _ComposePageState extends State<ComposePage> {
           listenable: _layout,
           builder: (context, _) => LayoutBuilder(
             builder: (context, constraints) {
+              final narrow = constraints.maxWidth < kWideDetailBreakpoint;
               final detail = selected == null
                   ? const Center(child: Text('选择 Compose 项目以查看详情'))
-                  : _buildDetails(context, selected);
-              if (constraints.maxWidth < 690) {
+                  : _buildDetails(context, selected, showBack: narrow);
+              if (narrow) {
                 return selected == null || _showList ? list : detail;
               }
               final width = _layout
@@ -335,18 +365,23 @@ class _ComposePageState extends State<ComposePage> {
     });
   }
 
-  Widget _buildDetails(BuildContext context, ComposeBrowseProject project) {
+  Widget _buildDetails(
+    BuildContext context,
+    ComposeBrowseProject project, {
+    required bool showBack,
+  }) {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            onPressed: _backToList,
-            icon: const Icon(Icons.arrow_back),
-            label: const Text('返回列表'),
+        if (showBack)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: _backToList,
+              icon: const Icon(Icons.arrow_back),
+              label: const Text('返回列表'),
+            ),
           ),
-        ),
         Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -451,10 +486,7 @@ class _ComposePageState extends State<ComposePage> {
     try {
       if (tab == 3) {
         final config = await widget.service.effectiveConfig(source);
-        final services = config['services'];
-        text = services is Map
-            ? '配置中的服务：${services.keys.join(", ")}'
-            : '配置中没有可显示的服务。';
+        text = const JsonEncoder.withIndent('  ').convert(config);
       } else {
         final entries = <String>[];
         for (final service
@@ -586,8 +618,7 @@ class _PluginMissingBanner extends StatelessWidget {
   final VoidCallback onRetry;
 
   static const String installCommand =
-      'sudo mkdir -p /usr/local/libexec/container-plugins && '
-      'sudo cp container-compose /usr/local/libexec/container-plugins/';
+      'brew install docker-compose && docker compose version';
 
   @override
   Widget build(BuildContext context) {
@@ -631,7 +662,7 @@ class _PluginMissingBanner extends StatelessWidget {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    '注意：升级 container 会清空插件目录，升级后需重新安装。\n'
+                    '若使用独立 Docker CLI，可按上述命令安装 Compose 插件，或在运行时中启用 Docker Compose 支持。\n'
                     '探测结果：${status.detail}',
                     style: theme.textTheme.bodySmall,
                   ),
@@ -648,9 +679,14 @@ class _PluginMissingBanner extends StatelessWidget {
 }
 
 class _ProjectList extends StatelessWidget {
-  const _ProjectList({required this.projects, required this.onSelect});
+  const _ProjectList({
+    required this.projects,
+    required this.selectedIdentity,
+    required this.onSelect,
+  });
 
   final List<ComposeBrowseProject> projects;
+  final String? selectedIdentity;
   final ValueChanged<ComposeBrowseProject> onSelect;
 
   @override
@@ -674,7 +710,21 @@ class _ProjectList extends StatelessWidget {
             child: InkWell(
               key: ValueKey(project.identity),
               onTap: () => onSelect(project),
-              child: _ProjectCard(project: project, peers: projects),
+              child: DecoratedBox(
+                decoration: project.identity == selectedIdentity
+                    ? BoxDecoration(
+                        color: GcmColors.selectedRowSurface(context),
+                        border: Border(
+                          left: BorderSide(
+                            color: theme.colorScheme.primary,
+                            width: 3,
+                          ),
+                        ),
+                        borderRadius: BorderRadius.circular(8),
+                      )
+                    : const BoxDecoration(),
+                child: _ProjectCard(project: project, peers: projects),
+              ),
             ),
           ),
       ],

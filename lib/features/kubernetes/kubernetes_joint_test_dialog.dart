@@ -62,7 +62,10 @@ class _KubernetesJointTestDialogState extends State<KubernetesJointTestDialog> {
     try {
       final groups = await widget.service.listJointTestGroups();
       if (!mounted) return;
-      final name = _selected ?? groups.firstOrNull;
+      final name = groups.contains(_selected) ? _selected : groups.firstOrNull;
+      if (name != _selected) {
+        _status = null;
+      }
       setState(() {
         _groups = groups;
         _selected = name;
@@ -129,7 +132,7 @@ class _KubernetesJointTestDialogState extends State<KubernetesJointTestDialog> {
             if (groups != null && groups.isNotEmpty)
               DropdownButton<String>(
                 isExpanded: true,
-                value: _selected,
+                value: groups.contains(_selected) ? _selected : null,
                 items: [
                   for (final name in groups)
                     DropdownMenuItem(

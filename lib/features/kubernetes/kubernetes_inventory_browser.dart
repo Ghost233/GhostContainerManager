@@ -7,6 +7,7 @@ import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/desktop_layout.dart';
 import '../../ui/text.dart';
+import '../resource_browser.dart';
 import 'kubernetes_inventory_container.dart';
 
 enum _ResourceView { tree, services, all, containers }
@@ -93,12 +94,14 @@ class _KubernetesInventoryBrowserState
   String _query = '';
   final Set<String> _disclosure = {};
   final Set<String> _collapsedSearchResults = {};
+  final _searchController = TextEditingController();
   final _searchFocus = FocusNode();
   Object? _selected;
   bool _showNamespaceDetails = false;
 
   @override
   void dispose() {
+    _searchController.dispose();
     _searchFocus.dispose();
     super.dispose();
   }
@@ -441,6 +444,7 @@ class _KubernetesInventoryBrowserState
               ],
               const SizedBox(height: 8),
               TextField(
+                controller: _searchController,
                 focusNode: _searchFocus,
                 onChanged: (value) {
                   final query = value.trim().toLowerCase();
@@ -450,11 +454,24 @@ class _KubernetesInventoryBrowserState
                     _collapsedSearchResults.clear();
                   });
                 },
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: '搜索名称或命名空间',
-                  prefixIcon: Icon(Icons.search),
+                  prefixIcon: const Icon(Icons.search),
+                  suffixIcon: _query.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: '清空搜索',
+                          icon: const Icon(Icons.close, size: 16),
+                          onPressed: () {
+                            _searchController.clear();
+                            setState(() {
+                              _query = '';
+                              _collapsedSearchResults.clear();
+                            });
+                          },
+                        ),
                   isDense: true,
-                  border: OutlineInputBorder(),
+                  border: const OutlineInputBorder(),
                 ),
               ),
               const SizedBox(height: 8),
@@ -487,7 +504,7 @@ class _KubernetesInventoryBrowserState
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide =
-            constraints.maxWidth >= 700 &&
+            constraints.maxWidth >= kWideDetailBreakpoint &&
             MediaQuery.textScalerOf(context).scale(1) < 1.5;
         final detail = _ResourceDetails(
           row: selected,
@@ -704,8 +721,21 @@ String _status(KubernetesResource item) {
   ].join(' · ');
 }
 
+const _failedPodReasons = <String>{
+  'CrashLoopBackOff',
+  'ImagePullBackOff',
+  'ErrImagePull',
+  'ErrImageNeverPull',
+  'OOMKilled',
+  'CreateContainerConfigError',
+  'Evicted',
+};
+
 String _statusTone(KubernetesResource item) => switch (item) {
   KubernetesResource(phase: 'Failed') => 'failed',
+  KubernetesResource(reason: final reason?)
+      when _failedPodReasons.contains(reason) =>
+    'failed',
   KubernetesResource(terminating: true) => 'stopping',
   KubernetesResource(phase: 'Succeeded') => 'stopped',
   KubernetesResource(phase: 'Pending') => 'starting',
@@ -791,19 +821,20 @@ class _ResourceTile extends StatelessWidget {
             ),
           ],
         ),
-        trailing: expanded == null
+        trailing: expanded == null && problems == 0
             ? null
             : Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   _ProblemBadge(count: problems),
-                  IconButton(
-                    tooltip: '${expanded! ? '收起' : '展开'} ${resource.name}',
-                    onPressed: onToggle,
-                    icon: Icon(
-                      expanded! ? Icons.expand_more : Icons.chevron_right,
+                  if (expanded != null)
+                    IconButton(
+                      tooltip: '${expanded! ? '收起' : '展开'} ${resource.name}',
+                      onPressed: onToggle,
+                      icon: Icon(
+                        expanded! ? Icons.expand_more : Icons.chevron_right,
+                      ),
                     ),
-                  ),
                 ],
               ),
         onTap: onTap,

@@ -2,9 +2,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../services/resource_protection.dart';
+import '../ui/colors.dart';
 import '../ui/components.dart';
 import '../ui/desktop_layout.dart';
 import 'projects/directory_cleanup_preview_dialog.dart' show cleanupReasonLabel;
+
+/// Shared responsive breakpoint (px) switching between single-pane and
+/// side-by-side list + detail across all resource pages.
+const double kWideDetailBreakpoint = 720;
+
+const List<ResourceProtectionGroup> _groupOrder = [
+  ResourceProtectionGroup.inUse,
+  ResourceProtectionGroup.retained,
+  ResourceProtectionGroup.pending,
+  ResourceProtectionGroup.reclaimable,
+  ResourceProtectionGroup.builtin,
+];
 
 class ResourceRow {
   const ResourceRow({
@@ -48,7 +61,8 @@ class _ResourceBrowserState extends State<ResourceBrowser> {
   static const _ownershipUnknown = '\x01';
   final _search = TextEditingController();
   final _searchFocus = FocusNode();
-  final _collapsed = <String>{};
+  final _collapsed = <String>{ResourceProtectionGroup.builtin.name};
+  final _expandedOverrides = <String>{};
   String _query = '';
   String? _directory, _type, _selected;
   bool _raw = false;
@@ -101,8 +115,75 @@ class _ResourceBrowserState extends State<ResourceBrowser> {
         source.where((row) => row.protection.incomplete).length -
         visible.where((row) => row.protection.incomplete).length;
     final filtering = _query.isNotEmpty || _type != null || _directory != null;
-    final collapsed =
-        widget.layout?.resourceDisclosure(widget.page) ?? _collapsed;
+    final savedCollapsed = widget.layout?.resourceDisclosure(widget.page);
+    bool isGroupCollapsed(ResourceProtectionGroup group) {
+      if (savedCollapsed == null) return _collapsed.contains(group.name);
+      if (savedCollapsed.contains(group.name)) return true;
+      return group == ResourceProtectionGroup.builtin &&
+          savedCollapsed.isEmpty &&
+          !_expandedOverrides.contains(group.name);
+    }
+
+    void toggleGroup(ResourceProtectionGroup group) {
+      setState(() {
+        final currentlyCollapsed = isGroupCollapsed(group);
+        if (savedCollapsed == null) {
+          if (currentlyCollapsed) {
+            _collapsed.remove(group.name);
+          } else {
+            _collapsed.add(group.name);
+          }
+          return;
+        }
+        final next = <String>{
+          ...savedCollapsed,
+          if (group != ResourceProtectionGroup.builtin &&
+              savedCollapsed.isEmpty &&
+              !_expandedOverrides.contains(
+                ResourceProtectionGroup.builtin.name,
+              ))
+            ResourceProtectionGroup.builtin.name,
+        };
+        if (currentlyCollapsed) {
+          next.remove(group.name);
+          _expandedOverrides.add(group.name);
+        } else {
+          next.add(group.name);
+          _expandedOverrides.remove(group.name);
+        }
+        widget.layout!.setResourceDisclosure(widget.page, next);
+      });
+    }
+
+    final entries = <_BrowserListEntry>[];
+    if (_raw) {
+      for (final row in visible) {
+        entries.add(_ResourceItemEntry(row));
+      }
+    } else {
+      for (final group in _groupOrder) {
+        final rows = visible
+            .where((row) => row.protection.group == group)
+            .toList();
+        if (rows.isEmpty) continue;
+        final collapsedGroup = !filtering && isGroupCollapsed(group);
+        entries.add(
+          _GroupHeaderEntry(
+            group: group,
+            count: rows.length,
+            incompleteCount: rows
+                .where((row) => row.protection.incomplete)
+                .length,
+            isCollapsed: collapsedGroup,
+          ),
+        );
+        if (!collapsedGroup) {
+          for (final row in rows) {
+            entries.add(_ResourceItemEntry(row));
+          }
+        }
+      }
+    }
     void closeDetail() => setState(() => _selected = null);
     final list = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -160,48 +241,34 @@ class _ResourceBrowserState extends State<ResourceBrowser> {
               ? (widget.rows.isEmpty && !filtering
                     ? widget.empty
                     : const Center(child: Text('没有匹配的资源')))
-              : ListView(
+              : ListView.builder(
                   padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
-                  children: [
-                    if (_raw)
-                      for (final row in visible) _tile(row, selected)
-                    else
-                      for (final group in ResourceProtectionGroup.values)
-                        if (visible
-                                .where((row) => row.protection.group == group)
-                                .toList()
-                            case final rows when rows.isNotEmpty) ...[
-                          ListTile(
-                            dense: true,
-                            minTileHeight: 40,
-                            leading: Icon(
-                              !collapsed.contains(group.name) || filtering
-                                  ? Icons.expand_more
-                                  : Icons.chevron_right,
-                            ),
-                            title: Text(group.label),
-                            subtitle:
-                                rows.any((row) => row.protection.incomplete)
-                                ? Text(
-                                    '${rows.length} 项 · ${rows.where((row) => row.protection.incomplete).length} 项待核实',
-                                  )
-                                : Text('${rows.length} 项'),
-                            onTap: filtering
-                                ? null
-                                : () => setState(() {
-                                    if (!collapsed.remove(group.name)) {
-                                      collapsed.add(group.name);
-                                    }
-                                    widget.layout?.setResourceDisclosure(
-                                      widget.page,
-                                      collapsed,
-                                    );
-                                  }),
-                          ),
-                          if (!collapsed.contains(group.name) || filtering)
-                            for (final row in rows) _tile(row, selected),
-                        ],
-                  ],
+                  itemCount: entries.length,
+                  itemBuilder: (context, index) => switch (entries[index]) {
+                    _GroupHeaderEntry(
+                      :final group,
+                      :final count,
+                      :final incompleteCount,
+                      :final isCollapsed,
+                    ) =>
+                      ListTile(
+                        dense: true,
+                        minTileHeight: 40,
+                        leading: Icon(
+                          isCollapsed ? Icons.chevron_right : Icons.expand_more,
+                        ),
+                        title: Text(group.label),
+                        subtitle: incompleteCount > 0
+                            ? Text('$count 项 · $incompleteCount 项待核实')
+                            : Text('$count 项'),
+                        onTap: filtering ? null : () => toggleGroup(group),
+                      ),
+                    _ResourceItemEntry(:final row) => _tile(
+                      context,
+                      row,
+                      selected,
+                    ),
+                  },
                 ),
         ),
       ],
@@ -223,13 +290,17 @@ class _ResourceBrowserState extends State<ResourceBrowser> {
         autofocus: true,
         child: LayoutBuilder(
           builder: (context, constraints) {
+            final narrow = constraints.maxWidth < kWideDetailBreakpoint;
             final detail = selected == null
                 ? const Center(child: Text('选择资源以查看详情'))
-                : KeyedSubtree(
-                    key: ValueKey(selected.id),
-                    child: widget.detail(selected, closeDetail),
+                : _ResourceBrowserScope(
+                    isNarrow: narrow,
+                    child: KeyedSubtree(
+                      key: ValueKey(selected.id),
+                      child: widget.detail(selected, closeDetail),
+                    ),
                   );
-            if (constraints.maxWidth < 820) {
+            if (narrow) {
               return selected == null ? list : detail;
             }
             final width = widget.layout?.listWidth(widget.page) ?? 340;
@@ -297,21 +368,37 @@ class _ResourceBrowserState extends State<ResourceBrowser> {
     ],
   );
 
-  Widget _tile(ResourceRow row, ResourceRow? selected) => ListTile(
-    key: ValueKey(row.id),
-    selected: selected?.id == row.id,
-    dense: true,
-    minTileHeight: 44,
-    title: Tooltip(
-      message: row.name,
-      child: Text(row.name, maxLines: 2, overflow: TextOverflow.ellipsis),
-    ),
-    subtitle:
-        row.subtitle ??
-        Text(row.protection.incomplete ? '${row.type} · 待核实' : row.type),
-    trailing: row.trailing,
-    onTap: () => setState(() => _selected = row.id),
-  );
+  Widget _tile(BuildContext context, ResourceRow row, ResourceRow? selected) {
+    final isSelected = selected?.id == row.id;
+    return DecoratedBox(
+      key: ValueKey(row.id),
+      decoration: isSelected
+          ? BoxDecoration(
+              border: Border(
+                left: BorderSide(
+                  color: Theme.of(context).colorScheme.primary,
+                  width: 3,
+                ),
+              ),
+            )
+          : const BoxDecoration(),
+      child: ListTile(
+        selected: isSelected,
+        selectedTileColor: GcmColors.selectedRowSurface(context),
+        dense: true,
+        minTileHeight: 44,
+        title: Tooltip(
+          message: row.name,
+          child: Text(row.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+        ),
+        subtitle:
+            row.subtitle ??
+            Text(row.protection.incomplete ? '${row.type} · 待核实' : row.type),
+        trailing: row.trailing,
+        onTap: () => setState(() => _selected = row.id),
+      ),
+    );
+  }
 }
 
 class ResourceProtectionDetail extends StatelessWidget {
@@ -365,38 +452,83 @@ class ResourceProtectionDetail extends StatelessWidget {
   );
 }
 
+class _ResourceBrowserScope extends InheritedWidget {
+  const _ResourceBrowserScope({required this.isNarrow, required super.child});
+
+  final bool isNarrow;
+
+  static bool isNarrowOf(BuildContext context) =>
+      context
+          .dependOnInheritedWidgetOfExactType<_ResourceBrowserScope>()
+          ?.isNarrow ??
+      true;
+
+  @override
+  bool updateShouldNotify(_ResourceBrowserScope oldWidget) =>
+      isNarrow != oldWidget.isNarrow;
+}
+
+sealed class _BrowserListEntry {
+  const _BrowserListEntry();
+}
+
+final class _GroupHeaderEntry extends _BrowserListEntry {
+  const _GroupHeaderEntry({
+    required this.group,
+    required this.count,
+    required this.incompleteCount,
+    required this.isCollapsed,
+  });
+
+  final ResourceProtectionGroup group;
+  final int count;
+  final int incompleteCount;
+  final bool isCollapsed;
+}
+
+final class _ResourceItemEntry extends _BrowserListEntry {
+  const _ResourceItemEntry(this.row);
+  final ResourceRow row;
+}
+
 class ResourceDetailTabs extends StatelessWidget {
   const ResourceDetailTabs({
     super.key,
     required this.onBack,
     required this.backLabel,
     required this.tabs,
+    this.showBack,
   });
   final VoidCallback onBack;
   final String backLabel;
   final Map<String, Widget> tabs;
+  final bool? showBack;
 
   @override
-  Widget build(BuildContext context) => DefaultTabController(
-    length: tabs.length,
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            onPressed: onBack,
-            icon: const Icon(Icons.arrow_back, size: 18),
-            label: Text(backLabel),
+  Widget build(BuildContext context) {
+    final visibleBack = showBack ?? _ResourceBrowserScope.isNarrowOf(context);
+    return DefaultTabController(
+      length: tabs.length,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (visibleBack)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: onBack,
+                icon: const Icon(Icons.arrow_back, size: 18),
+                label: Text(backLabel),
+              ),
+            ),
+          TabBar(
+            isScrollable: true,
+            tabAlignment: TabAlignment.start,
+            tabs: [for (final title in tabs.keys) Tab(child: Text(title))],
           ),
-        ),
-        TabBar(
-          isScrollable: true,
-          tabAlignment: TabAlignment.start,
-          tabs: [for (final title in tabs.keys) Tab(child: Text(title))],
-        ),
-        Expanded(child: TabBarView(children: tabs.values.toList())),
-      ],
-    ),
-  );
+          Expanded(child: TabBarView(children: tabs.values.toList())),
+        ],
+      ),
+    );
+  }
 }

@@ -99,6 +99,7 @@ Future<(FakeContainerBridge, ContainerService)> _pumpPage(
           service: service,
           controller: readiness,
           onOpenRuntime: () {},
+          managePolling: true,
         ),
       ),
     ),
@@ -383,7 +384,8 @@ void main() {
     await tester.tap(find.text('web-frontend'));
     await tester.pumpAndSettle();
 
-    expect(find.byTooltip('返回容器列表'), findsOneWidget);
+    // 宽屏（800x600 >= 720）隐藏返回按钮。
+    expect(find.byTooltip('返回容器列表'), findsNothing);
     // 标签页 + 概览卡片标题（卡片化后「概览」同时是 Tab 与 SectionCard 标题）。
     expect(find.text('概览'), findsNWidgets(2));
     expect(find.text('日志'), findsOneWidget);
@@ -581,7 +583,7 @@ void main() {
 
     await tester.tap(find.text('web-frontend'));
     await tester.pumpAndSettle();
-    expect(find.byTooltip('返回容器列表'), findsOneWidget);
+    expect(find.byType(ContainerDetailView), findsOneWidget);
 
     // 模拟外部删除 + 一次轮询刷新（快照流更新驱动 UI）
     fake.containers = [
@@ -595,7 +597,7 @@ void main() {
     await service.refresh();
     await tester.pumpAndSettle();
 
-    expect(find.byTooltip('返回容器列表'), findsNothing);
+    expect(find.byType(ContainerDetailView), findsNothing);
     expect(find.text('web-frontend'), findsNothing);
     expect(find.text('已停止容器'), findsOneWidget);
   });
@@ -698,7 +700,7 @@ void main() {
     });
   });
 
-  testWidgets('创建中原生调用未返回时也立即显示乐观容器行', (tester) async {
+  testWidgets('创建中原生调用未返回时弹窗保持打开并显示加载态', (tester) async {
     final fake = _twoContainers()..createGate = Completer<void>();
     await _pumpPage(tester, fake);
 
@@ -710,16 +712,21 @@ void main() {
       'pending-api',
     );
     await tester.tap(find.widgetWithText(FilledButton, '创建'));
-    // 创建挂起期间乐观行的 spinner 持续动画，不能用 pumpAndSettle。
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 100));
 
-    expect(find.text('pending-api'), findsOneWidget);
-    expect(find.text('创建中'), findsOneWidget);
+    expect(find.text('新建容器'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(CircularProgressIndicator),
+      ),
+      findsOneWidget,
+    );
 
     fake.createGate!.complete();
     await tester.pumpAndSettle();
-    expect(find.text('创建中'), findsNothing);
+    expect(find.text('新建容器'), findsNothing);
     expect(find.text('pending-api'), findsOneWidget);
   });
 
@@ -963,7 +970,7 @@ void main() {
         ),
       ),
     );
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
     await tester.pump();
     final scroll = tester.widget<ListView>(find.byType(ListView)).controller!;
     expect(scroll.position.maxScrollExtent, greaterThan(0));
@@ -980,7 +987,7 @@ void main() {
 
     await tester.drag(find.byType(ListView), const Offset(0, 120));
     await tester.pumpAndSettle();
-    expect(find.text('回到底部并跟随'), findsOneWidget);
+    expect(find.text('回到底部'), findsOneWidget);
     final pausedPixels = scroll.position.pixels;
     fake.logsController.add(
       BridgeLogEvent.data(
@@ -990,7 +997,7 @@ void main() {
         ),
       ),
     );
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
     await tester.pump(const Duration(milliseconds: 250));
     expect(scroll.position.pixels, closeTo(pausedPixels, 0.01));
   });
@@ -1009,6 +1016,7 @@ void main() {
     await tester.tap(find.text('web-frontend'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('日志'));
+    await tester.pump(const Duration(milliseconds: 150));
     await tester.pumpAndSettle();
 
     final list = tester.widget<ListView>(
@@ -1017,10 +1025,9 @@ void main() {
         matching: find.byType(ListView),
       ),
     );
-    final delegate = list.childrenDelegate as SliverChildListDelegate;
+    final delegate = list.childrenDelegate as SliverChildBuilderDelegate;
     expect(delegate.estimatedChildCount, 5000);
-    expect(delegate.children, hasLength(5000));
-    expect((delegate.children.first as Text).data, 'line-5');
-    expect((delegate.children.last as Text).data, 'line-5004');
+    expect(find.text('line-4'), findsNothing);
+    expect(find.text('line-5004'), findsOneWidget);
   });
 }
