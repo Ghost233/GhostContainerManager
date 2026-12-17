@@ -12,11 +12,11 @@ import 'projects/directory_cleanup_preview_dialog.dart' show cleanupReasonLabel;
 const double kWideDetailBreakpoint = 720;
 
 const List<ResourceProtectionGroup> _groupOrder = [
+  ResourceProtectionGroup.builtin,
   ResourceProtectionGroup.inUse,
   ResourceProtectionGroup.retained,
   ResourceProtectionGroup.pending,
   ResourceProtectionGroup.reclaimable,
-  ResourceProtectionGroup.builtin,
 ];
 
 class ResourceRow {

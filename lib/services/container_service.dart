@@ -9,8 +9,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../bridge/container_bridge.dart';
-import '../bridge/docker_container_bridge.dart';
-import '../bridge/fake_container_bridge.dart';
 import 'container_logs_parser.dart';
 import 'container_models.dart';
 import 'errors.dart';
@@ -1427,13 +1425,7 @@ class ContainerService {
   /// Decoded log stream for [id] (stdio + boot sources, UTF-8 safe).
   Stream<ContainerLogEvent> logs(String id, {int? tail = 500}) {
     final validId = _validReference(id);
-    final bridge = _bridge;
-    final raw = switch (bridge) {
-      DockerContainerBridge b => b.streamLogs(validId, tail: tail),
-      FakeContainerBridge b => b.streamLogs(validId, tail: tail),
-      _ => bridge.containerLogs(validId),
-    };
-    return decodeContainerLogs(raw);
+    return decodeContainerLogs(_bridge.containerLogs(validId, tail: tail));
   }
 
   static GcmException _disposedError(String id) => GcmException(

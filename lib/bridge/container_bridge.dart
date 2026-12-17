@@ -260,7 +260,7 @@ abstract interface class ContainerBridge {
     int timeoutSeconds = 60,
   });
 
-  Stream<BridgeLogEvent> containerLogs(String id);
+  Stream<BridgeLogEvent> containerLogs(String id, {int? tail});
 
   /// Read bounded, timestamped stdout and stderr without following the logs.
   Future<BridgeExecResult> containerReadLogs(

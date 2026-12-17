@@ -631,7 +631,7 @@ class _TrackingLogsBridge extends FakeContainerBridge {
   bool logsCancelled = false;
 
   @override
-  Stream<BridgeLogEvent> containerLogs(String id) {
+  Stream<BridgeLogEvent> containerLogs(String id, {int? tail}) {
     calls.add('containerLogs:$id');
     return logEvents.stream;
   }

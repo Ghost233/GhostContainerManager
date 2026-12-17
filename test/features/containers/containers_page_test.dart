@@ -133,7 +133,8 @@ class _StreamingLogsBridge extends FakeContainerBridge {
       StreamController<BridgeLogEvent>();
 
   @override
-  Stream<BridgeLogEvent> containerLogs(String id) => logsController.stream;
+  Stream<BridgeLogEvent> containerLogs(String id, {int? tail}) =>
+      logsController.stream;
 }
 
 Map<String, Object?> _dockerSnapshot(

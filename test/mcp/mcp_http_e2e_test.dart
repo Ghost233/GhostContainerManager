@@ -950,12 +950,15 @@ void main() {
         );
         expect(runtime.deletedImages, [oldImage, otherOldImage]);
         expect(runtime.containers.first, same(firstRolledOut));
+      } else if (scenario == 'unregisteredExternal') {
+        expect(history['result'], 'deleted');
+        expect(history['reason'], 'verifiedReplacement');
+        expect(runtime.deletedImages, [oldImage]);
       } else {
         expect(history['result'], 'retained');
         expect(history['reason'], switch (scenario) {
           'disabled' => 'imageHistoryDisabled',
           'missingExternalConfig' => 'replacementUnverified',
-          'unregisteredExternal' => 'composeSourceUnregistered',
           _ => scenario,
         });
         expect(runtime.deletedImages, isEmpty);
@@ -2144,10 +2147,14 @@ void main() {
     final pause = await plan('pause');
     expect(
       ids(pause['candidates']),
-      unorderedEquals([...paused, failed]),
+      unorderedEquals([...paused, failed, unknown]),
       reason: '$pause',
     );
-    expect(ids(pause['retained']), containsAll([stopped, shared, unknown]));
+    final unknownCandidate = (pause['candidates'] as List)
+        .cast<Map<String, Object?>>()
+        .singleWhere((item) => item['id'] == unknown);
+    expect(unknownCandidate['dataEffect'], contains('docker stop'));
+    expect(ids(pause['retained']), containsAll([stopped, shared]));
     expect((await execute(pause, [shared]))['isError'], isTrue);
     expect(bridge.stopCalls, 0);
     final pauseResult =

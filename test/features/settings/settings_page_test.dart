@@ -209,6 +209,7 @@ void main() {
       ..enabled =
           false // 初始关，避免依赖固定端口
       ..port = 0; // 让系统分配空闲端口
+    addTearDown(mcp.dispose);
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -220,10 +221,16 @@ void main() {
     expect(find.text('已停用'), findsOneWidget);
 
     await tester.tap(find.widgetWithText(SwitchListTile, '启用内置 MCP server'));
-    // 真实 socket 绑定需要真实事件循环（testWidgets 默认 fake async）。
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 100)),
-    );
+    // 真实 socket 绑定需要真实事件循环与 fakeAsync 微任务交替推进。
+    final startDeadline = DateTime.now().add(const Duration(seconds: 2));
+    while (!mcp.running &&
+        mcp.lastError == null &&
+        DateTime.now().isBefore(startDeadline)) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+    }
     await tester.pumpAndSettle();
     expect(mcp.running, isTrue, reason: mcp.lastError ?? 'no error recorded');
     expect(find.text('运行中'), findsOneWidget);
@@ -231,11 +238,21 @@ void main() {
     expect(find.byKey(Key('copy-value-${mcp.endpoint}')), findsOneWidget);
 
     await tester.tap(find.widgetWithText(SwitchListTile, '启用内置 MCP server'));
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 100)),
-    );
+    final stopDeadline = DateTime.now().add(const Duration(seconds: 2));
+    while (mcp.running &&
+        mcp.lastError == null &&
+        DateTime.now().isBefore(stopDeadline)) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+    }
     await tester.pumpAndSettle();
     expect(mcp.running, isFalse);
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 50)),
+    );
+    await tester.pump();
   });
 
   testWidgets('非法端口保留键盘输入并就地提示，修正后显示当前端口', (tester) async {

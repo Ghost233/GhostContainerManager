@@ -317,6 +317,8 @@ extension WorkspaceRelease on ProjectCleanup {
         final hasDrainUrl = live.labels.containsKey(_workspaceDrainUrl);
         final reason = <String>[
           if (!workload) 'exclusiveUseUnknown',
+          if (!resume && running && _workspaceHasExec(raw))
+            'exclusiveUseUnknown',
           if (!power && policy.longTermRetention) 'longTermRetention',
           if (!power && _pausedWorkspaces[path]?.containsKey(id) == true)
             'pausedThisRun',

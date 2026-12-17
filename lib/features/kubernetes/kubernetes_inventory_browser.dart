@@ -459,16 +459,20 @@ class _KubernetesInventoryBrowserState
                   prefixIcon: const Icon(Icons.search),
                   suffixIcon: _query.isEmpty
                       ? null
-                      : IconButton(
-                          tooltip: '清空搜索',
-                          icon: const Icon(Icons.close, size: 16),
-                          onPressed: () {
-                            _searchController.clear();
-                            setState(() {
-                              _query = '';
-                              _collapsedSearchResults.clear();
-                            });
-                          },
+                      : Focus(
+                          canRequestFocus: false,
+                          descendantsAreFocusable: false,
+                          child: IconButton(
+                            tooltip: '清空搜索',
+                            icon: const Icon(Icons.close, size: 16),
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() {
+                                _query = '';
+                                _collapsedSearchResults.clear();
+                              });
+                            },
+                          ),
                         ),
                   isDense: true,
                   border: const OutlineInputBorder(),

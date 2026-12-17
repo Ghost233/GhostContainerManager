@@ -29,6 +29,7 @@ import '../services/mount_service.dart';
 import '../services/network_service.dart';
 import '../services/project_service.dart';
 import '../services/registry_service.dart';
+import '../services/resource_events.dart';
 import '../services/system_service.dart';
 import '../ui/colors.dart';
 import '../ui/desktop_layout.dart';
@@ -70,6 +71,9 @@ class GhostContainerManagerApp extends StatefulWidget {
 class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
   late final SystemService _systemService;
   late final DesktopLayout _layout;
+  late final ResourceChangeBus _resourceEvents;
+  final ValueNotifier<int> _refreshSignal = ValueNotifier<int>(0);
+  StreamSubscription<Set<ResourceDomain>>? _resourceEventsSub;
   late final ContainerService _containerService;
   late final ImageService _imageService;
   AppLifecycleListener? _auditLifecycle;
@@ -93,9 +97,16 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
     super.initState();
     _layout = DesktopLayout();
     unawaited(_layout.restore());
+    _resourceEvents = ResourceChangeBus();
+    _resourceEventsSub = _resourceEvents.stream.listen((_) {
+      if (mounted) _refreshSignal.value++;
+    });
     final bridge = widget.bridge ?? DockerContainerBridge();
     _systemService = SystemService(bridge: bridge);
-    _containerService = ContainerService(bridge: bridge);
+    _containerService = ContainerService(
+      bridge: bridge,
+      events: _resourceEvents,
+    );
     final home = Platform.environment['HOME'] ?? '.';
     final audit = widget.bridge == null
         ? ImageDeletionAudit(
@@ -104,7 +115,11 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
             ),
           )
         : null;
-    _imageService = ImageService(bridge: bridge, deletionAudit: audit);
+    _imageService = ImageService(
+      bridge: bridge,
+      deletionAudit: audit,
+      onChanged: () => _resourceEvents.emitOne(ResourceDomain.images),
+    );
     if (audit != null) {
       audit.startMaintenance();
       _auditLifecycle = AppLifecycleListener(onResume: audit.startMaintenance);
@@ -112,10 +127,12 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
     _mountService = MountService(
       containerService: _containerService,
       bridge: bridge,
+      onChanged: () => _resourceEvents.emitOne(ResourceDomain.mounts),
     );
     _networkService = NetworkService(
       bridge: bridge,
       containerService: _containerService,
+      onChanged: () => _resourceEvents.emitOne(ResourceDomain.networks),
     );
     _readiness = ReadinessController(
       systemService: _systemService,
@@ -126,6 +143,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       cli: BridgeProjectCli(bridge),
       containerService: _containerService,
       imageService: _imageService,
+      onChanged: () => _resourceEvents.emitOne(ResourceDomain.projects),
       readComposeImageReferences: (transition) =>
           _composeService.readStaticImageReferences(transition),
       readComposeNetworkReferences: (path, project, network) =>
@@ -152,6 +170,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       containers: _containerService,
       images: _imageService,
       cli: BridgeProjectCli(bridge),
+      onChanged: () => _resourceEvents.emitOne(ResourceDomain.registry),
     );
     _kubernetesService =
         widget.kubernetesService ??
@@ -159,6 +178,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
           open: const LocalKubernetes().open,
           directoryRegistry: _projectService.directoryRegistry,
           projectService: _projectService,
+          onChanged: () => _resourceEvents.emitOne(ResourceDomain.kubernetes),
           readComposeImageReferences: (transition) =>
               _composeService.readStaticImageReferences(transition),
         );
@@ -168,6 +188,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       directoryRegistry: _projectService.directoryRegistry,
       projectService: _projectService,
       kubernetes: _kubernetesService,
+      onChanged: () => _resourceEvents.emitOne(ResourceDomain.compose),
     );
     _mcp = McpSettingsController(
       systemService: _systemService,
@@ -179,6 +200,17 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       projectService: _projectService,
       registryService: _registryService,
       kubernetesService: _kubernetesService,
+      onMutation: (domain) => _resourceEvents.emitOne(switch (domain) {
+        'container' => ResourceDomain.containers,
+        'image' => ResourceDomain.images,
+        'mount' => ResourceDomain.mounts,
+        'network' => ResourceDomain.networks,
+        'compose' => ResourceDomain.compose,
+        'project' => ResourceDomain.projects,
+        'registry' => ResourceDomain.registry,
+        'kubernetes' => ResourceDomain.kubernetes,
+        _ => ResourceDomain.system,
+      }),
     );
     unawaited(_readiness.refresh());
     _menuBar = MenuBarController(
@@ -215,6 +247,9 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
 
   @override
   void dispose() {
+    unawaited(_resourceEventsSub?.cancel());
+    _resourceEvents.dispose();
+    _refreshSignal.dispose();
     // Stop the MCP listener before disposing its shared services.
     _mcp.dispose();
     _kubernetesService.dispose();
@@ -233,12 +268,16 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
   Widget build(BuildContext context) {
     return ValueListenableBuilder<Color?>(
       valueListenable: _layout.accent,
-      builder: (context, accent, home) => MaterialApp(
-        title: 'Ghost Container Manager',
-        theme: GcmColors.desktopTheme(Brightness.light, accent),
-        darkTheme: GcmColors.desktopTheme(Brightness.dark, accent),
-        debugShowCheckedModeBanner: false,
-        home: home,
+      builder: (context, accent, home) => ValueListenableBuilder<ThemeMode>(
+        valueListenable: _layout.themeMode,
+        builder: (context, themeMode, _) => MaterialApp(
+          title: 'Ghost Container Manager',
+          theme: GcmColors.desktopTheme(Brightness.light, accent),
+          darkTheme: GcmColors.desktopTheme(Brightness.dark, accent),
+          themeMode: themeMode,
+          debugShowCheckedModeBanner: false,
+          home: home,
+        ),
       ),
       child: ListenableBuilder(
         listenable: _readiness,
@@ -284,6 +323,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
                 projects: _projectService,
                 kubernetes: _kubernetesService,
                 layout: _layout,
+                refreshSignal: _refreshSignal,
                 initialIndex: kSidebarItems.indexOf(startPage),
               );
             },

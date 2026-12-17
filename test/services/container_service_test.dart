@@ -1122,7 +1122,8 @@ void main() {
 
     test('logs forwards optional tail parameter', () async {
       await service.logs('web', tail: 123).toList();
-      expect(bridge.calls, contains('containerLogs:web:tail=123'));
+      expect(bridge.calls, contains('containerLogs:web'));
+      expect(bridge.logStreamTails, contains(123));
     });
   });
 

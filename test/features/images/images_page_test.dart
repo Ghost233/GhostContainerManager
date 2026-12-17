@@ -183,7 +183,7 @@ void main() {
       expect(find.text('PATH'), findsOneWidget);
       expect(find.text('⦿⦿⦿⦿⦿⦿'), findsOneWidget);
       expect(find.text('/usr/bin'), findsNothing);
-      final maskToggle = find.byKey(const Key('masked-toggle-/usr/bin'));
+      final maskToggle = find.byKey(const Key('masked-toggle'));
       expect(maskToggle, findsOneWidget);
       await tester.tap(maskToggle);
       await tester.pump();

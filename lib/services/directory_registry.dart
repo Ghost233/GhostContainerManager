@@ -484,13 +484,10 @@ class DirectoryRegistry {
 
   final File storage;
   static final Map<String, Future<void>> _locks = {};
-  static const Duration _identityCacheTtl = Duration(seconds: 2);
 
   _RegistryData? _cachedData;
   DateTime? _cachedModified;
   int? _cachedSize;
-  final Map<String, ({String? identity, DateTime expiresAt})> _identityCache =
-      {};
 
   Future<String> canonicalPath(String path) async {
     if (!path.startsWith('/') || path.contains('\x00')) {
@@ -507,18 +504,8 @@ class DirectoryRegistry {
 
   /// Evidence of a directory lifetime, independent of mutable directory times.
   Future<String?> directoryIdentity(String canonical) async {
-    final now = DateTime.now();
-    final cached = _identityCache[canonical];
-    if (cached != null && now.isBefore(cached.expiresAt)) {
-      if (Directory(canonical).existsSync()) {
-        return cached.identity;
-      }
-      _identityCache.remove(canonical);
-      return null;
-    }
     try {
       if (await canonicalPath(canonical) != canonical) {
-        _identityCache.remove(canonical);
         return null;
       }
       final result = await Process.run('/usr/bin/stat', [
@@ -527,22 +514,14 @@ class DirectoryRegistry {
         canonical,
       ]);
       final raw = (result.stdout as String).trim();
-      final identity = result.exitCode == 0 && _identityPattern.hasMatch(raw)
+      return result.exitCode == 0 && _identityPattern.hasMatch(raw)
           ? raw
           : null;
-      _identityCache[canonical] = (
-        identity: identity,
-        expiresAt: now.add(_identityCacheTtl),
-      );
-      return identity;
     } on ArgumentError {
-      _identityCache.remove(canonical);
       return null;
     } on FileSystemException {
-      _identityCache.remove(canonical);
       return null;
     } on ProcessException {
-      _identityCache.remove(canonical);
       return null;
     }
   }

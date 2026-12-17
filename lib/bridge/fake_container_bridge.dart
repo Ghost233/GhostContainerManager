@@ -1,6 +1,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'container_bridge.dart';
 
@@ -185,13 +186,17 @@ class FakeContainerBridge implements ContainerBridge {
   }
 
   @override
-  Stream<BridgeLogEvent> containerLogs(String id) => streamLogs(id);
-
-  Stream<BridgeLogEvent> streamLogs(String id, {int? tail = 500}) {
-    calls.add('containerLogs:$id${tail != null ? ':tail=$tail' : ''}');
+  Stream<BridgeLogEvent> containerLogs(String id, {int? tail = 500}) {
+    calls.add('containerLogs:$id');
+    if (tail != null) logStreamTails.add(tail);
     final events = logResponses[id] ?? const <BridgeLogEvent>[];
     return Stream.fromIterable(events);
   }
+
+  final List<int> logStreamTails = <int>[];
+
+  Stream<BridgeLogEvent> streamLogs(String id, {int? tail = 500}) =>
+      containerLogs(id, tail: tail);
 
   @override
   Future<BridgeExecResult> containerReadLogs(
@@ -398,12 +403,34 @@ class FakeContainerBridge implements ContainerBridge {
   @override
   Future<BridgeCommandResult> networkInspect(String id) async {
     calls.add('networkInspect:$id');
-    return networkInspectResults[id] ??
-        BridgeCommandResult(
-          exitCode: 1,
-          stdout: '',
-          stderr: 'Error: network "$id" not found',
-        );
+    final explicit = networkInspectResults[id];
+    if (explicit != null) return explicit;
+    try {
+      final decoded = jsonDecode(networkListResult.stdout);
+      if (decoded is List) {
+        final matches = decoded
+            .whereType<Map>()
+            .where(
+              (entry) =>
+                  entry['Name'] == id || entry['Id'] == id || entry['id'] == id,
+            )
+            .toList(growable: false);
+        if (matches.isNotEmpty) {
+          return BridgeCommandResult(
+            exitCode: 0,
+            stdout: jsonEncode(matches),
+            stderr: '',
+          );
+        }
+      }
+    } on FormatException {
+      // Fall through to not-found when list fixture is non-JSON.
+    }
+    return BridgeCommandResult(
+      exitCode: 1,
+      stdout: '',
+      stderr: 'Error: network "$id" not found',
+    );
   }
 
   // -- compose domain (T6) ---------------------------------------------------

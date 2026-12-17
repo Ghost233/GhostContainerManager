@@ -594,7 +594,8 @@ class DockerContainerBridge
   );
 
   @override
-  Stream<BridgeLogEvent> containerLogs(String id) => streamLogs(id);
+  Stream<BridgeLogEvent> containerLogs(String id, {int? tail = 500}) =>
+      streamLogs(id, tail: tail);
 
   Stream<BridgeLogEvent> streamLogs(String id, {int? tail = 500}) async* {
     final process = cliStart([

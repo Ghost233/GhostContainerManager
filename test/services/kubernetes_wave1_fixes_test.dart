@@ -144,6 +144,7 @@ class _TestRegistry extends DirectoryRegistry {
   unregisteredStale = [];
   bool returnRemoved = true;
 
+  @override
   Future<bool> removeJointTestMember({
     required String group,
     required String directory,
@@ -152,11 +153,13 @@ class _TestRegistry extends DirectoryRegistry {
     return returnRemoved;
   }
 
+  @override
   Future<bool> deleteJointTestGroup(String group) async {
     deletedGroups.add(group);
     return returnRemoved;
   }
 
+  @override
   Future<bool> unregisterStaleKubernetesNamespace(
     String directory, {
     String? targetId,

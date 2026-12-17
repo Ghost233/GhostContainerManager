@@ -208,7 +208,6 @@ extension _ComposeRollout on ComposeService {
       );
     }
 
-    final canonicalConfigFiles = input.files.join(',');
     final staging = await Directory.systemTemp.createTemp(
       'gcm-compose-rollout-',
     );
@@ -287,7 +286,7 @@ extension _ComposeRollout on ComposeService {
       }
 
       final result = await _bridge.composeRun([
-        ...scope.arguments,
+        ...nextOptions,
         ...command,
       ], timeout: const Duration(seconds: 45));
       if (result.timedOut) {
@@ -299,7 +298,7 @@ extension _ComposeRollout on ComposeService {
         );
       }
 
-      final after = await _readRolloutContainers(scope, input, null);
+      final after = await _readRolloutContainers(scope, input, next.path);
       final newId = await _verifiedRole(
         after,
         scope,
@@ -312,7 +311,7 @@ extension _ComposeRollout on ComposeService {
           newId == null ||
           newId == oldId ||
           after!.containsKey(oldId) ||
-          after[newId]?.labels[_configFiles] != canonicalConfigFiles ||
+          after[newId]?.labels[_configFiles] != next.path ||
           route?.containerId != newId ||
           route?.drained.contains(oldId) != true) {
         await _recoverRollout(
@@ -321,7 +320,7 @@ extension _ComposeRollout on ComposeService {
           oldRoute,
           oldImage,
           after,
-          canonicalConfigFiles,
+          next.path,
           input,
           rollback.path,
           rollbackOptions,
@@ -340,7 +339,7 @@ extension _ComposeRollout on ComposeService {
           final latest = await _projectContainers(scope.project);
           final active = await _route(oldRoute);
           if (latest.containsKey(oldId) ||
-              latest[newId]?.labels[_configFiles] != canonicalConfigFiles ||
+              latest[newId]?.labels[_configFiles] != next.path ||
               active?.containerId != newId ||
               active?.drained.contains(oldId) != true ||
               await _verifiedRole(

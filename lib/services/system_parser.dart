@@ -16,27 +16,35 @@ void invalidateDockerEngineIdCache(ContainerBridge bridge) {
 
 /// A daemon reports its own ID. A socket, context name or data path can be reused.
 Future<String?> readDockerEngineId(ContainerBridge bridge) async {
+  final canCache = bridge.runtimeType.toString() == 'DockerContainerBridge';
   final now = DateTime.now();
-  final cached = _engineIdCache[bridge];
-  if (cached != null && now.isBefore(cached.expiresAt)) {
-    return cached.id;
+  if (canCache) {
+    final cached = _engineIdCache[bridge];
+    if (cached != null && now.isBefore(cached.expiresAt)) {
+      return cached.id;
+    }
   }
   try {
     final result = await bridge.systemStatus();
     if (!result.ok || result.outputMayBeIncomplete) {
-      _engineIdCache[bridge] = null;
+      if (canCache) _engineIdCache[bridge] = null;
       return null;
     }
     final data = jsonDecode(result.stdout);
     final id = data is Map ? data['ID'] : null;
     if (id is String && id.isNotEmpty && id == id.trim()) {
-      _engineIdCache[bridge] = (id: id, expiresAt: now.add(_engineIdCacheTtl));
+      if (canCache) {
+        _engineIdCache[bridge] = (
+          id: id,
+          expiresAt: now.add(_engineIdCacheTtl),
+        );
+      }
       return id;
     }
-    _engineIdCache[bridge] = null;
+    if (canCache) _engineIdCache[bridge] = null;
     return null;
   } on Object {
-    _engineIdCache[bridge] = null;
+    if (canCache) _engineIdCache[bridge] = null;
     return null;
   }
 }

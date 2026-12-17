@@ -286,13 +286,18 @@ extension _KubernetesPreview on KubernetesService {
       _previewContainers(intended)
               .singleWhere((row) => row['name'] == config.container)['image'] =
           image;
+      final existingAnnotations = expected.metadata['annotations'];
+      final currentRollback = existingAnnotations is Map
+          ? existingAnnotations[_previewRollback]
+          : null;
       final applied = _CleanupKubeObject(
         'Deployment',
         await writer.patchPreviewDeployment(path, {
           'metadata': {
             'uid': expected.uid,
             'resourceVersion': _text(expected.metadata['resourceVersion']),
-            'annotations': {_previewRollback: config.rollback ?? 'none'},
+            if (config.rollback != null && currentRollback != config.rollback)
+              'annotations': {_previewRollback: config.rollback},
           },
           'spec': {
             'template': {

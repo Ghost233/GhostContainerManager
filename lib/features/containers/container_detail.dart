@@ -165,7 +165,7 @@ class _ContainerDetailViewState extends State<ContainerDetailView>
     _tabController.dispose();
     if (identical(_activeStatsToken, _statsToken)) {
       _activeStatsToken = null;
-      widget.service.setStatsTarget(null);
+      widget.service.clearStatsTarget(_reference);
     }
     super.dispose();
   }

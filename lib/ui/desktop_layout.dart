@@ -47,7 +47,7 @@ class DesktopLayout extends ChangeNotifier {
   }
 
   void setResourceDisclosure(String page, Set<String> collapsed) =>
-      _set('resourceDisclosure.$page', collapsed.toList());
+      _setImmediate('resourceDisclosure.$page', collapsed.toList());
 
   Set<String> kubernetesDisclosure(String targetId) {
     final value = _values['kubernetesDisclosure.$targetId'];
@@ -55,7 +55,7 @@ class DesktopLayout extends ChangeNotifier {
   }
 
   void setKubernetesDisclosure(String targetId, Set<String> keys) =>
-      _set('kubernetesDisclosure.$targetId', keys.toList());
+      _setImmediate('kubernetesDisclosure.$targetId', keys.toList());
 
   double _width(String key, double fallback, double min, double max) {
     final value = _values[key];
@@ -111,21 +111,28 @@ class DesktopLayout extends ChangeNotifier {
   void setThemeMode(ThemeMode mode) {
     if (_themeMode.value == mode && _values['themeMode'] == mode.name) return;
     _themeMode.value = mode;
-    _set('themeMode', mode.name);
+    _setImmediate('themeMode', mode.name);
   }
 
-  void setSidebarCollapsed(bool value) => _set('sidebarCollapsed', value);
-  void setStoppedExpanded(bool value) => _set('stoppedExpanded', value);
+  void setSidebarCollapsed(bool value) =>
+      _setImmediate('sidebarCollapsed', value);
+  void setStoppedExpanded(bool value) =>
+      _setImmediate('stoppedExpanded', value);
   void setSidebarWidth(double value) =>
       _set('sidebarWidth', value.clamp(160.0, 280.0));
   void setListWidth(String page, double value) =>
       _set('list.$page', value.clamp(280.0, 680.0));
 
   void reset() {
-    _values.remove('sidebarCollapsed');
-    _values.remove('sidebarWidth');
-    _values.removeWhere((key, _) => key.startsWith('list.'));
+    _values.removeWhere((key, _) => key != 'themeMode');
     notifyListeners();
+    _flushPersist();
+  }
+
+  void _setImmediate(String key, Object value) {
+    _values[key] = value;
+    notifyListeners();
+    _dirty = true;
     _flushPersist();
   }
 
