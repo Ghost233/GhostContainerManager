@@ -50,6 +50,8 @@ Set<String> _networkContainerIds(
     throw const FormatException('network attachments incomplete');
   }
   final found = <String>{};
+  final runningIds = <String>{};
+  final networkName = network['Name'];
   for (final container in containers) {
     final raw = container.rawConfiguration['docker'];
     final settings = raw is Map ? raw['NetworkSettings'] : null;
@@ -57,18 +59,34 @@ Set<String> _networkContainerIds(
     if (!_isWorkspaceId(container.dockerId) || networks is! Map) {
       throw const FormatException('container network inventory incomplete');
     }
+    final dockerId = container.dockerId!;
+    final isRunning = container.state == ContainerState.running;
+    if (isRunning) runningIds.add(dockerId);
     for (final entry in networks.entries) {
       final value = entry.value;
-      if (value is! Map ||
-          value['NetworkID'] is! String ||
-          !_isWorkspaceId(value['NetworkID'] as String)) {
+      if (value is! Map || value['NetworkID'] is! String) {
         throw const FormatException('container network identity incomplete');
       }
-      if (value['NetworkID'] == network['Id']) found.add(container.dockerId!);
+      final networkId = value['NetworkID'] as String;
+      if (networkId.isEmpty) {
+        if (isRunning || attachments.containsKey(dockerId)) {
+          throw const FormatException('container network identity incomplete');
+        }
+        if (networkName is String && entry.key == networkName) {
+          found.add(dockerId);
+        }
+        continue;
+      }
+      if (!_isWorkspaceId(networkId)) {
+        throw const FormatException('container network identity incomplete');
+      }
+      if (networkId == network['Id']) found.add(dockerId);
     }
   }
-  if (found.length != attachments.length ||
-      !found.containsAll(attachments.keys)) {
+  if (!found.containsAll(attachments.keys) ||
+      runningIds.any(
+        (id) => found.contains(id) && !attachments.containsKey(id),
+      )) {
     throw const FormatException('network attachment mismatch');
   }
   return found;

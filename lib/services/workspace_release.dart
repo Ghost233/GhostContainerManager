@@ -314,6 +314,7 @@ extension WorkspaceRelease on ProjectCleanup {
             if (other.dockerId != id && _workspaceDependsOn(other, live))
               other.dockerId!,
         ];
+        final hasDrainUrl = live.labels.containsKey(_workspaceDrainUrl);
         final reason = <String>[
           if (!workload) 'exclusiveUseUnknown',
           if (!power && policy.longTermRetention) 'longTermRetention',
@@ -360,7 +361,9 @@ extension WorkspaceRelease on ProjectCleanup {
           if (!resume &&
               running &&
               (_workspaceHasExec(raw) ||
-                  (!preauthorized && !await _readWorkspaceDrain(live))))
+                  (!preauthorized &&
+                      hasDrainUrl &&
+                      !await _readWorkspaceDrain(live))))
             'exclusiveUseUnknown',
         ];
         String? sourceDigest;
@@ -371,6 +374,7 @@ extension WorkspaceRelease on ProjectCleanup {
             reason.isEmpty &&
             (sourceDigest == null ||
                 (id != stoppedByThisRelease &&
+                    (running || hasDrainUrl) &&
                     !await _readWorkspaceDrain(live, requireTaskEnd: true)))) {
           reason.add('taskEndUnverified');
         }
@@ -393,7 +397,15 @@ extension WorkspaceRelease on ProjectCleanup {
           if (preauthorized) 'drainUrl': ?live.labels[_workspaceDrainUrl],
           if (power) 'restartCount': raw is Map ? raw['RestartCount'] : null,
           if (power) 'drainUrl': ?live.labels[_workspaceDrainUrl],
-          'dataEffect': power ? '保留容器、镜像、数据卷和宿主挂载。' : '移除容器可写层，保留数据卷和宿主挂载。',
+          if (!resume && running && !hasDrainUrl)
+            'drainMode': 'standardGracefulStop',
+          'dataEffect': power
+              ? (hasDrainUrl
+                    ? '保留容器、镜像、数据卷和宿主挂载。'
+                    : '未声明排空探针，将通过标准 docker stop 优雅停止并保留容器、镜像、数据卷和宿主挂载。')
+              : (running && !hasDrainUrl
+                    ? '未声明排空探针，将在审批后通过标准 docker stop 停止并移除容器可写层，保留数据卷和宿主挂载。'
+                    : '移除容器可写层，保留数据卷和宿主挂载。'),
           'action': reason.isNotEmpty
               ? 'retain'
               : power
@@ -484,6 +496,7 @@ extension WorkspaceRelease on ProjectCleanup {
     final skipped = <Map<String, Object?>>[];
     final failed = <Map<String, Object?>>[];
     final remaining = approved.toSet();
+    final exitCodes = <String, int>{};
     while (remaining.isNotEmpty) {
       final phase = remaining
           .map((id) => _phase(plan.candidates[id]!))
@@ -513,6 +526,7 @@ extension WorkspaceRelease on ProjectCleanup {
                 key: row.data[key],
             }
           : null;
+      int? observedExitCode;
       try {
         Future<RetainedCleanupOutcome>
         execute() => registry.reclaimRetainedContainer(
@@ -655,7 +669,9 @@ extension WorkspaceRelease on ProjectCleanup {
               if (exit == null) {
                 return running ? 'exitUnverified' : 'stateChanged';
               }
-              if (running && state['ExitCode'] == 137) return 'exitUnverified';
+              if (state['ExitCode'] case final int code) {
+                observedExitCode = code;
+              }
               if (await _containers.readEngineId() != plan.workspaceEngineId) {
                 return 'engineChanged';
               }
@@ -668,6 +684,8 @@ extension WorkspaceRelease on ProjectCleanup {
             final raw = current?.rawConfiguration['docker'];
             final config = raw is Map ? raw['Config'] : null;
             final timeout = config is Map ? config['StopTimeout'] : null;
+            final hasDrainUrl =
+                current?.labels.containsKey(_workspaceDrainUrl) ?? false;
             var submitted = false;
             final volumes = current == null
                 ? null
@@ -682,7 +700,7 @@ extension WorkspaceRelease on ProjectCleanup {
               name: row.reference,
               recheck: () => validate(stopping: false),
               beforeStop: running ? () => validate(stopping: true) : null,
-              drain: running && current != null
+              drain: running && current != null && hasDrainUrl
                   ? () async => drained = await _readWorkspaceDrain(
                       current,
                       initiate: !preauthorized,
@@ -734,6 +752,9 @@ extension WorkspaceRelease on ProjectCleanup {
         switch (outcome.status) {
           case RetainedCleanupStatus.deleted:
             deleted.add(id);
+            if (observedExitCode != null) {
+              exitCodes[id] = observedExitCode!;
+            }
           case RetainedCleanupStatus.alreadyAbsent:
             alreadyAbsent.add(id);
           case RetainedCleanupStatus.submitted || RetainedCleanupStatus.pending:
@@ -753,6 +774,7 @@ extension WorkspaceRelease on ProjectCleanup {
       'planId': planId,
       if (preauthorized) 'preauthorized': true,
       'deleted': deleted,
+      if (exitCodes.isNotEmpty) 'exitCodes': exitCodes,
       if (alreadyAbsent.isNotEmpty) 'alreadyAbsent': alreadyAbsent,
       if (pending.isNotEmpty) 'pending': pending,
       'skipped': skipped,

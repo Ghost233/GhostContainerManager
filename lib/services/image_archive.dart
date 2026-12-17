@@ -12,9 +12,10 @@ import 'errors.dart';
 import 'image_models.dart';
 
 class ImageArchiveService {
-  ImageArchiveService(this._bridge);
+  ImageArchiveService(this._bridge, {this.onChanged});
 
   final ContainerBridge _bridge;
+  final void Function()? onChanged;
   static const _archiveTimeout = Duration(minutes: 15);
   static final _digestPattern = RegExp(r'^[a-f0-9]{64}$');
   bool _busy = false;
@@ -117,6 +118,7 @@ class ImageArchiveService {
           .whereType<String>()
           .toSet()
           .toList(growable: false);
+      onChanged?.call();
       return {
         'path': file.path,
         'context': context,

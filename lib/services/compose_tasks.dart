@@ -209,6 +209,9 @@ class _ComposeTask {
     } finally {
       if (!ready.isCompleted) ready.complete();
       done.complete();
+      owner._staticSnapshotCache = null;
+      owner.onChanged?.call();
+      owner._pruneCompletedTasks();
     }
   }
 

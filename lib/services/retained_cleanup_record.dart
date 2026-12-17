@@ -49,6 +49,9 @@ class RetainedCleanupRecord {
   final List<Map<String, Object?>>? workspaceVolumes;
   final Map<String, Object?>? volumeTarget;
 
+  bool get isKubernetes =>
+      kubernetesTarget != null || volumeTarget?['engine'] == 'kubernetes';
+
   Map<String, Object?> toJson() => {
     'planId': planId,
     'path': path,

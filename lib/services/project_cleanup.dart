@@ -268,6 +268,15 @@ class ProjectCleanup {
             .toList(),
   );
 
+  Future<String?> projectForBuildPath(String path) => _serial(() async {
+    final records = await _all();
+    final matches = {
+      for (final row in records)
+        if (row.kind == 'image' && row.data['buildPath'] == path) row.project,
+    };
+    return matches.singleOrNull;
+  });
+
   static bool _keepsImage(List<_Resource> records, String imageId) =>
       records.any(
         (row) =>
@@ -644,8 +653,7 @@ class ProjectCleanup {
     if (observation['observation'] != 'absent') return observation;
     final engineId = record.engineId;
     String? issue;
-    if (record.kubernetesTarget == null &&
-        (readEngineId != null || engineId != null)) {
+    if (!record.isKubernetes && (readEngineId != null || engineId != null)) {
       issue = dockerEngineIdentityIssue(
         engineId,
         await (readEngineId ?? _containers.readEngineId)(),
@@ -664,7 +672,7 @@ class ProjectCleanup {
       () async {
         observation = await observe();
         if (observation['observation'] != 'absent') return false;
-        if (engineId != null) {
+        if (!record.isKubernetes && engineId != null) {
           issue = dockerEngineIdentityIssue(
             engineId,
             await _containers.readEngineId(),

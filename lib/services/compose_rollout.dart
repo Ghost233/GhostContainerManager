@@ -119,17 +119,48 @@ extension _ComposeRollout on ComposeService {
     final oldImage = old == null ? null : _nativeImage(old);
     final oldId = old?.dockerId;
     final oldRoute = _localRoute(old?.labels[_rolloutUrl]);
-    if (projects == null ||
-        kube == null ||
-        old == null ||
-        oldId == null ||
-        oldImage == null ||
-        oldRoute == null ||
-        old.state != ContainerState.running ||
-        old.dockerHealth != 'healthy' ||
-        !(await _registry.currentContainerIds(scope.directory))
-            .contains(oldId)) {
-      _unverifiedRollout();
+    if (projects == null) {
+      _unverifiedRollout(
+        'missingProjectService',
+        'Protected Compose rollout requires ProjectService.',
+      );
+    }
+    if (kube == null) {
+      _unverifiedRollout(
+        'missingKubernetesService',
+        'Protected Compose rollout requires KubernetesService for image reference checks.',
+      );
+    }
+    if (old == null || oldId == null) {
+      _unverifiedRollout(
+        'previousContainerMissing',
+        'Protected Compose rollout requires exactly one existing container for service "$service".',
+      );
+    }
+    if (oldImage == null) {
+      _unverifiedRollout(
+        'previousImageUnverified',
+        'Protected Compose rollout could not verify the previous container image ID.',
+      );
+    }
+    if (oldRoute == null) {
+      _unverifiedRollout(
+        'rolloutUrlMissing',
+        'Protected Compose rollout requires a valid $_rolloutUrl label on service "$service".',
+      );
+    }
+    if (old.state != ContainerState.running || old.dockerHealth != 'healthy') {
+      _unverifiedRollout(
+        'previousContainerUnhealthy',
+        'Protected Compose rollout requires the previous "$service" container to be running and healthy.',
+      );
+    }
+    if (!(await _registry.currentContainerIds(scope.directory))
+        .contains(oldId)) {
+      _unverifiedRollout(
+        'containerOwnershipUnverified',
+        'Previous container $oldId is not registered to ${scope.directory}.',
+      );
     }
     if (!await _trustedComposeInputs(
       scope.directory,
@@ -137,17 +168,32 @@ extension _ComposeRollout on ComposeService {
       input.files,
       input.envFiles,
     )) {
-      _unverifiedRollout();
+      _unverifiedRollout(
+        'untrustedComposeInputs',
+        'Compose files or env files failed local trust verification.',
+      );
     }
     final effective = await _readConfig(input);
     final services = effective['services'];
     final role = services is Map ? services[service] : null;
     final reference = role is Map ? role['image'] : null;
-    if (effective['name'] != scope.project ||
-        reference is! String ||
-        (reference != old.image && oldImage != old.image) ||
-        (await _route(oldRoute))?.containerId != oldId) {
-      _unverifiedRollout();
+    if (effective['name'] != scope.project) {
+      _unverifiedRollout(
+        'projectNameMismatch',
+        'Effective Compose project name does not match "${scope.project}".',
+      );
+    }
+    if (reference is! String) {
+      _unverifiedRollout(
+        'serviceImageMissing',
+        'Service "$service" must declare an explicit image reference for protected rollout.',
+      );
+    }
+    if ((await _route(oldRoute))?.containerId != oldId) {
+      _unverifiedRollout(
+        'routeProbeMismatch',
+        'Rollout probe at $oldRoute did not confirm active container $oldId.',
+      );
     }
     final builds = await projects.composeBuildReplacement(
       path: scope.directory,
@@ -155,8 +201,14 @@ extension _ComposeRollout on ComposeService {
       previousImageId: oldImage,
       currentReference: reference,
     );
-    if (builds == null) _unverifiedRollout();
+    if (builds == null) {
+      _unverifiedRollout(
+        'buildReplacementUnverified',
+        'Could not pair two project_build records for "$service" ($reference).',
+      );
+    }
 
+    final canonicalConfigFiles = input.files.join(',');
     final staging = await Directory.systemTemp.createTemp(
       'gcm-compose-rollout-',
     );
@@ -195,7 +247,10 @@ extension _ComposeRollout on ComposeService {
           !RegExp(r'^[0-9a-f]{64}$').hasMatch(priorHash) ||
           hash.stdout.trim().split(RegExp(r'[ ]+')).join(' ') !=
               '$service $priorHash') {
-        _unverifiedRollout();
+        _unverifiedRollout(
+          'configHashMismatch',
+          'Compose config hash for "$service" did not match running container $oldId.',
+        );
       }
       final validatedRollback = await _bridge.composeRun([
         ...rollbackOptions,
@@ -205,16 +260,34 @@ extension _ComposeRollout on ComposeService {
       ], timeout: const Duration(seconds: 15));
       if (!validatedRollback.ok ||
           validatedRollback.outputMayBeIncomplete ||
-          _configImage(validatedRollback.stdout, service) != oldImage ||
-          await _registry.directoryIdentity(scope.directory) !=
-              scope.directoryIdentity ||
-          !await _sameComposeContainers(scope.containers, scope.project) ||
-          (await _route(oldRoute))?.containerId != oldId) {
-        _unverifiedRollout();
+          _configImage(validatedRollback.stdout, service) != oldImage) {
+        _unverifiedRollout(
+          'rollbackConfigInvalid',
+          'Rollback Compose configuration for "$service" could not be verified.',
+        );
+      }
+      if (await _registry.directoryIdentity(scope.directory) !=
+          scope.directoryIdentity) {
+        _unverifiedRollout(
+          'directoryIdentityChanged',
+          'Management directory identity changed before rollout.',
+        );
+      }
+      if (!await _sameComposeContainers(scope.containers, scope.project)) {
+        _unverifiedRollout(
+          'containersChangedDuringRollout',
+          'Compose containers changed before rollout started.',
+        );
+      }
+      if ((await _route(oldRoute))?.containerId != oldId) {
+        _unverifiedRollout(
+          'routeProbeMismatch',
+          'Rollout probe at $oldRoute changed before rollout started.',
+        );
       }
 
       final result = await _bridge.composeRun([
-        ...nextOptions,
+        ...scope.arguments,
         ...command,
       ], timeout: const Duration(seconds: 45));
       if (result.timedOut) {
@@ -226,7 +299,7 @@ extension _ComposeRollout on ComposeService {
         );
       }
 
-      final after = await _readRolloutContainers(scope, input, next.path);
+      final after = await _readRolloutContainers(scope, input, null);
       final newId = await _verifiedRole(
         after,
         scope,
@@ -239,7 +312,7 @@ extension _ComposeRollout on ComposeService {
           newId == null ||
           newId == oldId ||
           after!.containsKey(oldId) ||
-          after[newId]?.labels[_configFiles] != next.path ||
+          after[newId]?.labels[_configFiles] != canonicalConfigFiles ||
           route?.containerId != newId ||
           route?.drained.contains(oldId) != true) {
         await _recoverRollout(
@@ -248,7 +321,7 @@ extension _ComposeRollout on ComposeService {
           oldRoute,
           oldImage,
           after,
-          next.path,
+          canonicalConfigFiles,
           input,
           rollback.path,
           rollbackOptions,
@@ -257,6 +330,7 @@ extension _ComposeRollout on ComposeService {
 
       final history = await projects.reclaimImageHistory(
         replacements: [builds.replacement],
+        requireKubernetes: false,
         readReplacement: (transition) async {
           if (transition.path != scope.directory ||
               transition.previousImageId != oldImage ||
@@ -266,7 +340,7 @@ extension _ComposeRollout on ComposeService {
           final latest = await _projectContainers(scope.project);
           final active = await _route(oldRoute);
           if (latest.containsKey(oldId) ||
-              latest[newId]?.labels[_configFiles] != next.path ||
+              latest[newId]?.labels[_configFiles] != canonicalConfigFiles ||
               active?.containerId != newId ||
               active?.drained.contains(oldId) != true ||
               await _verifiedRole(
@@ -303,7 +377,7 @@ extension _ComposeRollout on ComposeService {
   Future<Map<String, ContainerSnapshotInfo>?> _readRolloutContainers(
     _ManagedComposeProject scope,
     ComposeProjectInput source,
-    String frozenConfig,
+    String? frozenConfig,
   ) async {
     try {
       return await _registerUpContainers(
@@ -331,7 +405,10 @@ extension _ComposeRollout on ComposeService {
     try {
       if (await _registry.directoryIdentity(scope.directory) !=
           scope.directoryIdentity) {
-        _unverifiedRollout();
+        _unverifiedRollout(
+          'directoryIdentityChanged',
+          'Management directory identity changed during recovery.',
+        );
       }
       var current = await _projectContainers(scope.project);
       var id = await _verifiedRole(current, scope, service, route, oldImage);
@@ -341,7 +418,10 @@ extension _ComposeRollout on ComposeService {
             !_sameInstances(observed, current) ||
             !_otherRolesUnchanged(scope.containers, current, service) ||
             candidates.length > 1) {
-          _unverifiedRollout();
+          _unverifiedRollout(
+            'recoveryStateChanged',
+            'Compose containers changed unexpectedly during rollout recovery.',
+          );
         }
         if (candidates.singleOrNull case final candidate?) {
           final owner = await _registry.currentContainerIds(scope.directory);
@@ -352,11 +432,17 @@ extension _ComposeRollout on ComposeService {
               ) ||
               (!scope.containers.containsKey(candidate.dockerId) &&
                   candidate.labels[_configFiles] != createdBy)) {
-            _unverifiedRollout();
+            _unverifiedRollout(
+              'recoveryCandidateUnverified',
+              'Candidate container for "$service" failed ownership or config verification.',
+            );
           }
         }
         if (!await _sameComposeContainers(current, scope.project)) {
-          _unverifiedRollout();
+          _unverifiedRollout(
+            'containersChangedDuringRecovery',
+            'Compose containers changed before rollback started.',
+          );
         }
         final rollback = await _bridge.composeRun([
           ...rollbackOptions,
@@ -371,7 +457,12 @@ extension _ComposeRollout on ComposeService {
           '20',
           service,
         ], timeout: const Duration(seconds: 45));
-        if (!rollback.ok) _unverifiedRollout();
+        if (!rollback.ok) {
+          _unverifiedRollout(
+            'rollbackCommandFailed',
+            'Compose rollback command failed with exit ${rollback.exitCode}.',
+          );
+        }
         current = await _registerUpContainers(
           scope,
           source: source,
@@ -487,26 +578,38 @@ extension _ComposeRollout on ComposeService {
     );
   }
 
-  Future<List<String>?> _registeredComposeReferences(
-    List<String>? Function(String path, Map<String, Object?> config) inspect, {
-    String? excludedProject,
-    Set<String>? inspected,
-    Set<String>? seen,
-    bool distinguishDirectory = false,
-    bool reportUnknownSource = false,
-  }) async {
-    final references = <String>[];
+  Future<_ComposeStaticSnapshot> _readStaticSnapshot() {
+    final now = DateTime.now();
+    final cached = _staticSnapshotCache;
+    if (cached != null &&
+        now.difference(cached.at) < const Duration(seconds: 2)) {
+      return cached.future;
+    }
+    final future = _buildStaticSnapshot();
+    _staticSnapshotCache = (at: now, future: future);
+    return future;
+  }
+
+  Future<_ComposeStaticSnapshot> _buildStaticSnapshot() async {
+    final entries = <_ComposeStaticEntry>[];
+    final warnings = <Map<String, Object?>>[];
+    var incomplete = false;
     final containers = await _containerService.readRuntimeContainers(
       labels: [ComposeService.projectLabel],
     );
     final owners = await _registry.containerOwners();
-    final inspectedFiles = inspected ?? <String>{};
-    final seenSources = seen ?? <String>{};
-    String fileKey(String owner, String path) =>
-        distinguishDirectory ? jsonEncode([owner, path]) : path;
-    Future<bool> inspectSource(String owner, ComposeProjectInput source) async {
+    final seenSources = <String>{};
+    final inspectedFiles = <String>{};
+    final ownedByDirectory = <String, Set<String>>{};
+    final sourcesByDirectory = <String, Map<String, ComposeProjectInput>>{};
+
+    Future<bool> loadSource(
+      String owner,
+      ComposeProjectInput source, {
+      String? projectLabelName,
+    }) async {
       final key = jsonEncode([
-        if (distinguishDirectory) owner,
+        owner,
         source.projectName,
         source.files,
         source.envFiles,
@@ -521,7 +624,9 @@ extension _ComposeRollout on ComposeService {
         return false;
       }
       if (!seenSources.add(key)) return true;
-      inspectedFiles.addAll(source.files.map((path) => fileKey(owner, path)));
+      for (final file in source.files) {
+        inspectedFiles.add(jsonEncode([owner, file]));
+      }
       final external = await _readConfig(
         ComposeProjectInput(
           files: source.files,
@@ -531,30 +636,48 @@ extension _ComposeRollout on ComposeService {
         ),
         requireComplete: true,
       );
-      final uses = inspect(owner, external);
-      if (uses == null) return false;
-      references.addAll(uses.map((use) => '${source.projectName}/$use'));
+      entries.add((
+        owner: owner,
+        projectName: projectLabelName ?? source.projectName,
+        files: source.files,
+        envFiles: source.envFiles,
+        dormantPath: null,
+        config: external,
+      ));
       return true;
     }
 
     for (final container in containers) {
       final project = container.labels[ComposeService.projectLabel];
-      if (excludedProject != null && project == excludedProject) continue;
       final id = container.dockerId;
-      final owner = owners[id];
-      if (project == null || id == null) return null;
-      if (owner == null ||
-          !(await _registry.currentContainerIds(owner)).contains(id)) {
-        if (reportUnknownSource) {
-          throw const ImageDeletionBlocked(
-            'composeSourceUnregistered',
-            '存在未登记的 Compose 容器，无法核实其静态镜像引用。',
-          );
-        }
-        return null;
+      final owner = id == null ? null : owners[id];
+      if (project == null || id == null) {
+        incomplete = true;
+        continue;
+      }
+      if (owner == null) {
+        warnings.add({
+          'kind': 'unregisteredComposeContainer',
+          'containerId': id,
+          'project': project,
+        });
+        continue;
+      }
+      final owned = ownedByDirectory[owner] ??= await _registry
+          .currentContainerIds(owner);
+      if (!owned.contains(id)) {
+        warnings.add({
+          'kind': 'unregisteredComposeContainer',
+          'containerId': id,
+          'project': project,
+          'directory': owner,
+        });
+        continue;
       }
       final workingDir = container.labels[ComposeService.workingDirectoryLabel];
-      final registered = (await _registry.composeSources(owner))[id];
+      final registeredMap = sourcesByDirectory[owner] ??= await _registry
+          .composeSources(owner);
+      final registered = registeredMap[id];
       final files =
           registered?.files ?? _composePaths(container.labels[_configFiles]);
       final environment = container.labels[_environmentFiles];
@@ -567,15 +690,16 @@ extension _ComposeRollout on ComposeService {
           (registered != null && registered.projectName != project) ||
           await _canonicalDirectory(File(files.first).parent.path) !=
               await _canonicalDirectory(workingDir) ||
-          !await inspectSource(
+          !await loadSource(
             owner,
             ComposeProjectInput(
               files: files,
               envFiles: envFiles,
               projectName: project,
             ),
+            projectLabelName: project,
           )) {
-        return null;
+        incomplete = true;
       }
     }
     for (final path in await _registry.registeredDirectories()) {
@@ -584,28 +708,101 @@ extension _ComposeRollout on ComposeService {
       final identity = await _registry.directoryIdentity(path);
       if (await _registry.cleanupDirectoryStatus(path, identity) !=
           'available') {
-        return null;
+        warnings.add({
+          'kind': 'unavailableRegisteredDirectory',
+          'directory': path,
+        });
+        continue;
       }
-      for (final source in (await _registry.composeSources(path)).values) {
-        if (!await inspectSource(path, source)) return null;
+      final registeredMap = sourcesByDirectory[path] ??= await _registry
+          .composeSources(path);
+      for (final source in registeredMap.values) {
+        if (!await loadSource(path, source)) {
+          incomplete = true;
+        }
       }
       await for (final entry in directory.list(followLinks: false)) {
-        if (!_composeFilename.hasMatch(entry.uri.pathSegments.last) ||
-            !inspectedFiles.add(fileKey(path, entry.path))) {
+        final name = entry.uri.pathSegments.last;
+        if (!_composeFilename.hasMatch(name) ||
+            _composeOverrideFilename.hasMatch(name) ||
+            !inspectedFiles.add(jsonEncode([path, entry.path]))) {
           continue;
         }
-        if (entry is! File ||
-            !await _trustedComposeInputs(path, path, [entry.path], [])) {
-          return null;
+        if (entry is! File) continue;
+        try {
+          if (!await _trustedComposeInputs(path, path, [entry.path], [])) {
+            warnings.add({
+              'kind': 'untrustedDormantComposeFile',
+              'file': entry.path,
+              'directory': path,
+            });
+            continue;
+          }
+          final dormant = await _readConfig(
+            ComposeProjectInput(files: [entry.path], profiles: const ['*']),
+            requireComplete: true,
+          );
+          entries.add((
+            owner: path,
+            projectName: null,
+            files: [entry.path],
+            envFiles: const [],
+            dormantPath: entry.path,
+            config: dormant,
+          ));
+        } on Object {
+          warnings.add({
+            'kind': 'invalidDormantComposeFile',
+            'file': entry.path,
+            'directory': path,
+          });
         }
-        final dormant = await _readConfig(
-          ComposeProjectInput(files: [entry.path], profiles: const ['*']),
-          requireComplete: true,
-        );
-        final uses = inspect(path, dormant);
-        if (uses == null) return null;
-        references.addAll(uses.map((use) => '${entry.path}:$use'));
       }
+    }
+    return (entries: entries, warnings: warnings, incomplete: incomplete);
+  }
+
+  Future<List<String>?> _registeredComposeReferences(
+    List<String>? Function(String path, Map<String, Object?> config) inspect, {
+    String? excludedProject,
+    Set<String>? inspected,
+    Set<String>? seen,
+    bool distinguishDirectory = false,
+    bool reportUnknownSource = false,
+  }) async {
+    final excludeDir = Zone.current[#gcmExcludeComposeDirectory] as String?;
+    final snapshot = await _readStaticSnapshot();
+    if (snapshot.incomplete) return null;
+    final references = <String>[];
+    final seenSources = seen ?? <String>{};
+    final inspectedFiles = inspected ?? <String>{};
+    String fileKey(String owner, String path) =>
+        distinguishDirectory ? jsonEncode([owner, path]) : path;
+    for (final entry in snapshot.entries) {
+      if (excludeDir != null && entry.owner == excludeDir) continue;
+      if (excludedProject != null && entry.projectName == excludedProject) {
+        continue;
+      }
+      if (entry.dormantPath case final dormantPath?) {
+        if (!inspectedFiles.add(fileKey(entry.owner, dormantPath))) continue;
+        final uses = inspect(entry.owner, entry.config);
+        if (uses == null) return null;
+        references.addAll(uses.map((use) => '$dormantPath:$use'));
+        continue;
+      }
+      final key = jsonEncode([
+        if (distinguishDirectory) entry.owner,
+        entry.projectName,
+        entry.files,
+        entry.envFiles,
+      ]);
+      if (!seenSources.add(key)) continue;
+      inspectedFiles.addAll(
+        entry.files.map((path) => fileKey(entry.owner, path)),
+      );
+      final uses = inspect(entry.owner, entry.config);
+      if (uses == null) return null;
+      references.addAll(uses.map((use) => '${entry.projectName}/$use'));
     }
     return references.toSet().toList();
   }
@@ -673,6 +870,25 @@ final _composeFilename = RegExp(
   r'^(?:docker-)?compose(?:[.-][^.]+)*[.](?:yaml|yml|json)$',
 );
 
+final _composeOverrideFilename = RegExp(
+  r'^(?:docker-)?compose[.-].*override.*[.](?:yaml|yml|json)$',
+);
+
+typedef _ComposeStaticEntry = ({
+  String owner,
+  String? projectName,
+  List<String> files,
+  List<String> envFiles,
+  String? dormantPath,
+  Map<String, Object?> config,
+});
+
+typedef _ComposeStaticSnapshot = ({
+  List<_ComposeStaticEntry> entries,
+  List<Map<String, Object?>> warnings,
+  bool incomplete,
+});
+
 List<String>? _composePaths(String? value) {
   final parts = value?.split(',');
   return parts != null && parts.every((part) => part.startsWith('/'))
@@ -698,7 +914,7 @@ List<String>? _matchingStaticReferences(
     if (entry.key == role) {
       if (image != currentReference) return null;
       if (rollback != 'none') references.add('${entry.key}:rollback');
-    } else if (image is! String ||
+    } else if (image is String &&
         aliases.contains(_normalizedReference(image))) {
       references.add('${entry.key}:image');
     }
@@ -710,10 +926,8 @@ List<String>? _matchingStaticReferences(
   return references.toSet().toList();
 }
 
-Never _unverifiedRollout() => throw const GcmException(
-  GcmErrorCode.conflict,
-  'Protected Compose rollout could not verify the previous service or its rollback configuration.',
-);
+Never _unverifiedRollout(String reasonCode, String detail) =>
+    throw GcmException(GcmErrorCode.conflict, detail, hint: reasonCode);
 
 Iterable<ContainerSnapshotInfo> _role(
   Map<String, ContainerSnapshotInfo> containers,
