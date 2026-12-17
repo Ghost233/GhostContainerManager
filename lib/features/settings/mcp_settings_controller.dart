@@ -270,7 +270,7 @@ class McpSettingsController extends ChangeNotifier {
     );
     unawaited(_auditorSub?.cancel());
     _auditorSub = null;
-    if (_ownsAuditor) _auditor.dispose();
+    if (_ownsAuditor) unawaited(_auditor.dispose());
     super.dispose();
   }
 }

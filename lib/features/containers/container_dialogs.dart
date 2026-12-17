@@ -7,6 +7,7 @@ import '../../services/container_models.dart';
 import '../../services/errors.dart';
 import '../../services/image_models.dart';
 import '../../ui/colors.dart';
+import '../../ui/command_argv.dart';
 
 class ContainerCreateDraft {
   const ContainerCreateDraft({
@@ -303,53 +304,6 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
     return null;
   }
 
-  List<String> _parseCommand(String value) {
-    final result = <String>[];
-    final current = StringBuffer();
-    String? quote;
-    var escaping = false;
-    var tokenStarted = false;
-
-    for (final character in value.characters) {
-      if (escaping) {
-        current.write(character);
-        escaping = false;
-        tokenStarted = true;
-        continue;
-      }
-      if (character == '\\' && quote != "'") {
-        escaping = true;
-        tokenStarted = true;
-        continue;
-      }
-      if (quote != null) {
-        if (character == quote) {
-          quote = null;
-        } else {
-          current.write(character);
-        }
-        continue;
-      }
-      if (character == '"' || character == "'") {
-        quote = character;
-        tokenStarted = true;
-      } else if (character.trim().isEmpty) {
-        if (tokenStarted) {
-          result.add(current.toString());
-          current.clear();
-          tokenStarted = false;
-        }
-      } else {
-        current.write(character);
-        tokenStarted = true;
-      }
-    }
-    if (escaping) current.write('\\');
-    if (quote != null) throw const FormatException('命令存在未闭合引号');
-    if (tokenStarted) result.add(current.toString());
-    return result;
-  }
-
   List<Map<String, Object?>> _parseMounts(String value) {
     final result = <Map<String, Object?>>[];
     final entries = _lines(value);
@@ -393,7 +347,7 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
 
   String? _validateCommand(String? value) {
     try {
-      _parseCommand(value ?? '');
+      parseCommandArgv(value ?? '');
       return null;
     } on FormatException catch (error) {
       return error.message;
@@ -426,7 +380,7 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
     final draft = ContainerCreateDraft(
       id: name.isEmpty ? null : name,
       image: _imageReference!,
-      command: _parseCommand(_command.text),
+      command: parseCommandArgv(_command.text),
       env: _lines(_env.text),
       ports: _portEntries(_ports.text),
       network: network.isEmpty ? null : network,
