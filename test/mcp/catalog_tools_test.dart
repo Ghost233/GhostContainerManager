@@ -693,5 +693,98 @@ void main() {
         await secondServer.stop();
       }
     });
+
+    test('content 与 structuredContent 同步包含完整 JSON、required、query、tools 与 gcm_query', () async {
+      await initialize();
+
+      // 1. tools/list 包含 gcm_query 且注解为只读非破坏幂等
+      final listBody = await rpc(<String, dynamic>{
+        'jsonrpc': '2.0',
+        'id': nextId++,
+        'method': 'tools/list',
+        'params': <String, dynamic>{},
+      });
+      final tools =
+          ((listBody['result'] as Map<String, dynamic>)['tools'] as List)
+              .cast<Map<String, dynamic>>();
+      final queryTool = tools.singleWhere((t) => t['name'] == 'gcm_query');
+      final qAnn = (queryTool['annotations'] as Map).cast<String, dynamic>();
+      expect(qAnn['readOnlyHint'], isTrue);
+      expect(qAnn['destructiveHint'], isFalse);
+      expect(qAnn['idempotentHint'], isTrue);
+
+      // 2. gcm_help({}) 的 content 包含 catalogRevision、tool names 与 required
+      final helpAll = await callTool('gcm_help', <String, dynamic>{});
+      final helpAllText =
+          ((helpAll['content'] as List).single as Map)['text'] as String;
+      expect(helpAllText, contains('catalogRevision'));
+      expect(helpAllText, contains('container_inspect'));
+      final helpAllStructured = (helpAll['structuredContent'] as Map)
+          .cast<String, dynamic>();
+      final containerList =
+          ((helpAllStructured['domains'] as Map)['container'] as List)
+              .cast<Map<String, dynamic>>();
+      final inspectSummary = containerList.singleWhere(
+        (t) => t['name'] == 'container_inspect',
+      );
+      expect(inspectSummary['required'], ['id']);
+
+      // 3. gcm_help({query: 'status'}) 过滤匹配项
+      final helpQuery = await callTool('gcm_help', <String, dynamic>{
+        'query': 'status',
+      });
+      expect(helpQuery['isError'], isNot(true));
+      final queryStructured = (helpQuery['structuredContent'] as Map)
+          .cast<String, dynamic>();
+      expect(queryStructured['query'], 'status');
+      expect(queryStructured['totalTools'], greaterThan(0));
+      final queryText =
+          ((helpQuery['content'] as List).single as Map)['text'] as String;
+      expect(queryText, contains('system_status'));
+
+      // 4. gcm_help({tools: [...]}) 批量返回定义并在 content 含 schema
+      final helpBatch = await callTool('gcm_help', <String, dynamic>{
+        'tools': ['system_status', 'container_inspect'],
+      });
+      expect(helpBatch['isError'], isNot(true));
+      final batchStructured = (helpBatch['structuredContent'] as Map)
+          .cast<String, dynamic>();
+      expect(batchStructured['mode'], 'tools');
+      expect((batchStructured['tools'] as List), hasLength(2));
+      final batchText =
+          ((helpBatch['content'] as List).single as Map)['text'] as String;
+      expect(batchText, contains('inputSchema'));
+
+      // 5. gcm_help({tool: 'container_inspect'}) content 包含完整 schema
+      final helpOne = await callTool('gcm_help', <String, dynamic>{
+        'tool': 'container_inspect',
+      });
+      final helpOneText =
+          ((helpOne['content'] as List).single as Map)['text'] as String;
+      expect(helpOneText, contains('inputSchema'));
+      expect(helpOneText, contains('outputSchema'));
+
+      // 6. gcm_query 允许只读工具 system_status 并包含完整 JSON 在 content
+      final qOk = await callTool('gcm_query', <String, dynamic>{
+        'tool': 'system_status',
+        'arguments': <String, dynamic>{},
+      });
+      expect(qOk['isError'], isNot(true));
+      final qOkText =
+          ((qOk['content'] as List).single as Map)['text'] as String;
+      expect(qOkText, contains('cliVersion'));
+
+      // 7. gcm_query 拒绝非只读工具并指引改用 gcm_call
+      final qReject = await callTool('gcm_query', <String, dynamic>{
+        'tool': 'container_stop',
+        'arguments': <String, dynamic>{'id': 'web'},
+      });
+      expect(qReject['isError'], isTrue);
+      final qRejectError =
+          ((qReject['structuredContent'] as Map)['error'] as Map)
+              .cast<String, dynamic>();
+      expect(qRejectError['code'], 'INVALID_ARGUMENT');
+      expect(qRejectError['hint'] as String, contains('gcm_call'));
+    });
   });
 }

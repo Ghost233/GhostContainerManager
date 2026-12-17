@@ -10,6 +10,11 @@ library;
 // initializing-formals lint cannot apply to private fields.
 // ignore_for_file: prefer_initializing_formals
 
+import 'dart:async';
+import 'dart:collection';
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:mcp_dart/mcp_dart.dart';
 
 import '../services/app_constants.dart';
@@ -23,6 +28,7 @@ import '../services/project_service.dart';
 import '../services/registry_service.dart';
 import '../services/system_service.dart';
 import 'tool_audit.dart';
+import 'tool_catalog.dart';
 import 'tool_registrar.dart';
 import 'tools/catalog_tools.dart';
 
@@ -44,8 +50,16 @@ class GcmMcpServer {
     this.path = '/mcp',
     this.enableJsonResponse = false,
     this.appVersion = gcmAppVersion,
+    this.allowedOrigins = const <String>{},
+    this.maxSessions = defaultMaxSessions,
+    this.sessionIdleTtl = defaultSessionIdleTtl,
+    this.maxRequestBodyBytes = defaultMaxRequestBodyBytes,
+    this.bodyReadTimeout = defaultBodyReadTimeout,
+    this.onMutation,
     McpToolAuditor? auditor,
-  }) : _systemService = systemService,
+  }) : assert(maxSessions > 0),
+       assert(maxRequestBodyBytes > 0),
+       _systemService = systemService,
        _containerService = containerService,
        _imageService = imageService,
        _mountService = mountService,
@@ -58,6 +72,18 @@ class GcmMcpServer {
 
   /// Default MCP HTTP port (settings page default, issue #16 验收 4).
   static const int defaultPort = 35731;
+
+  /// Default maximum concurrent HTTP sessions before LRU idle eviction.
+  static const int defaultMaxSessions = 64;
+
+  /// Default session idle TTL.
+  static const Duration defaultSessionIdleTtl = Duration(minutes: 30);
+
+  /// Default maximum request body size (4 MiB).
+  static const int defaultMaxRequestBodyBytes = 4 * 1024 * 1024;
+
+  /// Default request body read timeout.
+  static const Duration defaultBodyReadTimeout = Duration(seconds: 30);
 
   /// Application version reported in the MCP handshake. Same source as the
   /// settings page「关于」区块（issue #32）：[gcmAppVersion]，构建时由
@@ -98,40 +124,55 @@ class GcmMcpServer {
   /// Test hook: return plain JSON responses instead of SSE streams.
   final bool enableJsonResponse;
 
-  StreamableMcpServer? _transport;
+  /// Explicit Origin allowlist. Empty by default: any request carrying an
+  /// `Origin` header is rejected with 403.
+  final Set<String> allowedOrigins;
+
+  /// Maximum concurrent sessions before LRU eviction.
+  final int maxSessions;
+
+  /// Idle TTL after which an inactive session is evicted and closed.
+  final Duration sessionIdleTtl;
+
+  /// Maximum request body size in bytes (4 MiB default -> 413).
+  final int maxRequestBodyBytes;
+
+  /// Timeout for reading the request body (30s default -> 408).
+  final Duration bodyReadTimeout;
+
+  /// Optional callback invoked after any successful non-read-only tool call,
+  /// receiving the tool's domain name (e.g. `'container'`, `'project'`).
+  final void Function(String domain)? onMutation;
+
+  HttpServer? _frontendServer;
+  HttpClient? _proxyClient;
+  StreamableMcpServer? _backendTransport;
+  ToolCallbackRegistry? _cachedAuditedRegistry;
+  final LinkedHashMap<String, Timer> _sessionTimers =
+      LinkedHashMap<String, Timer>();
 
   /// Port actually bound (differs from [port] when port 0 was requested).
-  int get boundPort => _transport?.boundPort ?? port;
+  int get boundPort => _frontendServer?.port ?? port;
 
-  bool get running => _transport != null;
+  bool get running => _frontendServer != null;
 
-  /// Builds a protocol server with the slim two-tool surface registered.
-  /// Exposed so the stdio path and tests can attach their own transports.
-  ///
-  /// 精简注册模式（2026-10-26 用户拍板）：tools/list 只暴露 gcm_help 与
-  /// gcm_call；35 个业务工具收集进 [ToolCallbackRegistry]，由 gcm_call
-  /// 按名分发。业务工具的 callback 仍经 AuditedMcpServer 审计包装——
-  /// 分发时调用的是 registry 里未包装的原始 callback，审计由 gcm_call
-  /// 自身注册时的包装覆盖（记录名为 gcm_call；工具粒度的审计见
-  /// [GcmMcpServer._auditedRegistry]）。
+  /// Builds a protocol server with the slim entry surface registered.
+  /// Exposed so tests can attach their own transports.
   McpServer buildServer() {
-    final server = AuditedMcpServer(
+    final server = McpServer(
       serverInfo,
-      auditor: auditor,
       options: McpServerOptions(
         instructions:
             'Provides container management on macOS. The selected workflow uses '
             'Docker-compatible interfaces and standard Docker Compose, independent '
             'of the underlying engine. This server '
-            'exposes exactly two tools: gcm_help lists every available '
-            'management tool (grouped by domain, with parameters and risk '
-            'annotations), and gcm_call invokes one of them by name. Always '
+            'exposes gcm_help, gcm_query (read-only tools), and gcm_call. Always '
             'call gcm_help first to discover tool names and arguments. '
             'Every gcm_help response carries a catalogRevision hash: cache '
             'the catalog by it and re-fetch with gcm_help only when it '
             'changes. For containers belonging to a project, read or create a '
             'project-maintained Docker Compose file and environment configuration to fix '
-            'runtime parameters. Validate with docker compose config and prefer '
+            'runtime parameters. Validate with compose_config and prefer '
             'standard Docker Compose for declared services through compose_up. Direct '
             'container_create and project_test remain available, but their effective '
             'project runtime parameters must match that configuration; update it '
@@ -171,15 +212,17 @@ class GcmMcpServer {
             'pending when it cannot be performed or verified.',
       ),
     );
-    registerCatalogTools(server, _auditedRegistry(server));
+    registerCatalogTools(server, _auditedRegistry());
     return server;
   }
 
-  /// Collects business-tool definitions, re-registering each with the same
-  /// audit wrapper the direct-registration path produced (tool name,
-  /// success, duration — no arguments/results). Metadata is re-registered
-  /// verbatim so the audited registry keeps the full definition snapshot.
-  ToolCallbackRegistry _auditedRegistry(AuditedMcpServer server) {
+  /// Collects business-tool definitions once and wraps each with audit
+  /// recording (single record per business call, no double-accounting) and
+  /// [onMutation] notification for successful non-read-only calls.
+  ToolCallbackRegistry _auditedRegistry() {
+    final existing = _cachedAuditedRegistry;
+    if (existing != null) return existing;
+
     final raw = buildBusinessToolRegistry(
       systemService: _systemService,
       containerService: _containerService,
@@ -193,6 +236,8 @@ class GcmMcpServer {
     );
     final audited = ToolCallbackRegistry();
     for (final tool in raw.tools.values) {
+      final domain = catalogEntryByName(tool.name)?.domain;
+      final isReadOnly = tool.annotations?.readOnlyHint ?? false;
       audited.registerTool(
         tool.name,
         title: tool.title,
@@ -208,6 +253,9 @@ class GcmMcpServer {
           try {
             final result = await tool.callback(args, extra);
             succeeded = !result.isError;
+            if (succeeded && !isReadOnly && domain != null) {
+              onMutation?.call(domain);
+            }
             return result;
           } finally {
             stopwatch.stop();
@@ -221,28 +269,299 @@ class GcmMcpServer {
         },
       );
     }
+    _cachedAuditedRegistry = audited;
     return audited;
   }
 
-  /// Starts the Streamable HTTP transport on 127.0.0.1.
+  /// Starts the Streamable HTTP transport on [host]:[port] behind a security
+  /// and session-management HTTP front-end.
   Future<void> start() async {
-    if (_transport != null) {
+    if (_frontendServer != null || _backendTransport != null) {
       throw StateError('MCP server already started');
     }
-    final transport = StreamableMcpServer(
+    final backend = StreamableMcpServer(
       serverFactory: (_) => buildServer(),
-      host: host,
-      port: port,
+      host: '127.0.0.1',
+      port: 0,
       path: path,
       enableJsonResponse: enableJsonResponse,
     );
-    await transport.start();
-    _transport = transport;
+    await backend.start();
+    try {
+      final frontend = await HttpServer.bind(host, port);
+      _backendTransport = backend;
+      _frontendServer = frontend;
+      _proxyClient = HttpClient()..findProxy = (_) => 'DIRECT';
+      frontend.listen(_handleHttpRequest);
+    } catch (_) {
+      await backend.stop();
+      rethrow;
+    }
   }
 
   Future<void> stop() async {
-    final transport = _transport;
-    _transport = null;
-    await transport?.stop();
+    for (final timer in _sessionTimers.values) {
+      timer.cancel();
+    }
+    _sessionTimers.clear();
+
+    final frontend = _frontendServer;
+    _frontendServer = null;
+    await frontend?.close(force: true);
+
+    final client = _proxyClient;
+    _proxyClient = null;
+    client?.close(force: true);
+
+    final backend = _backendTransport;
+    _backendTransport = null;
+    await backend?.stop();
   }
+
+  Future<void> _handleHttpRequest(HttpRequest request) async {
+    final backend = _backendTransport;
+    final client = _proxyClient;
+    if (backend == null || client == null) {
+      await _writeTextResponse(
+        request.response,
+        HttpStatus.serviceUnavailable,
+        'Service Unavailable',
+      );
+      return;
+    }
+
+    if (!_isAllowedHost(request.headers.value(HttpHeaders.hostHeader))) {
+      await _writeTextResponse(
+        request.response,
+        HttpStatus.forbidden,
+        'Forbidden: blocked by DNS rebinding protection',
+      );
+      return;
+    }
+
+    final origin = request.headers.value('origin');
+    final originAllowed = origin != null && allowedOrigins.contains(origin);
+    if (origin != null && !originAllowed) {
+      await _writeTextResponse(
+        request.response,
+        HttpStatus.forbidden,
+        'Forbidden: origin not allowed',
+      );
+      return;
+    }
+
+    List<int>? bodyBytes;
+    if (request.method == 'POST' || request.method == 'PUT') {
+      if (request.contentLength > maxRequestBodyBytes) {
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.requestEntityTooLarge,
+          'Payload Too Large',
+        );
+        return;
+      }
+      try {
+        bodyBytes = await _readBodyWithLimits(request);
+      } on _BodyTooLargeException {
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.requestEntityTooLarge,
+          'Payload Too Large',
+        );
+        return;
+      } on TimeoutException {
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.requestTimeout,
+          'Request Timeout',
+        );
+        return;
+      }
+    }
+
+    final incomingSessionId = request.headers.value('mcp-session-id');
+    if (incomingSessionId != null &&
+        _sessionTimers.containsKey(incomingSessionId)) {
+      _touchSession(incomingSessionId);
+    }
+
+    final query = request.uri.hasQuery ? '?${request.uri.query}' : '';
+    final targetUri = Uri.parse(
+      'http://127.0.0.1:${backend.boundPort}${request.uri.path}$query',
+    );
+    HttpClientRequest? backendReq;
+    try {
+      backendReq = await client.openUrl(request.method, targetUri);
+      backendReq.followRedirects = false;
+      request.headers.forEach((name, values) {
+        final lower = name.toLowerCase();
+        if (lower == 'host' || lower == 'content-length') return;
+        if (lower == 'origin' && !originAllowed) return;
+        for (final value in values) {
+          backendReq!.headers.add(name, value);
+        }
+      });
+      backendReq.headers.set('host', '127.0.0.1:${backend.boundPort}');
+      if (bodyBytes != null) {
+        backendReq.contentLength = bodyBytes.length;
+        backendReq.add(bodyBytes);
+      }
+
+      final backendRes = await backendReq.close();
+      final responseSessionId = backendRes.headers.value('mcp-session-id');
+      if (responseSessionId != null &&
+          request.method == 'POST' &&
+          incomingSessionId == null) {
+        _registerSession(responseSessionId);
+      } else if (request.method == 'DELETE' &&
+          incomingSessionId != null &&
+          backendRes.statusCode < 400) {
+        _sessionTimers.remove(incomingSessionId)?.cancel();
+      }
+
+      request.response.statusCode = backendRes.statusCode;
+      final isSse =
+          backendRes.headers.contentType?.mimeType == 'text/event-stream';
+      backendRes.headers.forEach((name, values) {
+        final lower = name.toLowerCase();
+        if (lower == 'transfer-encoding' || lower == 'content-length') return;
+        if (!originAllowed && lower.startsWith('access-control-')) return;
+        for (final value in values) {
+          request.response.headers.add(name, value);
+        }
+      });
+
+      if (isSse) {
+        request.response.bufferOutput = false;
+      }
+
+      await for (final chunk in backendRes) {
+        request.response.add(chunk);
+        if (isSse) {
+          await request.response.flush();
+        }
+      }
+      await request.response.close();
+    } on Object {
+      backendReq?.abort();
+      try {
+        request.response.statusCode = HttpStatus.badGateway;
+        await request.response.close();
+      } on Object {
+        // Response may already be closed/aborted by client disconnect.
+      }
+    }
+  }
+
+  bool _isAllowedHost(String? hostHeader) {
+    if (hostHeader == null || hostHeader.trim().isEmpty) return false;
+    final trimmed = hostHeader.trim().toLowerCase();
+    final String hostname;
+    if (trimmed.startsWith('[')) {
+      final closeIdx = trimmed.indexOf(']');
+      if (closeIdx <= 1) return false;
+      hostname = trimmed.substring(1, closeIdx);
+    } else {
+      final colonIdx = trimmed.indexOf(':');
+      hostname = colonIdx == -1 ? trimmed : trimmed.substring(0, colonIdx);
+    }
+    return hostname == '127.0.0.1' ||
+        hostname == 'localhost' ||
+        hostname == '::1' ||
+        hostname == host.toLowerCase();
+  }
+
+  Future<List<int>> _readBodyWithLimits(HttpRequest request) async {
+    final builder = BytesBuilder(copy: false);
+    var total = 0;
+    final completer = Completer<List<int>>();
+    late final StreamSubscription<List<int>> sub;
+    final timer = Timer(bodyReadTimeout, () {
+      if (!completer.isCompleted) {
+        sub.pause();
+        completer.completeError(TimeoutException('Body read timeout'));
+      }
+    });
+
+    sub = request.listen(
+      (chunk) {
+        total += chunk.length;
+        if (total > maxRequestBodyBytes) {
+          timer.cancel();
+          sub.pause();
+          if (!completer.isCompleted) {
+            completer.completeError(const _BodyTooLargeException());
+          }
+          return;
+        }
+        builder.add(chunk);
+      },
+      onError: (Object error, StackTrace stack) {
+        timer.cancel();
+        if (!completer.isCompleted) {
+          completer.completeError(error, stack);
+        }
+      },
+      onDone: () {
+        timer.cancel();
+        if (!completer.isCompleted) {
+          completer.complete(builder.takeBytes());
+        }
+      },
+      cancelOnError: true,
+    );
+
+    return completer.future;
+  }
+
+  void _registerSession(String sessionId) {
+    _touchSession(sessionId);
+    while (_sessionTimers.length > maxSessions) {
+      final oldestId = _sessionTimers.keys.first;
+      _evictSession(oldestId);
+    }
+  }
+
+  void _touchSession(String sessionId) {
+    _sessionTimers.remove(sessionId)?.cancel();
+    _sessionTimers[sessionId] = Timer(
+      sessionIdleTtl,
+      () => _evictSession(sessionId),
+    );
+  }
+
+  void _evictSession(String sessionId) {
+    _sessionTimers.remove(sessionId)?.cancel();
+    final backend = _backendTransport;
+    final client = _proxyClient;
+    if (backend == null || client == null) return;
+    unawaited(() async {
+      try {
+        final req = await client.deleteUrl(
+          Uri.parse('http://127.0.0.1:${backend.boundPort}$path'),
+        );
+        req.headers.set('host', '127.0.0.1:${backend.boundPort}');
+        req.headers.set('mcp-session-id', sessionId);
+        final res = await req.close().timeout(const Duration(seconds: 2));
+        await res.drain<void>();
+      } on Object {
+        // Best-effort cleanup when evicting idle/overflow sessions.
+      }
+    }());
+  }
+
+  Future<void> _writeTextResponse(
+    HttpResponse response,
+    int statusCode,
+    String body,
+  ) async {
+    response
+      ..statusCode = statusCode
+      ..write(body);
+    await response.close();
+  }
+}
+
+class _BodyTooLargeException implements Exception {
+  const _BodyTooLargeException();
 }

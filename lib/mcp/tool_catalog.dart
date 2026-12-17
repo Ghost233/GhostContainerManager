@@ -147,12 +147,13 @@ class ToolCatalogEntry {
   final Map<String, Object?>? meta;
 
   /// gcm_help 目录输出形状（精简模式下 schema 不进 tools/list，
-  /// 目录条目承载名称/描述/注解）。
+  /// 目录条目承载名称/描述/必填参数/注解）。
   Map<String, Object?> toJson() => <String, Object?>{
     'name': name,
     'domain': domain,
     'title': title,
     'description': description,
+    'required': inputSchema.required ?? const <String>[],
     'annotations': <String, Object?>{
       'readOnlyHint': annotations.readOnlyHint,
       'destructiveHint': annotations.destructiveHint,

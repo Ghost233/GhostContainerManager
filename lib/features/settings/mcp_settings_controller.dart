@@ -14,11 +14,14 @@ library;
 // ignore_for_file: prefer_initializing_formals
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
 import '../../mcp/mcp_server.dart';
 import '../../mcp/tool_audit.dart';
+import '../../services/app_constants.dart';
 import '../../services/compose_service.dart';
 import '../../services/container_service.dart';
 import '../../services/image_service.dart';
@@ -41,6 +44,9 @@ class McpSettingsController extends ChangeNotifier {
     RegistryService? registryService,
     KubernetesService? kubernetesService,
     McpToolAuditor? auditor,
+    File? settingsFile,
+    File? endpointFile,
+    this.onMutation,
   }) : _systemService = systemService,
        _containerService = containerService,
        _imageService = imageService,
@@ -51,10 +57,24 @@ class McpSettingsController extends ChangeNotifier {
        _registryService = registryService,
        _kubernetesService = kubernetesService,
        _auditor = auditor ?? McpToolAuditor(),
-       _ownsAuditor = auditor == null {
+       _ownsAuditor = auditor == null,
+       _settingsFile =
+           settingsFile ?? _defaultAppSupportFile('mcp-settings.json'),
+       _endpointFile =
+           endpointFile ?? _defaultAppSupportFile('mcp-endpoint.json') {
+    _loadSettings();
     _auditorSub = _auditor.changes.listen((_) {
       if (!_disposed) notifyListeners();
     });
+  }
+
+  static File? _defaultAppSupportFile(String fileName) {
+    if (Platform.environment['FLUTTER_TEST'] == 'true') return null;
+    final home = Platform.environment['HOME'];
+    if (home == null || home.isEmpty) return null;
+    return File(
+      '$home/Library/Application Support/com.ghost233.ghostcontainermanager/$fileName',
+    );
   }
 
   final SystemService _systemService;
@@ -70,6 +90,9 @@ class McpSettingsController extends ChangeNotifier {
 
   /// 缺省自建 auditor 时由本控制器负责释放（E04）。
   final bool _ownsAuditor;
+  final File? _settingsFile;
+  final File? _endpointFile;
+  final void Function(String domain)? onMutation;
   StreamSubscription<void>? _auditorSub;
   bool _disposed = false;
   GcmMcpServer? _server;
@@ -108,6 +131,7 @@ class McpSettingsController extends ChangeNotifier {
   Future<void> setEnabled(bool value) async {
     if (_busy || _disposed || enabled == value) return;
     enabled = value;
+    _persistSettings();
     await sync();
   }
 
@@ -119,6 +143,7 @@ class McpSettingsController extends ChangeNotifier {
       } else {
         port = value;
       }
+      _persistSettings();
     });
   }
 
@@ -150,6 +175,7 @@ class McpSettingsController extends ChangeNotifier {
       kubernetesService: _kubernetesService,
       port: requestedPort,
       auditor: _auditor,
+      onMutation: onMutation,
     );
     // Bind the replacement first so a conflict keeps existing sessions live.
     await server.start();
@@ -160,18 +186,83 @@ class McpSettingsController extends ChangeNotifier {
     final previous = _server;
     _server = server;
     port = requestedPort;
+    _writeEndpointFile(server.boundPort);
     await previous?.stop();
   }
 
   Future<void> _stop() async {
     final server = _server;
     _server = null;
+    _deleteEndpointFileIfOwned();
     await server?.stop();
+  }
+
+  void _loadSettings() {
+    final file = _settingsFile;
+    if (file == null || !file.existsSync()) return;
+    try {
+      final decoded = jsonDecode(file.readAsStringSync());
+      if (decoded is! Map) return;
+      final savedEnabled = decoded['enabled'];
+      if (savedEnabled is bool) enabled = savedEnabled;
+      final savedPort = decoded['port'];
+      if (savedPort is int && savedPort >= 1 && savedPort <= 65535) {
+        port = savedPort;
+      }
+    } on Object {
+      // Ignore corrupt settings file and keep safe defaults.
+    }
+  }
+
+  void _persistSettings() {
+    final file = _settingsFile;
+    if (file == null) return;
+    _writeFileAtomic(
+      file,
+      jsonEncode(<String, Object?>{'enabled': enabled, 'port': port}),
+    );
+  }
+
+  void _writeEndpointFile(int actualPort) {
+    final file = _endpointFile;
+    if (file == null) return;
+    _writeFileAtomic(
+      file,
+      jsonEncode(<String, Object?>{
+        'url': 'http://127.0.0.1:$actualPort/mcp',
+        'port': actualPort,
+        'pid': pid,
+        'version': gcmAppVersion,
+      }),
+    );
+  }
+
+  void _deleteEndpointFileIfOwned() {
+    final file = _endpointFile;
+    if (file == null || !file.existsSync()) return;
+    try {
+      final decoded = jsonDecode(file.readAsStringSync());
+      if (decoded is Map && decoded['pid'] == pid) {
+        file.deleteSync();
+      }
+    } on Object {
+      // Best-effort cleanup; ignore concurrent deletion or corrupt JSON.
+    }
+  }
+
+  void _writeFileAtomic(File target, String contents) {
+    target.parent.createSync(recursive: true);
+    final temp = File(
+      '${target.path}.tmp.$pid.${DateTime.now().microsecondsSinceEpoch}',
+    );
+    temp.writeAsStringSync(contents, flush: true);
+    temp.renameSync(target.path);
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _deleteEndpointFileIfOwned();
     unawaited(
       _stop().catchError((Object error) {
         debugPrint('MCP server 停止失败：$error');

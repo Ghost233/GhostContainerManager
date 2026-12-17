@@ -100,23 +100,28 @@ void registerProjectTools(
             (key, value) => MapEntry(key as String, value as String),
           ) ??
           const <String, String>{};
-      final result = await _withCancellation(extra, (cancellation) {
+      final throttler = _ProgressThrottler(extra);
+      final result = await _withCancellation(extra, (cancellation) async {
         var lines = 0;
-        return projectService.buildProject(
-          project: args['project'] as String?,
-          path: args['path'] as String?,
-          name: args['name'] as String,
-          dockerfile: args['dockerfile'] as String?,
-          context: args['context'] as String?,
-          buildArgs: buildArgs,
-          skipTests: args['skipTests'] as bool? ?? true,
-          noCache: args['noCache'] as bool? ?? false,
-          cancellation: cancellation,
-          onProgress: (line) {
-            lines += 1;
-            _sendProgress(extra, lines.toDouble(), message: line);
-          },
-        );
+        try {
+          return await projectService.buildProject(
+            project: args['project'] as String?,
+            path: args['path'] as String?,
+            name: args['name'] as String,
+            dockerfile: args['dockerfile'] as String?,
+            context: args['context'] as String?,
+            buildArgs: buildArgs,
+            skipTests: args['skipTests'] as bool? ?? true,
+            noCache: args['noCache'] as bool? ?? false,
+            cancellation: cancellation,
+            onProgress: (line) {
+              lines += 1;
+              throttler.emit(lines.toDouble(), message: line);
+            },
+          );
+        } finally {
+          throttler.flush();
+        }
       });
       final data = result.toJson();
       if (result.failureLogPath != null) {
@@ -444,20 +449,25 @@ void registerProjectTools(
     service,
     'project_publish',
     callback: (args, extra) => guardToolCall(() async {
-      final result = await _withCancellation(extra, (cancellation) {
+      final throttler = _ProgressThrottler(extra);
+      final result = await _withCancellation(extra, (cancellation) async {
         var lines = 0;
-        return projectService.publishProject(
-          project: args['project'] as String?,
-          path: args['path'] as String?,
-          name: args['name'] as String,
-          deleteLocal: args['deleteLocal'] as bool? ?? false,
-          expectedImageId: args['expectedImageId'] as String?,
-          cancellation: cancellation,
-          onProgress: (line) {
-            lines += 1;
-            _sendProgress(extra, lines.toDouble(), message: line);
-          },
-        );
+        try {
+          return await projectService.publishProject(
+            project: args['project'] as String?,
+            path: args['path'] as String?,
+            name: args['name'] as String,
+            deleteLocal: args['deleteLocal'] as bool? ?? false,
+            expectedImageId: args['expectedImageId'] as String?,
+            cancellation: cancellation,
+            onProgress: (line) {
+              lines += 1;
+              throttler.emit(lines.toDouble(), message: line);
+            },
+          );
+        } finally {
+          throttler.flush();
+        }
       });
       return (
         data: result.toJson(),
@@ -470,18 +480,23 @@ void registerProjectTools(
     service,
     'project_restore',
     callback: (args, extra) => guardToolCall(() async {
-      final result = await _withCancellation(extra, (cancellation) {
+      final throttler = _ProgressThrottler(extra);
+      final result = await _withCancellation(extra, (cancellation) async {
         var lines = 0;
-        return projectService.restoreProject(
-          project: args['project'] as String?,
-          path: args['path'] as String?,
-          name: args['name'] as String,
-          cancellation: cancellation,
-          onProgress: (line) {
-            lines += 1;
-            _sendProgress(extra, lines.toDouble(), message: line);
-          },
-        );
+        try {
+          return await projectService.restoreProject(
+            project: args['project'] as String?,
+            path: args['path'] as String?,
+            name: args['name'] as String,
+            cancellation: cancellation,
+            onProgress: (line) {
+              lines += 1;
+              throttler.emit(lines.toDouble(), message: line);
+            },
+          );
+        } finally {
+          throttler.flush();
+        }
       });
       return (
         data: result.toJson(),
@@ -519,6 +534,54 @@ Future<T> _withCancellation<T>(
     // StreamController.close() waits for a listener that may never have been
     // attached (short operations do not need to subscribe to cancellation).
     unawaited(cancellation.close());
+  }
+}
+
+class _ProgressThrottler {
+  _ProgressThrottler(this._extra);
+
+  static const Duration _minInterval = Duration(milliseconds: 100);
+
+  final RequestHandlerExtra _extra;
+  DateTime? _lastSentAt;
+  Timer? _timer;
+  double? _pendingProgress;
+  String? _pendingMessage;
+
+  void emit(double progress, {String? message}) {
+    if (_extra.meta?['progressToken'] == null) return;
+    _pendingProgress = progress;
+    _pendingMessage = message;
+    final now = DateTime.now();
+    final last = _lastSentAt;
+    if (last == null || now.difference(last) >= _minInterval) {
+      _sendNow(now);
+    } else {
+      _timer ??= Timer(_minInterval - now.difference(last), () {
+        _timer = null;
+        if (_pendingProgress != null) {
+          _sendNow(DateTime.now());
+        }
+      });
+    }
+  }
+
+  void flush() {
+    _timer?.cancel();
+    _timer = null;
+    if (_pendingProgress != null) {
+      _sendNow(DateTime.now());
+    }
+  }
+
+  void _sendNow(DateTime now) {
+    final progress = _pendingProgress;
+    if (progress == null) return;
+    final message = _pendingMessage;
+    _pendingProgress = null;
+    _pendingMessage = null;
+    _lastSentAt = now;
+    _sendProgress(_extra, progress, message: message);
   }
 }
 

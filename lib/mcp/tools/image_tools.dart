@@ -142,19 +142,45 @@ void registerImageTools(ToolRegistrar service, ImageService imageService) {
         unawaited(imageService.cancelPull(pullId));
       });
       try {
+        var step = 0;
+        var lastProgress = -1.0;
         final outcome = await imageService.pull(
           reference: args['reference'] as String,
           platform: args['platform'] as String?,
           pullId: pullId,
           onProgress: (progress) {
-            unawaited(
-              extra.sendProgress(
-                progress.fraction ?? 0,
-                total: 1,
-                message:
-                    progress.description ?? '${progress.completedBytes} 字节已拉取',
-              ),
-            );
+            if (extra.meta?['progressToken'] == null) return;
+            final fraction = progress.fraction;
+            final double nextProgress;
+            final double? total;
+            if (fraction != null) {
+              if (fraction <= lastProgress) return;
+              nextProgress = fraction;
+              total = 1;
+            } else {
+              step += 1;
+              final candidate = step.toDouble();
+              nextProgress = candidate > lastProgress
+                  ? candidate
+                  : lastProgress + 1.0;
+              total = null;
+            }
+            lastProgress = nextProgress;
+            try {
+              unawaited(
+                extra
+                    .sendProgress(
+                      nextProgress,
+                      total: total,
+                      message:
+                          progress.description ??
+                          '${progress.completedBytes} 字节已拉取',
+                    )
+                    .catchError((Object _) {}),
+              );
+            } on StateError {
+              // Client disconnected before pull finished.
+            }
           },
         );
         switch (outcome) {

@@ -56,5 +56,19 @@ void main() {
       await sub.cancel();
       await auditor.dispose();
     });
+
+    test('record after dispose does not throw StateError', () async {
+      final auditor = McpToolAuditor();
+      await auditor.dispose();
+      expect(
+        () => auditor.recordCall(
+          tool: 'late_tool',
+          succeeded: true,
+          duration: Duration.zero,
+        ),
+        returnsNormally,
+      );
+      expect(auditor.records.single.tool, 'late_tool');
+    });
   });
 }

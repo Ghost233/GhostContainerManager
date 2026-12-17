@@ -35,16 +35,18 @@ CallToolResult _mapFailure(Object error) {
 
 /// Wraps a service call into a [CallToolResult], applying the tool-error
 /// layer of the two-layer error model. The success path returns a
-/// human-readable one-line summary as content (review P1: no auto-filled
-/// JSON dump) plus the data as structuredContent. Also imported by the
-/// network/mount/compose domains — keep this signature stable for them.
+/// human-readable summary followed by the JSON-encoded structured payload so
+/// content-only MCP clients see full data while keeping structuredContent
+/// unchanged. Also imported by the other tool domains — keep signature stable.
 Future<CallToolResult> guardToolCall(
   Future<({Map<String, Object?> data, String summary})> Function() body,
 ) async {
   try {
     final (:data, :summary) = await body();
+    final encoded = jsonEncode(data);
+    final text = summary.isEmpty ? encoded : '$summary\n$encoded';
     return CallToolResult(
-      content: [TextContent(text: summary)],
+      content: [TextContent(text: text)],
       structuredContent: data,
     );
   } catch (e) {

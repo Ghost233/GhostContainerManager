@@ -123,8 +123,8 @@ void main() {
     });
     final tools = (body['result'] as Map<String, dynamic>)['tools'] as List;
     final names = tools.map((t) => (t as Map)['name']).toSet();
-    // 精简注册模式：tools/list 只有 gcm_help/gcm_call 两个入口。
-    expect(names, <String>{'gcm_help', 'gcm_call'});
+    // 精简注册模式：tools/list 暴露 gcm_help、gcm_query、gcm_call。
+    expect(names, <String>{'gcm_help', 'gcm_query', 'gcm_call'});
 
     final helpBody = await rpc(<String, dynamic>{
       'jsonrpc': '2.0',

@@ -97,13 +97,11 @@ void main() {
     );
     expect((callBody?['result'] as Map)['isError'], isNot(true));
 
-    // 精简模式：gcm_call 入口与分发的业务工具各记一条审计。
-    expect(server.recentCalls, hasLength(2));
-    final record = server.recentCalls.firstWhere(
-      (r) => r.tool == 'system_status',
-    );
+    // 无双重记账：每次业务工具调用只记一条业务工具名，capacity 20 可完整保留 20 条。
+    expect(server.recentCalls, hasLength(1));
+    final record = server.recentCalls.single;
+    expect(record.tool, 'system_status');
     expect(record.succeeded, isTrue);
     expect(record.duration, isA<Duration>());
-    expect(server.recentCalls.any((r) => r.tool == 'gcm_call'), isTrue);
   });
 }

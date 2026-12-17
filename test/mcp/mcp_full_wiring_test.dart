@@ -336,8 +336,8 @@ void main() {
       );
       final tools = (listBody?['result'] as Map)['tools'] as List;
       final names = tools.map((t) => (t as Map)['name'] as String).toSet();
-      // 精简注册模式（2026-10-26 用户拍板）：tools/list 只暴露两个入口工具。
-      expect(names, <String>{'gcm_help', 'gcm_call'});
+      // 精简注册模式：tools/list 暴露 gcm_help、gcm_query 与 gcm_call。
+      expect(names, <String>{'gcm_help', 'gcm_query', 'gcm_call'});
 
       final (helpBody, _, _) = await rpc(
         <String, dynamic>{
