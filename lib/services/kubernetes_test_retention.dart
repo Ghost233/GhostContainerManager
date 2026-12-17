@@ -18,7 +18,7 @@ extension KubernetesTestRetention on KubernetesService {
     final baseMs = testObservationInterval.inMilliseconds;
     final step = observationFailures > 0
         ? const [1, 2, 5, 15, 30, 60][observationFailures.clamp(0, 5)]
-        : (baseMs >= 200 ? const [1, 2, 5, 10, 15][pollCount.clamp(0, 4)] : 1);
+        : (baseMs >= 1000 ? const [1, 2, 5, 10, 15][pollCount.clamp(0, 4)] : 1);
     final delayMs = (baseMs * step).clamp(1, 60000);
     late final Timer timer;
     timer = Timer(Duration(milliseconds: delayMs), () async {
