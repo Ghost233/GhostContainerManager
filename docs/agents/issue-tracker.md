@@ -2,6 +2,14 @@
 
 当前仓库 `Ghost233/GhostContainerManager` 的 issue 和规格保存在 GitHub Issues 中。所有操作使用 `gh` CLI。
 
+## 账号护栏
+
+本机 GitHub 操作固定使用 `Ghost233`。调用 `gh` 前显式设置本仓库的 `GH_CONFIG_DIR`，并清除 `GH_TOKEN` 与 `GITHUB_TOKEN` 覆盖，再核验实际登录账号：
+
+```sh
+env -u GH_TOKEN -u GITHUB_TOKEN GH_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gh-profiles/Ghost233" gh auth status
+```
+
 ## 约定
 
 - **创建 issue**：`gh issue create --title "..." --body-file <正文文件>`。多行正文先写入文件，再传给 `--body-file`。
