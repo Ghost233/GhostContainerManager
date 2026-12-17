@@ -102,7 +102,10 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       if (mounted) _refreshSignal.value++;
     });
     final bridge = widget.bridge ?? DockerContainerBridge();
-    _systemService = SystemService(bridge: bridge);
+    _systemService = SystemService(
+      bridge: bridge,
+      onChanged: () => _resourceEvents.emitOne(ResourceDomain.system),
+    );
     _containerService = ContainerService(
       bridge: bridge,
       events: _resourceEvents,
@@ -128,6 +131,10 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       containerService: _containerService,
       bridge: bridge,
       onChanged: () => _resourceEvents.emitOne(ResourceDomain.mounts),
+      readProtection: (kind) => _projectService.readResourceProtection(
+        kind,
+        kubernetes: _kubernetesService,
+      ),
     );
     _networkService = NetworkService(
       bridge: bridge,
@@ -322,6 +329,8 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
                 compose: _composeService,
                 projects: _projectService,
                 kubernetes: _kubernetesService,
+                system: _systemService,
+                registry: _registryService,
                 layout: _layout,
                 refreshSignal: _refreshSignal,
                 initialIndex: kSidebarItems.indexOf(startPage),

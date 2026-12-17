@@ -140,6 +140,10 @@ class _AppShellState extends State<AppShell> {
   late final StreamSubscription<String> _navigationSubscription;
   late final StreamSubscription<String> _errorSubscription;
   final ValueNotifier<int> _refreshTick = ValueNotifier<int>(0);
+  final ValueNotifier<String?> _selectContainerId = ValueNotifier<String?>(
+    null,
+  );
+  final ValueNotifier<String?> _runImageRequest = ValueNotifier<String?>(null);
   final List<Widget?> _pages = List<Widget?>.filled(
     GcmRoute.values.length,
     null,
@@ -222,6 +226,14 @@ class _AppShellState extends State<AppShell> {
   }
 
   void _openContainer(String id) {
+    _selectContainerId.value = null;
+    _selectContainerId.value = id;
+    _selectRoute(GcmRoute.containers);
+  }
+
+  void _runFromImage(String imageRef) {
+    _runImageRequest.value = null;
+    _runImageRequest.value = imageRef;
     _selectRoute(GcmRoute.containers);
   }
 
@@ -570,6 +582,8 @@ class _AppShellState extends State<AppShell> {
     unawaited(_navigationSubscription.cancel());
     unawaited(_errorSubscription.cancel());
     _refreshTick.dispose();
+    _selectContainerId.dispose();
+    _runImageRequest.dispose();
     if (widget.layout == null) _layout.dispose();
     super.dispose();
   }
@@ -720,6 +734,8 @@ class _AppShellState extends State<AppShell> {
           },
           controller: widget.readiness,
           onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
+          selectContainerId: _selectContainerId,
+          runImageRequest: _runImageRequest,
         );
       case GcmRoute.kubernetes:
         return KubernetesPage(
@@ -745,6 +761,9 @@ class _AppShellState extends State<AppShell> {
           ),
           controller: widget.readiness,
           onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
+          onRunFromImage: _runFromImage,
+          onOpenContainer: _openContainer,
+          onOpenDirectory: _openDirectory,
         );
       case GcmRoute.mounts:
         return MountsPage(
@@ -756,6 +775,7 @@ class _AppShellState extends State<AppShell> {
           ),
           controller: widget.readiness,
           onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
+          onOpenContainer: _openContainer,
         );
       case GcmRoute.networks:
         return NetworksPage(
@@ -765,8 +785,10 @@ class _AppShellState extends State<AppShell> {
             kind,
             kubernetes: widget.kubernetes,
           ),
+          containerService: widget.containers,
           controller: widget.readiness,
           onOpenRuntime: () => _selectRoute(GcmRoute.runtime),
+          onOpenContainer: _openContainer,
         );
       case GcmRoute.directories:
         return ManagementDirectoriesPage(
