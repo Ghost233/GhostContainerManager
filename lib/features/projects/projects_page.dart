@@ -16,6 +16,7 @@ import '../../services/image_footprint_service.dart';
 import '../../services/image_service.dart';
 import '../../services/kubernetes_service.dart';
 import '../../services/project_service.dart';
+import '../../ui/colors.dart';
 import '../../ui/text.dart';
 import '../containers/containers_page.dart' show AppOwnedTag;
 import '../system/readiness_controller.dart';
@@ -264,23 +265,25 @@ class _ProjectsPageState extends State<ProjectsPage> {
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 240),
-            child: SizedBox(
-              height: 32,
-              child: TextField(
-                controller: _searchController,
-                focusNode: _searchFocus,
-                decoration: const InputDecoration(
-                  hintText: '搜索项目',
-                  prefixIcon: Icon(Icons.search, size: 18),
-                  isDense: true,
-                  contentPadding: EdgeInsets.symmetric(vertical: 8),
-                  border: OutlineInputBorder(),
-                ),
-                style: theme.textTheme.bodySmall,
-                onChanged: (value) => setState(() => _search = value),
+            constraints: const BoxConstraints(maxWidth: 240, minHeight: 32),
+            child: TextField(
+              controller: _searchController,
+              focusNode: _searchFocus,
+              decoration: const InputDecoration(
+                hintText: '搜索项目',
+                prefixIcon: Icon(Icons.search, size: 18),
+                isDense: true,
+                contentPadding: EdgeInsets.symmetric(vertical: 8),
+                border: OutlineInputBorder(),
               ),
+              style: theme.textTheme.bodySmall,
+              onChanged: (value) => setState(() => _search = value),
             ),
+          ),
+          IconButton(
+            tooltip: '刷新项目列表',
+            onPressed: _refresh,
+            icon: const Icon(Icons.refresh, size: 18),
           ),
           // 全局磁盘快照（df）：工具栏单一展示位（第 7 条）。
           if (_diskBytes != null)
@@ -289,7 +292,7 @@ class _ProjectsPageState extends State<ProjectsPage> {
               child: Text(
                 '磁盘 ${formatBytes(_diskBytes!)}',
                 style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.outline,
+                  color: GcmColors.textSecondary(context),
                 ),
               ),
             ),
@@ -328,6 +331,7 @@ class _ProjectsPageState extends State<ProjectsPage> {
           service: widget.service,
           kubernetes: widget.kubernetes,
           selectDirectory: widget.selectCleanupDirectory,
+          onChanged: () => unawaited(_refresh()),
         ),
       ),
       icon: const Icon(Icons.fact_check_outlined, size: 16),
@@ -388,10 +392,10 @@ class _ListHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final style = Theme.of(context).textTheme.bodySmall
-        ?.copyWith(color: Theme.of(context).colorScheme.outline);
+        ?.copyWith(color: GcmColors.textSecondary(context));
     return Container(
-      height: 32,
-      padding: const EdgeInsets.symmetric(horizontal: 24),
+      constraints: const BoxConstraints(minHeight: 32),
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 6),
       decoration: BoxDecoration(
         border: Border(
           bottom: BorderSide(color: Theme.of(context).dividerColor),
@@ -401,7 +405,7 @@ class _ListHeader extends StatelessWidget {
         children: [
           Expanded(flex: 3, child: Text('名称', style: style)),
           SizedBox(width: 90, child: Text('镜像数', style: style)),
-          SizedBox(width: 110, child: Text('运行中容器', style: style)),
+          SizedBox(width: 110, child: Text('容器', style: style)),
           SizedBox(
             width: 90,
             child: Tooltip(
@@ -436,8 +440,8 @@ class _ProjectRow extends StatelessWidget {
     return InkWell(
       onTap: onTap,
       child: Container(
-        height: 56,
-        padding: const EdgeInsets.symmetric(horizontal: 24),
+        constraints: const BoxConstraints(minHeight: 56),
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
         child: Row(
           children: [
             Expanded(
@@ -461,9 +465,10 @@ class _ProjectRow extends StatelessWidget {
                   ),
                   Text(
                     '$projectLabel=${summary.project}',
-                    style: monoTextStyle(
-                      context,
-                    )?.copyWith(color: theme.colorScheme.outline, fontSize: 10),
+                    style: monoTextStyle(context)?.copyWith(
+                      color: GcmColors.textSecondary(context),
+                      fontSize: 10,
+                    ),
                     overflow: TextOverflow.ellipsis,
                   ),
                 ],
@@ -529,7 +534,7 @@ class _EmptyState extends StatelessWidget {
           Text(
             '从含 ghostcontainer.toml 的目录初始化第一个项目',
             style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.outline,
+              color: GcmColors.textSecondary(context),
             ),
           ),
           const SizedBox(height: 16),
@@ -566,7 +571,7 @@ class _ErrorState extends StatelessWidget {
             child: Text(
               error.toString(),
               style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.outline,
+                color: GcmColors.textSecondary(context),
               ),
               textAlign: TextAlign.center,
             ),

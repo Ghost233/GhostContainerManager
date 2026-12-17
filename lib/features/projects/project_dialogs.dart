@@ -5,6 +5,7 @@ library;
 import 'package:flutter/material.dart';
 
 import '../../services/project_service.dart';
+import '../../ui/colors.dart';
 
 /// 三选删除弹窗的选择。
 enum DeleteLocalChoice { deleteOnly, archiveAndDelete }
@@ -56,62 +57,70 @@ class _ReclaimDialogState extends State<_ReclaimDialog> {
       title: Text('一键回收项目「${widget.project}」'),
       content: SizedBox(
         width: 480,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              '将停止并删除项目容器，再删除未被引用的项目镜像。'
-              '事实以 CLI 结果为准，完成后显示回收报告。',
-              style: theme.textTheme.bodySmall,
-            ),
-            const SizedBox(height: 12),
-            if (willDelete.isNotEmpty) ...[
-              Text('将删除', style: theme.textTheme.titleSmall),
-              const SizedBox(height: 4),
-              for (final item in willDelete)
-                Padding(
-                  padding: const EdgeInsets.only(left: 8, bottom: 2),
-                  child: Text(item, style: theme.textTheme.bodySmall),
-                ),
-              const SizedBox(height: 8),
-            ],
-            if (willSkip.isNotEmpty) ...[
-              Text('将跳过', style: theme.textTheme.titleSmall),
-              const SizedBox(height: 4),
-              for (final item in willSkip)
-                Padding(
-                  padding: const EdgeInsets.only(left: 8, bottom: 2),
-                  child: Text(
-                    item,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.outline,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '将停止并删除项目容器，再删除未被引用的项目镜像。'
+                '事实以 CLI 结果为准，完成后显示回收报告。',
+                style: theme.textTheme.bodySmall,
+              ),
+              const SizedBox(height: 12),
+              if (willDelete.isNotEmpty) ...[
+                Text('将删除', style: theme.textTheme.titleSmall),
+                const SizedBox(height: 4),
+                for (final item in willDelete)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 8, bottom: 2),
+                    child: Text(item, style: theme.textTheme.bodySmall),
+                  ),
+                const SizedBox(height: 8),
+              ],
+              if (willSkip.isNotEmpty) ...[
+                Text('将跳过', style: theme.textTheme.titleSmall),
+                const SizedBox(height: 4),
+                for (final item in willSkip)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 8, bottom: 2),
+                    child: Text(
+                      item,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: GcmColors.textSecondary(context),
+                      ),
                     ),
                   ),
-                ),
-              const SizedBox(height: 8),
-            ],
-            Row(
-              children: [
-                Checkbox(
-                  key: const Key('reclaim-force'),
-                  value: _force,
-                  onChanged: (value) => setState(() => _force = value ?? true),
-                ),
-                Expanded(
-                  child: Text(
-                    '强制删除运行中容器（项目回收默认勾选；'
-                    '手动单删镜像默认不勾选）',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                ),
+                const SizedBox(height: 8),
               ],
-            ),
-          ],
+              InkWell(
+                onTap: () => setState(() => _force = !_force),
+                borderRadius: BorderRadius.circular(4),
+                child: Row(
+                  children: [
+                    Checkbox(
+                      key: const Key('reclaim-force'),
+                      value: _force,
+                      onChanged: (value) =>
+                          setState(() => _force = value ?? true),
+                    ),
+                    Expanded(
+                      child: Text(
+                        '强制删除运行中容器（项目回收默认勾选；'
+                        '手动单删镜像默认不勾选）',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
       actions: [
         TextButton(
+          autofocus: true,
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
@@ -169,6 +178,7 @@ class _DeleteLocalCopyDialog extends StatelessWidget {
       ),
       actions: [
         TextButton(
+          autofocus: true,
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
