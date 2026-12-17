@@ -23,13 +23,58 @@ import '../../services/image_service.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/motion.dart';
-import '../../ui/text.dart';
+import '../../ui/text.dart' hide formatBytes;
 import '../../services/resource_protection.dart';
 import '../../ui/desktop_layout.dart';
 import '../resource_browser.dart';
 import '../system/readiness_controller.dart';
+import 'image_detail_tabs.dart';
+import 'image_dialogs.dart';
 
-/// 镜像列表页：工具栏（搜索/计数/拉取/刷新）+ 行列表。
+enum _ImageFilter { dangling, unused, protected, reclaimable }
+
+class _ActivePull extends ChangeNotifier {
+  _ActivePull({required this.pullId, required this.reference});
+
+  final String pullId;
+  final String reference;
+  ImagePullProgress? progress;
+  String? error;
+  bool done = false;
+  bool cancelled = false;
+  bool inBackground = false;
+  bool _disposed = false;
+
+  void update() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+}
+
+class _ImageTaskBannerState {
+  const _ImageTaskBannerState({
+    required this.label,
+    required this.running,
+    this.error,
+    this.output,
+    this.exitCode,
+    this.truncated = false,
+  });
+
+  final String label;
+  final bool running;
+  final String? error;
+  final String? output;
+  final int? exitCode;
+  final bool truncated;
+}
+
+/// 镜像列表页：工具栏（搜索/计数/拉取/构建/清理/刷新）+ 行列表。
 class ImagesPage extends StatefulWidget {
   const ImagesPage({
     super.key,
@@ -38,6 +83,9 @@ class ImagesPage extends StatefulWidget {
     required this.onOpenRuntime,
     this.layout,
     this.readProtection,
+    this.onRunFromImage,
+    this.onOpenContainer,
+    this.onOpenDirectory,
   });
 
   final ImageService service;
@@ -47,6 +95,15 @@ class ImagesPage extends StatefulWidget {
 
   /// 「打开引导检查」次按钮（跳到运行时页），与占位页语义一致。
   final VoidCallback onOpenRuntime;
+
+  /// Optional callback invoked when user taps 「从此镜像运行」.
+  final ValueChanged<String>? onRunFromImage;
+
+  /// Optional callback invoked when user taps a container reference.
+  final ValueChanged<String>? onOpenContainer;
+
+  /// Optional callback invoked when user taps a management directory reference.
+  final ValueChanged<String>? onOpenDirectory;
 
   @override
   State<ImagesPage> createState() => _ImagesPageState();
@@ -60,8 +117,14 @@ class _ImagesPageState extends State<ImagesPage> {
   Map<ResourceKey, ResourceProtection> _protection = const {};
   bool _refreshing = false;
   final Set<String> _deleting = <String>{};
+  final Set<String> _exporting = <String>{};
+  final Set<_ImageFilter> _filters = <_ImageFilter>{};
   bool _importing = false;
+  bool _pruning = false;
   Map<String, Object?>? _lastExportReceipt;
+  _ActivePull? _activePull;
+  _ImageTaskBannerState? _taskBanner;
+  bool _disposed = false;
 
   bool get _ready => widget.controller.readiness?.ready ?? false;
 
@@ -74,6 +137,8 @@ class _ImagesPageState extends State<ImagesPage> {
 
   @override
   void dispose() {
+    _disposed = true;
+    _activePull?.dispose();
     widget.controller.removeListener(_syncWithReadiness);
     super.dispose();
   }
@@ -131,13 +196,279 @@ class _ImagesPageState extends State<ImagesPage> {
     }
   }
 
-  Future<void> _openPullDialog() async {
-    final pulled = await showDialog<bool>(
+  _ActivePull _startPull(String reference, String? platform) {
+    _activePull?.dispose();
+    final pullId = widget.service.newPullId();
+    final state = _ActivePull(pullId: pullId, reference: reference);
+    if (mounted) setState(() => _activePull = state);
+    unawaited(
+      widget.service
+          .pull(
+            reference: reference,
+            platform: platform,
+            pullId: pullId,
+            onProgress: (progress) {
+              state.progress = progress;
+              state.update();
+            },
+          )
+          .then(
+            (outcome) {
+              state.done = true;
+              state.cancelled = outcome is ImagePullCancelled;
+              state.update();
+              if (!_disposed && mounted) {
+                if (outcome is ImagePullCompleted) {
+                  unawaited(_refresh());
+                  if (state.inBackground) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('镜像已拉取：${state.reference}')),
+                    );
+                  }
+                }
+                if (identical(_activePull, state) && state.inBackground) {
+                  setState(() => _activePull = null);
+                  state.dispose();
+                } else {
+                  setState(() {});
+                }
+              }
+            },
+            onError: (Object error) {
+              state.error = error is GcmException ? error.message : '$error';
+              state.done = true;
+              state.update();
+              if (!_disposed && mounted) {
+                setState(() {});
+              }
+            },
+          ),
+    );
+    return state;
+  }
+
+  Future<void> _openPullDialog({String? initialReference}) async {
+    final result = await showDialog<String>(
       context: context,
       barrierDismissible: false,
-      builder: (context) => _PullDialog(service: widget.service),
+      builder: (context) => _PullDialog(
+        service: widget.service,
+        initialReference: initialReference,
+        onStartPull: _startPull,
+      ),
     );
-    if (pulled == true) await _refresh();
+    if (!mounted) return;
+    if (result == 'background') {
+      final active = _activePull;
+      if (active != null && active.done) {
+        if (!active.cancelled && active.error == null) {
+          setState(() => _activePull = null);
+          active.dispose();
+          await _refresh();
+          return;
+        }
+      }
+      setState(() {});
+      return;
+    }
+    final active = _activePull;
+    if (active != null && !active.inBackground) {
+      setState(() => _activePull = null);
+      active.dispose();
+    }
+    if (result == 'completed') await _refresh();
+  }
+
+  Future<void> _openBuildDialog() async {
+    if (_taskBanner?.running == true) return;
+    final request = await showImageBuildDialog(context);
+    if (!mounted || request == null) return;
+    final label = request.tag == null ? request.contextDir : request.tag!;
+    setState(() {
+      _taskBanner = _ImageTaskBannerState(label: '构建镜像 $label', running: true);
+    });
+    try {
+      final result = await widget.service.buildImage(
+        contextDir: request.contextDir,
+        dockerfile: request.dockerfile,
+        tag: request.tag,
+        target: request.target,
+        platform: request.platform,
+        buildArgs: request.buildArgs,
+        noCache: request.noCache,
+      );
+      if (!mounted) return;
+      setState(() {
+        _taskBanner = _ImageTaskBannerState(
+          label: '镜像构建完成：$label',
+          running: false,
+          output: result.output,
+          exitCode: result.exitCode,
+          truncated: result.truncated,
+        );
+      });
+      await _refresh();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _taskBanner = _ImageTaskBannerState(
+          label: '镜像构建失败：$label',
+          running: false,
+          error: error is GcmException
+              ? [error.message, ?error.hint].join('\n')
+              : '$error',
+        );
+      });
+    }
+  }
+
+  Future<void> _tagImage(ImageInfo image) async {
+    final target = await showImageTagDialog(
+      context,
+      source: image.displayReference,
+    );
+    if (!mounted || target == null) return;
+    try {
+      await widget.service.tagImage(image.reference, target);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('已添加标签：$target')));
+      await _refresh();
+    } catch (error) {
+      if (mounted) await _showImageError(context, '添加标签失败', error);
+    }
+  }
+
+  Future<void> _pushImage(ImageInfo image) async {
+    if (image.isDangling || _taskBanner?.running == true) return;
+    final confirmed = await showImagePushConfirmDialog(
+      context,
+      reference: image.reference,
+    );
+    if (!mounted || !confirmed) return;
+    setState(() {
+      _taskBanner = _ImageTaskBannerState(
+        label: '推送镜像 ${image.reference}',
+        running: true,
+      );
+    });
+    try {
+      final result = await widget.service.pushImage(image.reference);
+      if (!mounted) return;
+      setState(() {
+        _taskBanner = _ImageTaskBannerState(
+          label: '镜像推送完成：${result.reference}',
+          running: false,
+          output: result.output,
+          exitCode: result.exitCode,
+          truncated: result.truncated,
+        );
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _taskBanner = _ImageTaskBannerState(
+          label: '镜像推送失败：${image.reference}',
+          running: false,
+          error: error is GcmException
+              ? [error.message, ?error.hint].join('\n')
+              : '$error',
+        );
+      });
+    }
+  }
+
+  Future<void> _pruneImages() async {
+    if (_pruning) return;
+    final choice = await showImagePruneConfirmDialog(context);
+    if (!mounted || choice == null) return;
+    setState(() => _pruning = true);
+    try {
+      final result = await widget.service.pruneImages(all: choice.all);
+      if (!mounted) return;
+      setState(() => _pruning = false);
+      final reclaimed = result.reclaimedBytes == null
+          ? ''
+          : '，释放 ${formatBytes(result.reclaimedBytes)}';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '已清理 ${result.deleted.length} 个镜像 / '
+            '${result.untagged.length} 个标签$reclaimed',
+          ),
+        ),
+      );
+      await _refresh();
+    } on ImageDeletionBlocked catch (error) {
+      if (!mounted) return;
+      setState(() => _pruning = false);
+      await _showImageError(
+        context,
+        error.reason == 'keep' ? '清理已阻止（受保留保护）' : '清理已阻止',
+        error,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _pruning = false);
+      await _showImageError(context, '清理镜像失败', error);
+    }
+  }
+
+  Future<void> _exportArchive(ImageInfo image) async {
+    if (_exporting.contains(image.reference)) return;
+    setState(() => _exporting.add(image.reference));
+    try {
+      final file = await getSaveLocation(
+        acceptedTypeGroups: const [_imageArchiveType],
+        suggestedName:
+            '${image.reference.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_')}.tar',
+      );
+      if (file == null || !mounted) return;
+      final path = file.path.endsWith('.tar') ? file.path : '${file.path}.tar';
+      final current = await widget.service.inspect(image.reference);
+      if (current.digest == null || current.digest != image.digest) {
+        throw StateError('镜像标签指向的 ID 已变更，请刷新列表。');
+      }
+      final receipt = await widget.service.archives.save(image.reference, path);
+      if (!mounted) return;
+      setState(() {
+        _exporting.remove(image.reference);
+        _lastExportReceipt = receipt;
+      });
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('镜像已导出'),
+          content: SizedBox(
+            width: 540,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SelectableText(receipt['path']! as String),
+                const SizedBox(height: 12),
+                Text('Docker context：${receipt['context']}'),
+                const Text('SHA-256'),
+                CopyValue(value: receipt['sha256']! as String),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('好'),
+            ),
+          ],
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        setState(() => _exporting.remove(image.reference));
+        await _showArchiveError(context, '导出失败', error);
+      }
+    } finally {
+      if (mounted) setState(() => _exporting.remove(image.reference));
+    }
   }
 
   Future<void> _importArchive() async {
@@ -270,6 +601,40 @@ class _ImagesPageState extends State<ImagesPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildToolbar(context),
+        _buildFilterBar(context),
+        if (_activePull case final pull? when pull.inBackground)
+          _BackgroundPullBanner(
+            pull: pull,
+            onCancel: () => unawaited(widget.service.cancelPull(pull.pullId)),
+            onRetry: () {
+              final ref = pull.reference;
+              setState(() => _activePull = null);
+              pull.dispose();
+              unawaited(_openPullDialog(initialReference: ref));
+            },
+            onDismiss: () {
+              setState(() => _activePull = null);
+              pull.dispose();
+            },
+          ),
+        if (_taskBanner case final banner?)
+          _ImageTaskBanner(
+            state: banner,
+            onViewOutput: banner.output == null
+                ? null
+                : () => unawaited(
+                    showImageOutputDialog(
+                      context,
+                      title: banner.label,
+                      output: banner.output!,
+                      exitCode: banner.exitCode,
+                      truncated: banner.truncated,
+                    ),
+                  ),
+            onDismiss: banner.running
+                ? null
+                : () => setState(() => _taskBanner = null),
+          ),
         if (_protectionError case final error?)
           SectionErrorBanner(error: error, onRetry: _refresh),
         if (_lastExportReceipt case final receipt?)
@@ -282,6 +647,68 @@ class _ImagesPageState extends State<ImagesPage> {
     );
   }
 
+  Widget _buildFilterBar(BuildContext context) {
+    Widget chip(_ImageFilter filter, String label, String keyName) {
+      final selected = _filters.contains(filter);
+      return FilterChip(
+        key: Key(keyName),
+        label: Text(label),
+        selected: selected,
+        visualDensity: VisualDensity.compact,
+        onSelected: (value) => setState(() {
+          if (value) {
+            _filters.add(filter);
+          } else {
+            _filters.remove(filter);
+          }
+        }),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 0, 24, 6),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          chip(_ImageFilter.dangling, '仅悬空', 'images-filter-dangling'),
+          chip(_ImageFilter.unused, '未使用', 'images-filter-unused'),
+          chip(_ImageFilter.protected, '受保护', 'images-filter-protected'),
+          chip(_ImageFilter.reclaimable, '可回收', 'images-filter-reclaimable'),
+          if (_filters.isNotEmpty)
+            TextButton(
+              onPressed: () => setState(_filters.clear),
+              child: const Text('清除筛选'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  bool _matchesFilters(List<ImageInfo> aliases) {
+    if (_filters.isEmpty) return true;
+    final image = aliases.first;
+    final evidence = _evidence(image);
+    for (final filter in _filters) {
+      switch (filter) {
+        case _ImageFilter.dangling:
+          if (!aliases.every((a) => a.isDangling)) return false;
+        case _ImageFilter.unused:
+          if (evidence.inUse) return false;
+        case _ImageFilter.protected:
+          if (!evidence.builtin && !evidence.inUse && !evidence.retained) {
+            return false;
+          }
+        case _ImageFilter.reclaimable:
+          if (evidence.group != ResourceProtectionGroup.reclaimable) {
+            return false;
+          }
+      }
+    }
+    return true;
+  }
+
   Widget _buildToolbar(BuildContext context) {
     final theme = Theme.of(context);
     final unique = _images.map(_identity).toSet();
@@ -289,10 +716,12 @@ class _ImagesPageState extends State<ImagesPage> {
         .where((image) => image.isDangling)
         .map(_identity)
         .toSet();
+    final taskBusy = _taskBanner?.running == true;
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 12, 24, 8),
       child: Wrap(
         spacing: 8,
+        runSpacing: 6,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           Text(
@@ -301,7 +730,11 @@ class _ImagesPageState extends State<ImagesPage> {
               color: theme.colorScheme.outline,
             ),
           ),
-          const SizedBox(width: 12),
+          OutlinedButton.icon(
+            onPressed: taskBusy ? null : _openBuildDialog,
+            icon: const Icon(Icons.build_outlined, size: 17),
+            label: const Text('构建镜像'),
+          ),
           OutlinedButton.icon(
             onPressed: _importing ? null : _importArchive,
             icon: _importing
@@ -309,13 +742,23 @@ class _ImagesPageState extends State<ImagesPage> {
                 : const Icon(Icons.file_open_outlined, size: 18),
             label: const Text('导入镜像'),
           ),
-          const SizedBox(width: 8),
+          OutlinedButton.icon(
+            onPressed: _pruning || _refreshing ? null : _pruneImages,
+            icon: _pruning
+                ? const GcmInlineSpinner()
+                : const Icon(Icons.cleaning_services_outlined, size: 17),
+            label: const Text('清理镜像'),
+          ),
           FilledButton.tonalIcon(
-            onPressed: _openPullDialog,
+            onPressed:
+                _activePull != null &&
+                    _activePull!.inBackground &&
+                    !_activePull!.done
+                ? null
+                : _openPullDialog,
             icon: const Icon(Icons.download, size: 18),
             label: const Text('拉取镜像'),
           ),
-          const SizedBox(width: 8),
           IconButton(
             tooltip: '刷新',
             icon: const Icon(Icons.refresh, size: 18),
@@ -343,14 +786,15 @@ class _ImagesPageState extends State<ImagesPage> {
         entry.key: entry.value.values.toList(),
     };
     final grouped = [
-      for (final entry in aliases.entries) _row(entry.key, entry.value),
+      for (final entry in aliases.entries)
+        if (_matchesFilters(entry.value)) _row(entry.key, entry.value),
     ];
     final raw = <ResourceRow>[];
     for (final entry in identities.entries) {
       for (final image in entry.value.values) {
         final id = '${entry.key}:${image.reference}';
         aliases[id] = [image];
-        raw.add(_row(id, [image]));
+        if (_matchesFilters([image])) raw.add(_row(id, [image]));
       }
     }
     final browser = ResourceBrowser(
@@ -358,35 +802,108 @@ class _ImagesPageState extends State<ImagesPage> {
       rows: grouped,
       raw: raw,
       layout: widget.layout,
-      empty: _EmptyState(onPull: _openPullDialog),
+      empty: _filters.isNotEmpty
+          ? const Center(child: Text('没有匹配的镜像'))
+          : _EmptyState(onPull: _openPullDialog),
       detail: (row, back) {
         final tags = aliases[row.id]!;
         final image = tags.first;
-        return ResourceDetailTabs(
+        final exporting = _exporting.contains(image.reference);
+        final canRun =
+            widget.onRunFromImage != null &&
+            (!image.isDangling || image.digest != null);
+        return DetailTabScaffold(
+          title: image.displayReference,
+          subtitle: [
+            formatImageSize(image.sizeBytes),
+            if (image.createdAt != null) _formatDate(image.createdAt!),
+            if (image.isDangling) '悬空',
+            if (tags.length > 1) '${tags.length} 个标签',
+          ].join(' · '),
           onBack: back,
           backLabel: '返回镜像列表',
-          tabs: {
-            '信息': _ImageDetailView(
-              key: ValueKey(image.reference),
-              service: widget.service,
-              reference: image.reference,
-              expectedId: image.digest,
-              onExported: (receipt) {
-                if (mounted) setState(() => _lastExportReceipt = receipt);
-              },
+          actions: [
+            Tooltip(
+              message: widget.onRunFromImage == null
+                  ? '当前入口暂不支持直接运行'
+                  : (canRun ? '使用此镜像创建容器' : '悬空镜像缺少有效摘要'),
+              child: FilledButton.tonalIcon(
+                onPressed: canRun
+                    ? () => widget.onRunFromImage!(image.reference)
+                    : null,
+                icon: const Icon(Icons.play_arrow_outlined, size: 17),
+                label: const Text('从此镜像运行'),
+              ),
             ),
-            '引用与保护': ResourceProtectionDetail(row: row),
-            '镜像标签': ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
-                for (final alias in tags)
-                  ListTile(
-                    title: CopyValue(value: alias.reference),
-                    trailing: _deleteButton(alias),
-                  ),
-              ],
+            OutlinedButton.icon(
+              onPressed: () => _tagImage(image),
+              icon: const Icon(Icons.label_outline, size: 17),
+              label: const Text('打标签'),
             ),
-          },
+            Tooltip(
+              message: image.isDangling ? '悬空镜像需先打标签才能推送' : '推送到仓库',
+              child: OutlinedButton.icon(
+                onPressed: image.isDangling || _taskBanner?.running == true
+                    ? null
+                    : () => _pushImage(image),
+                icon: const Icon(Icons.upload_outlined, size: 17),
+                label: const Text('推送'),
+              ),
+            ),
+            OutlinedButton.icon(
+              onPressed: exporting ? null : () => _exportArchive(image),
+              icon: exporting
+                  ? const GcmInlineSpinner()
+                  : const Icon(Icons.save_alt, size: 17),
+              label: const Text('导出镜像'),
+            ),
+            if (tags.length == 1)
+              _deleteButton(image, tooltipOverride: '删除当前镜像'),
+          ],
+          tabs: [
+            DetailTab(
+              label: '信息',
+              child: _ImageDetailView(
+                key: ValueKey(image.reference),
+                service: widget.service,
+                reference: image.reference,
+                expectedId: image.digest,
+              ),
+            ),
+            DetailTab(
+              label: '标签/层',
+              badge: tags.length > 1 ? tags.length : null,
+              child: ImageTagsAndLayersTab(
+                key: ValueKey('layers:${image.reference}'),
+                service: widget.service,
+                reference: image.reference,
+                tags: tags,
+                deleteButtonBuilder: _deleteButton,
+                onAddTag: () => _tagImage(image),
+                onPush: _pushImage,
+              ),
+            ),
+            DetailTab(
+              label: '引用关系',
+              badge: row.protection.references.isNotEmpty
+                  ? row.protection.references.length
+                  : null,
+              child: ImageReferencesTab(
+                row: row,
+                onOpenContainer: widget.onOpenContainer,
+                onOpenDirectory: widget.onOpenDirectory,
+              ),
+            ),
+            DetailTab(
+              label: '审计',
+              child: ImageAuditTab(
+                key: ValueKey('audit:${image.reference}'),
+                service: widget.service,
+                reference: image.reference,
+                imageId: image.digest,
+              ),
+            ),
+          ],
         );
       },
     );
@@ -421,15 +938,15 @@ class _ImagesPageState extends State<ImagesPage> {
       isFullImageId(image.digest ?? '') &&
       _deletable(_evidence(image));
 
-  Widget _deleteButton(ImageInfo image) {
+  Widget _deleteButton(ImageInfo image, {String? tooltipOverride}) {
     final deleting = _deleting.contains(image.reference);
     final allowed = _canDelete(image);
     return IconButton(
       tooltip: deleting
           ? '删除中'
           : allowed
-          ? '删除'
-          : '不可删除，查看引用与保护',
+          ? (tooltipOverride ?? '删除')
+          : '不可删除，查看引用关系',
       icon: deleting
           ? const GcmInlineSpinner()
           : const Icon(Icons.delete_outline, size: 18),
@@ -532,13 +1049,11 @@ class _ImageDetailView extends StatefulWidget {
     required this.service,
     required this.reference,
     required this.expectedId,
-    this.onExported,
   });
 
   final ImageService service;
   final String reference;
   final String? expectedId;
-  final ValueChanged<Map<String, Object?>>? onExported;
 
   @override
   State<_ImageDetailView> createState() => _ImageDetailViewState();
@@ -548,63 +1063,9 @@ class _ImageDetailViewState extends State<_ImageDetailView>
     with AutomaticKeepAliveClientMixin {
   ImageInspection? _inspection;
   Object? _error;
-  bool _exporting = false;
 
   @override
   bool get wantKeepAlive => true;
-
-  Future<void> _exportArchive() async {
-    setState(() => _exporting = true);
-    try {
-      final file = await getSaveLocation(
-        acceptedTypeGroups: const [_imageArchiveType],
-        suggestedName:
-            '${widget.reference.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_')}.tar',
-      );
-      if (file == null || !mounted) return;
-      final path = file.path.endsWith('.tar') ? file.path : '${file.path}.tar';
-      final current = await widget.service.inspect(widget.reference);
-      if (current.digest == null || current.digest != widget.expectedId) {
-        throw StateError('镜像标签指向的 ID 已变更，请刷新列表。');
-      }
-      final receipt = await widget.service.archives.save(
-        widget.reference,
-        path,
-      );
-      widget.onExported?.call(receipt);
-      if (!mounted) return;
-      await showDialog<void>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('镜像已导出'),
-          content: SizedBox(
-            width: 540,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SelectableText(receipt['path']! as String),
-                const SizedBox(height: 12),
-                Text('Docker context：${receipt['context']}'),
-                const Text('SHA-256'),
-                CopyValue(value: receipt['sha256']! as String),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('好'),
-            ),
-          ],
-        ),
-      );
-    } catch (error) {
-      if (mounted) await _showArchiveError(context, '导出失败', error);
-    } finally {
-      if (mounted) setState(() => _exporting = false);
-    }
-  }
 
   @override
   void initState() {
@@ -627,124 +1088,107 @@ class _ImageDetailViewState extends State<_ImageDetailView>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final theme = Theme.of(context);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 12, 24, 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  widget.reference,
-                  style: theme.textTheme.titleLarge,
+      padding: const EdgeInsets.all(16),
+      child: switch ((_inspection, _error)) {
+        (_, final Object error) => _ErrorState(
+          error: error,
+          onRetry: () {
+            setState(() => _error = null);
+            unawaited(_load());
+          },
+        ),
+        (null, null) => const Center(child: CircularProgressIndicator()),
+        (final ImageInspection inspection, null) => ListView(
+          children: [
+            SectionCard(
+              title: '概览',
+              actions: [
+                TextButton(
+                  onPressed: () => unawaited(
+                    showImageRawInspectDialog(
+                      context,
+                      reference: widget.reference,
+                      service: widget.service,
+                    ),
+                  ),
+                  child: const Text('原始 JSON'),
                 ),
-              ),
-              OutlinedButton.icon(
-                onPressed: _inspection == null || _exporting
-                    ? null
-                    : _exportArchive,
-                icon: _exporting
-                    ? const GcmInlineSpinner()
-                    : const Icon(Icons.save_alt, size: 18),
-                label: const Text('导出镜像'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Expanded(
-            child: switch ((_inspection, _error)) {
-              (_, final Object error) => _ErrorState(
-                error: error,
-                onRetry: () {
-                  setState(() => _error = null);
-                  unawaited(_load());
-                },
-              ),
-              (null, null) => const Center(child: CircularProgressIndicator()),
-              (final ImageInspection inspection, null) => ListView(
+              ],
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  SectionCard(
-                    title: '概览',
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _kv(
-                          '镜像引用',
-                          inspection.reference,
-                          valueWidget: CopyValue(value: inspection.reference),
-                        ),
-                        _kv(
-                          '摘要',
-                          inspection.digest ?? '-',
-                          valueWidget: inspection.digest == null
-                              ? null
-                              : CopyValue(value: inspection.digest!),
-                        ),
-                        _kv('大小', formatImageSize(inspection.sizeBytes)),
-                        _kv('层数', '${inspection.layers}'),
-                        _kv('平台', inspection.platforms.join('、')),
-                      ],
-                    ),
+                  _kv(
+                    '镜像引用',
+                    inspection.reference,
+                    valueWidget: CopyValue(value: inspection.reference),
                   ),
-                  const SizedBox(height: 24),
-                  SectionCard(
-                    title: '镜像配置',
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _kv(
-                          '入口命令',
-                          (inspection.entrypoint + inspection.cmd).join(' '),
-                          mono: true,
-                        ),
-                        _kv(
-                          '暴露端口',
-                          inspection.exposedPorts.isEmpty
-                              ? '-'
-                              : inspection.exposedPorts.join('、'),
-                          mono: true,
-                        ),
-                      ],
-                    ),
+                  _kv(
+                    '摘要',
+                    inspection.digest ?? '-',
+                    valueWidget: inspection.digest == null
+                        ? null
+                        : CopyValue(value: inspection.digest!),
                   ),
-                  const SizedBox(height: 24),
-                  SectionCard(
-                    title: '环境变量',
-                    child: inspection.env.isEmpty
-                        ? _dash(context)
-                        : Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              for (final env in inspection.env)
-                                _EnvRow(entry: env),
-                            ],
-                          ),
+                  _kv('大小', formatImageSize(inspection.sizeBytes)),
+                  _kv('层数', '${inspection.layers}'),
+                  _kv('平台', inspection.platforms.join('、')),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            SectionCard(
+              title: '镜像配置',
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _kv(
+                    '入口命令',
+                    (inspection.entrypoint + inspection.cmd).join(' '),
+                    mono: true,
                   ),
-                  const SizedBox(height: 24),
-                  SectionCard(
-                    title: '标签',
-                    child: inspection.labels.isEmpty
-                        ? _dash(context)
-                        : Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              for (final entry in inspection.labels.entries)
-                                _kv(
-                                  entry.key,
-                                  entry.value,
-                                  valueWidget: CopyValue(value: entry.value),
-                                ),
-                            ],
-                          ),
+                  _kv(
+                    '暴露端口',
+                    inspection.exposedPorts.isEmpty
+                        ? '-'
+                        : inspection.exposedPorts.join('、'),
+                    mono: true,
                   ),
                 ],
               ),
-            },
-          ),
-        ],
-      ),
+            ),
+            const SizedBox(height: 16),
+            SectionCard(
+              title: '环境变量',
+              child: inspection.env.isEmpty
+                  ? _dash(context)
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final env in inspection.env) _EnvRow(entry: env),
+                      ],
+                    ),
+            ),
+            const SizedBox(height: 16),
+            SectionCard(
+              title: '标签',
+              child: inspection.labels.isEmpty
+                  ? _dash(context)
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final entry in inspection.labels.entries)
+                          _kv(
+                            entry.key,
+                            entry.value,
+                            valueWidget: CopyValue(value: entry.value),
+                          ),
+                      ],
+                    ),
+            ),
+          ],
+        ),
+      },
     );
   }
 
@@ -824,76 +1268,94 @@ class _EnvRow extends StatelessWidget {
   }
 }
 
-/// 拉取对话框（验收 2）：输入引用 → 进度条实时更新 → 可取消。
+/// 拉取对话框（验收 2）：输入引用 → 进度条实时更新 → 可取消或转入后台横幅。
 class _PullDialog extends StatefulWidget {
-  const _PullDialog({required this.service});
+  const _PullDialog({
+    required this.service,
+    required this.onStartPull,
+    this.initialReference,
+  });
 
   final ImageService service;
+  final _ActivePull Function(String reference, String? platform) onStartPull;
+  final String? initialReference;
 
   @override
   State<_PullDialog> createState() => _PullDialogState();
 }
 
 class _PullDialogState extends State<_PullDialog> {
-  final _referenceController = TextEditingController();
+  late final _referenceController = TextEditingController(
+    text: widget.initialReference ?? '',
+  );
   final _platformController = TextEditingController();
-
-  bool _pulling = false;
-  ImagePullProgress? _progress;
+  _ActivePull? _pull;
   String? _error;
-  String? _pullId;
 
   @override
   void dispose() {
+    _pull?.removeListener(_onPullChanged);
     _referenceController.dispose();
     _platformController.dispose();
     super.dispose();
   }
 
-  Future<void> _start() async {
+  void _onPullChanged() {
+    final pull = _pull;
+    if (!mounted || pull == null || pull.inBackground) return;
+    if (pull.done) {
+      pull.removeListener(_onPullChanged);
+      if (pull.error != null) {
+        setState(() {
+          _error = pull.error;
+          _pull = null;
+        });
+      } else {
+        Navigator.of(context).pop(pull.cancelled ? 'cancelled' : 'completed');
+      }
+      return;
+    }
+    setState(() {});
+  }
+
+  void _start() {
     final reference = _referenceController.text.trim();
     if (reference.isEmpty) return;
     final platform = _platformController.text.trim();
-    final pullId = widget.service.newPullId();
-    setState(() {
-      _pulling = true;
-      _error = null;
-      _pullId = pullId;
-    });
-    try {
-      final outcome = await widget.service.pull(
-        reference: reference,
-        platform: platform.isEmpty ? null : platform,
-        pullId: pullId,
-        onProgress: (progress) {
-          if (mounted) setState(() => _progress = progress);
-        },
-      );
-      if (!mounted) return;
-      switch (outcome) {
-        case ImagePullCompleted():
-          Navigator.of(context).pop(true);
-        case ImagePullCancelled():
-          Navigator.of(context).pop(false);
-      }
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _pulling = false;
-        _error = e is GcmException ? e.message : '$e';
-      });
+    setState(() => _error = null);
+    final pull = widget.onStartPull(
+      reference,
+      platform.isEmpty ? null : platform,
+    );
+    _pull?.removeListener(_onPullChanged);
+    _pull = pull;
+    pull.addListener(_onPullChanged);
+    if (pull.done) {
+      _onPullChanged();
+    } else {
+      setState(() {});
     }
   }
 
   Future<void> _cancel() async {
-    final pullId = _pullId;
-    if (pullId != null) await widget.service.cancelPull(pullId);
+    final pull = _pull;
+    if (pull != null) await widget.service.cancelPull(pull.pullId);
+  }
+
+  void _moveToBackground() {
+    final pull = _pull;
+    if (pull == null) return;
+    pull.inBackground = true;
+    pull.removeListener(_onPullChanged);
+    Navigator.of(context).pop('background');
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final progress = _progress;
+    final pull = _pull;
+    final pulling = pull != null && !pull.done;
+    final progress = pull?.progress;
     return AlertDialog(
       title: const Text('拉取镜像'),
       content: SizedBox(
@@ -902,7 +1364,7 @@ class _PullDialogState extends State<_PullDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (!_pulling) ...[
+            if (!pulling) ...[
               TextField(
                 controller: _referenceController,
                 autofocus: true,
@@ -926,11 +1388,7 @@ class _PullDialogState extends State<_PullDialog> {
               LinearProgressIndicator(value: progress?.fraction),
               const SizedBox(height: 8),
               Text(
-                progress == null
-                    ? '正在连接镜像仓库…'
-                    : '${progress.description ?? '下载中'}'
-                          '${progress.completedBytes > 0 || progress.totalBytes != null ? ' · ${formatImageSize(progress.completedBytes)}' : ''}'
-                          '${progress.totalBytes != null ? ' / ${formatImageSize(progress.totalBytes!)}' : ''}',
+                _formatPullProgress(progress),
                 style: theme.textTheme.bodySmall,
               ),
             ],
@@ -947,16 +1405,158 @@ class _PullDialogState extends State<_PullDialog> {
         ),
       ),
       actions: [
-        if (_pulling)
-          TextButton(onPressed: _cancel, child: const Text('取消拉取'))
-        else ...[
+        if (pulling) ...[
+          TextButton(onPressed: _moveToBackground, child: const Text('后台运行')),
+          TextButton(onPressed: _cancel, child: const Text('取消拉取')),
+        ] else ...[
           TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
+            onPressed: () => Navigator.of(context).pop('cancelled'),
             child: const Text('取消'),
           ),
           FilledButton(onPressed: _start, child: const Text('拉取')),
         ],
       ],
+    );
+  }
+}
+
+String _formatPullProgress(ImagePullProgress? progress) => progress == null
+    ? '正在连接镜像仓库…'
+    : '${progress.description ?? '下载中'}'
+          '${progress.completedBytes > 0 || progress.totalBytes != null ? ' · ${formatImageSize(progress.completedBytes)}' : ''}'
+          '${progress.totalBytes != null ? ' / ${formatImageSize(progress.totalBytes!)}' : ''}';
+
+class _BackgroundPullBanner extends StatelessWidget {
+  const _BackgroundPullBanner({
+    required this.pull,
+    required this.onCancel,
+    required this.onRetry,
+    required this.onDismiss,
+  });
+
+  final _ActivePull pull;
+  final VoidCallback onCancel;
+  final VoidCallback onRetry;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ListenableBuilder(
+      listenable: pull,
+      builder: (context, _) {
+        final failed = pull.error != null;
+        return Material(
+          color: failed
+              ? theme.colorScheme.errorContainer
+              : theme.colorScheme.secondaryContainer,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        failed
+                            ? '拉取失败：${pull.reference} — ${pull.error}'
+                            : '正在拉取：${pull.reference} · '
+                                  '${_formatPullProgress(pull.progress)}',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: failed
+                              ? theme.colorScheme.onErrorContainer
+                              : theme.colorScheme.onSecondaryContainer,
+                        ),
+                      ),
+                      if (!failed && !pull.done) ...[
+                        const SizedBox(height: 6),
+                        LinearProgressIndicator(value: pull.progress?.fraction),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (failed) ...[
+                  TextButton(onPressed: onRetry, child: const Text('重试')),
+                  IconButton(
+                    tooltip: '关闭',
+                    onPressed: onDismiss,
+                    icon: const Icon(Icons.close, size: 16),
+                  ),
+                ] else if (!pull.done)
+                  TextButton(onPressed: onCancel, child: const Text('取消拉取')),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _ImageTaskBanner extends StatelessWidget {
+  const _ImageTaskBanner({
+    required this.state,
+    this.onViewOutput,
+    this.onDismiss,
+  });
+
+  final _ImageTaskBannerState state;
+  final VoidCallback? onViewOutput;
+  final VoidCallback? onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final failed = state.error != null;
+    final fg = failed
+        ? theme.colorScheme.onErrorContainer
+        : theme.colorScheme.onSecondaryContainer;
+    return Material(
+      color: failed
+          ? theme.colorScheme.errorContainer
+          : theme.colorScheme.secondaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    state.running ? '正在${state.label}…' : state.label,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: fg,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (state.error case final error?)
+                    Text(
+                      error,
+                      style: theme.textTheme.bodySmall?.copyWith(color: fg),
+                    ),
+                  if (state.running) ...[
+                    const SizedBox(height: 6),
+                    const LinearProgressIndicator(),
+                  ],
+                ],
+              ),
+            ),
+            if (onViewOutput != null)
+              TextButton(onPressed: onViewOutput, child: const Text('查看输出')),
+            if (onDismiss != null)
+              IconButton(
+                tooltip: '关闭',
+                onPressed: onDismiss,
+                icon: const Icon(Icons.close, size: 16),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -983,6 +1583,33 @@ const _imageArchiveType = XTypeGroup(
   label: 'Docker 镜像归档',
   extensions: ['tar'],
   uniformTypeIdentifiers: ['public.tar-archive'],
+);
+
+Future<void> _showImageError(
+  BuildContext context,
+  String title,
+  Object error,
+) => showDialog<void>(
+  context: context,
+  builder: (context) => AlertDialog(
+    title: Text(title),
+    content: SizedBox(
+      width: 480,
+      child: Text(
+        error is GcmException
+            ? '${error.message}\n错误码：${error.code.wireName}'
+                  '${error.hint == null ? '' : '\n${error.hint}'}'
+            : '$error',
+      ),
+    ),
+    actions: [
+      TextButton(
+        autofocus: true,
+        onPressed: () => Navigator.of(context).pop(),
+        child: const Text('好'),
+      ),
+    ],
+  ),
 );
 
 Future<void> _showArchiveError(
@@ -1156,6 +1783,7 @@ class _ImageArchiveImportDialogState extends State<_ImageArchiveImportDialog> {
       ),
       actions: [
         TextButton(
+          autofocus: true,
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),

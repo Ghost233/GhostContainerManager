@@ -6,6 +6,7 @@ import 'package:flutter/material.dart' hide ImageInfo;
 import '../../services/container_models.dart';
 import '../../services/errors.dart';
 import '../../services/image_models.dart';
+import '../../ui/colors.dart';
 
 class ContainerCreateDraft {
   const ContainerCreateDraft({
@@ -35,21 +36,37 @@ Future<ContainerCreateDraft?> showContainerCreateDialog(
   BuildContext context, {
   required Future<List<ImageInfo>> Function() loadLocalImages,
   Future<void> Function(ContainerCreateDraft draft)? onSubmit,
+  String? initialImage,
 }) {
   return showDialog<ContainerCreateDraft>(
     context: context,
     builder: (context) => _CreateContainerDialog(
       loadLocalImages: loadLocalImages,
       onSubmit: onSubmit,
+      initialImage: initialImage,
     ),
   );
 }
+
+/// Public alias for [showContainerCreateDialog] used by cross-page callers.
+Future<ContainerCreateDraft?> showCreateContainerDialog(
+  BuildContext context, {
+  required Future<List<ImageInfo>> Function() loadLocalImages,
+  Future<void> Function(ContainerCreateDraft draft)? onSubmit,
+  String? initialImage,
+}) => showContainerCreateDialog(
+  context,
+  loadLocalImages: loadLocalImages,
+  onSubmit: onSubmit,
+  initialImage: initialImage,
+);
 
 Future<bool> showContainerConfirmation(
   BuildContext context, {
   required String title,
   required String message,
   required String confirmText,
+  bool destructive = false,
 }) async {
   return await showDialog<bool>(
         context: context,
@@ -58,10 +75,17 @@ Future<bool> showContainerConfirmation(
           content: SizedBox(width: 480, child: Text(message)),
           actions: [
             TextButton(
+              autofocus: true,
               onPressed: () => Navigator.of(context).pop(false),
               child: const Text('取消'),
             ),
             FilledButton(
+              style: destructive
+                  ? FilledButton.styleFrom(
+                      backgroundColor: GcmColors.destructive(context),
+                      foregroundColor: Theme.of(context).colorScheme.onError,
+                    )
+                  : null,
               onPressed: () => Navigator.of(context).pop(true),
               child: Text(confirmText),
             ),
@@ -70,6 +94,51 @@ Future<bool> showContainerConfirmation(
       ) ??
       false;
 }
+
+/// Prompts for a new container name. Returns null when cancelled.
+Future<String?> showContainerRenameDialog(
+  BuildContext context,
+  ContainerSnapshotInfo container,
+) => showDialog<String>(
+  context: context,
+  builder: (_) => _RenameContainerDialog(container: container),
+);
+
+/// Prompts for a POSIX signal to send to a running container.
+Future<String?> showContainerKillDialog(
+  BuildContext context,
+  ContainerSnapshotInfo container,
+) => showDialog<String>(
+  context: context,
+  builder: (_) => _KillContainerDialog(container: container),
+);
+
+/// Confirms pruning stopped containers with an optional label filter.
+Future<({String? labelFilter})?> showContainerPruneDialog(
+  BuildContext context,
+) => showDialog<({String? labelFilter})>(
+  context: context,
+  builder: (_) => const _PruneContainersDialog(),
+);
+
+/// Confirms a batch lifecycle action on eligible standalone containers.
+Future<({bool force})?> showContainerBatchConfirmDialog(
+  BuildContext context, {
+  required String title,
+  required String confirmText,
+  required List<ContainerSnapshotInfo> containers,
+  bool destructive = false,
+  bool allowForce = false,
+}) => showDialog<({bool force})>(
+  context: context,
+  builder: (_) => _BatchContainerConfirmDialog(
+    title: title,
+    confirmText: confirmText,
+    containers: containers,
+    destructive: destructive,
+    allowForce: allowForce,
+  ),
+);
 
 /// Returns null on cancel; otherwise the requested force value.
 Future<bool?> showContainerDeleteConfirmation(
@@ -144,10 +213,15 @@ class _DeleteContainerDialogState extends State<_DeleteContainerDialog> {
 }
 
 class _CreateContainerDialog extends StatefulWidget {
-  const _CreateContainerDialog({required this.loadLocalImages, this.onSubmit});
+  const _CreateContainerDialog({
+    required this.loadLocalImages,
+    this.onSubmit,
+    this.initialImage,
+  });
 
   final Future<List<ImageInfo>> Function() loadLocalImages;
   final Future<void> Function(ContainerCreateDraft draft)? onSubmit;
+  final String? initialImage;
 
   @override
   State<_CreateContainerDialog> createState() => _CreateContainerDialogState();
@@ -171,6 +245,10 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
   @override
   void initState() {
     super.initState();
+    final initial = widget.initialImage?.trim();
+    if (initial != null && initial.isNotEmpty) {
+      _imageReference = initial;
+    }
     _localImages = widget.loadLocalImages();
   }
 
@@ -396,6 +474,10 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
       future: _localImages,
       builder: (context, snapshot) {
         final images = snapshot.data ?? const <ImageInfo>[];
+        final refs = <String>{
+          for (final image in images) image.reference,
+          ?_imageReference,
+        }.toList(growable: false);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -407,18 +489,15 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
                 labelText: '本地镜像',
                 hintText: '选择已拉取的镜像',
               ),
-              items: images
+              items: refs
                   .map(
-                    (image) => DropdownMenuItem<String>(
-                      value: image.reference,
-                      child: Text(
-                        image.reference,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                    (ref) => DropdownMenuItem<String>(
+                      value: ref,
+                      child: Text(ref, overflow: TextOverflow.ellipsis),
                     ),
                   )
                   .toList(growable: false),
-              onChanged: images.isEmpty
+              onChanged: refs.isEmpty
                   ? null
                   : (value) => setState(() => _imageReference = value),
               validator: (_) => _imageReference == null ? '请选择本地镜像' : null,
@@ -583,6 +662,7 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
         ),
         actions: [
           TextButton(
+            autofocus: true,
             onPressed: _submitting ? null : () => Navigator.of(context).pop(),
             child: const Text('取消'),
           ),
@@ -597,6 +677,343 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _RenameContainerDialog extends StatefulWidget {
+  const _RenameContainerDialog({required this.container});
+
+  final ContainerSnapshotInfo container;
+
+  @override
+  State<_RenameContainerDialog> createState() => _RenameContainerDialogState();
+}
+
+class _RenameContainerDialogState extends State<_RenameContainerDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.container.id,
+  );
+  static final _namePattern = RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$');
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    Navigator.of(context).pop(_controller.text.trim());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('重命名容器'),
+      content: SizedBox(
+        width: 440,
+        child: Form(
+          key: _formKey,
+          child: TextFormField(
+            key: const Key('rename-container-field'),
+            controller: _controller,
+            decoration: const InputDecoration(
+              labelText: '新名称',
+              hintText: '以字母或数字开头，可含 . _ -',
+            ),
+            validator: (value) {
+              final next = (value ?? '').trim();
+              if (next.isEmpty) return '请输入新的容器名称';
+              if (next == widget.container.id) return '新名称不能与当前名称相同';
+              if (!_namePattern.hasMatch(next)) {
+                return '名称须以字母或数字开头，仅含字母、数字、.、_ 或 -（最长 63 位）';
+              }
+              return null;
+            },
+            onFieldSubmitted: (_) => _submit(),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          autofocus: true,
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(onPressed: _submit, child: const Text('重命名')),
+      ],
+    );
+  }
+}
+
+class _KillContainerDialog extends StatefulWidget {
+  const _KillContainerDialog({required this.container});
+
+  final ContainerSnapshotInfo container;
+
+  @override
+  State<_KillContainerDialog> createState() => _KillContainerDialogState();
+}
+
+class _KillContainerDialogState extends State<_KillContainerDialog> {
+  static const _presets = <String>[
+    'SIGKILL',
+    'SIGTERM',
+    'SIGINT',
+    'SIGHUP',
+    'SIGUSR1',
+    'SIGUSR2',
+  ];
+  final _signalController = TextEditingController(text: 'SIGKILL');
+  String? _error;
+
+  @override
+  void dispose() {
+    _signalController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final signal = _signalController.text.trim().toUpperCase();
+    if (signal.isEmpty || !RegExp(r'^[A-Z0-9]+$').hasMatch(signal)) {
+      setState(() => _error = '请输入有效的信号名或编号（例如 SIGKILL / SIGTERM / 9）');
+      return;
+    }
+    Navigator.of(context).pop(signal);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return AlertDialog(
+      scrollable: true,
+      title: const Text('发送信号 (kill)'),
+      content: SizedBox(
+        width: 460,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('向容器「${widget.container.id}」主进程发送信号。'),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final preset in _presets)
+                  ChoiceChip(
+                    label: Text(preset),
+                    selected:
+                        _signalController.text.trim().toUpperCase() == preset,
+                    onSelected: (_) => setState(() {
+                      _signalController.text = preset;
+                      _error = null;
+                    }),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('kill-container-signal-field'),
+              controller: _signalController,
+              decoration: InputDecoration(
+                labelText: '信号',
+                hintText: 'SIGKILL',
+                errorText: _error,
+              ),
+              onChanged: (_) {
+                if (_error != null) setState(() => _error = null);
+              },
+              onSubmitted: (_) => _submit(),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          autofocus: true,
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: GcmColors.destructive(context),
+            foregroundColor: theme.colorScheme.onError,
+          ),
+          onPressed: _submit,
+          child: const Text('发送信号'),
+        ),
+      ],
+    );
+  }
+}
+
+class _PruneContainersDialog extends StatefulWidget {
+  const _PruneContainersDialog();
+
+  @override
+  State<_PruneContainersDialog> createState() => _PruneContainersDialogState();
+}
+
+class _PruneContainersDialogState extends State<_PruneContainersDialog> {
+  final _labelController = TextEditingController();
+
+  @override
+  void dispose() {
+    _labelController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return AlertDialog(
+      scrollable: true,
+      title: const Text('清理已停止容器'),
+      content: SizedBox(
+        width: 480,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text('将永久删除所有已停止的容器（不会影响运行中的容器）。此操作不可撤销。'),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('prune-containers-label-field'),
+              controller: _labelController,
+              decoration: const InputDecoration(
+                labelText: '按标签筛选（可选）',
+                hintText: '例如 com.example.env=test',
+                helperText: '留空将清理全部已停止容器',
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          autofocus: true,
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: GcmColors.destructive(context),
+            foregroundColor: theme.colorScheme.onError,
+          ),
+          onPressed: () {
+            final filter = _labelController.text.trim();
+            Navigator.of(context)
+                .pop((labelFilter: filter.isEmpty ? null : filter));
+          },
+          child: const Text('确认清理'),
+        ),
+      ],
+    );
+  }
+}
+
+class _BatchContainerConfirmDialog extends StatefulWidget {
+  const _BatchContainerConfirmDialog({
+    required this.title,
+    required this.confirmText,
+    required this.containers,
+    required this.destructive,
+    required this.allowForce,
+  });
+
+  final String title;
+  final String confirmText;
+  final List<ContainerSnapshotInfo> containers;
+  final bool destructive;
+  final bool allowForce;
+
+  @override
+  State<_BatchContainerConfirmDialog> createState() =>
+      _BatchContainerConfirmDialogState();
+}
+
+class _BatchContainerConfirmDialogState
+    extends State<_BatchContainerConfirmDialog> {
+  bool _force = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final hasRunning = widget.containers.any(
+      (c) => c.state == ContainerState.running,
+    );
+    return AlertDialog(
+      scrollable: true,
+      title: Text(widget.title),
+      content: SizedBox(
+        width: 480,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('将对以下 ${widget.containers.length} 个未受保护的独立容器执行操作：'),
+            const SizedBox(height: 8),
+            Container(
+              constraints: const BoxConstraints(maxHeight: 200),
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: theme.colorScheme.outlineVariant),
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final item in widget.containers)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Text(
+                          '• ${item.id}（${item.paused ? '已暂停' : item.state.wireName}）',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            if (widget.allowForce && hasRunning) ...[
+              const SizedBox(height: 12),
+              CheckboxListTile(
+                value: _force,
+                onChanged: (value) => setState(() => _force = value ?? false),
+                title: const Text('强制停止并删除运行中容器'),
+                subtitle: const Text('默认不勾选；勾选后才能删除选中项中的运行中容器'),
+                controlAffinity: ListTileControlAffinity.leading,
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          autofocus: true,
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          style: widget.destructive
+              ? FilledButton.styleFrom(
+                  backgroundColor: GcmColors.destructive(context),
+                  foregroundColor: theme.colorScheme.onError,
+                )
+              : null,
+          onPressed: widget.allowForce && hasRunning && !_force
+              ? null
+              : () => Navigator.of(context).pop((force: _force)),
+          child: Text(widget.confirmText),
+        ),
+      ],
     );
   }
 }

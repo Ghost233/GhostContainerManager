@@ -83,8 +83,10 @@ Future<void> _selectLocalImage(WidgetTester tester, String reference) async {
 
 Future<(FakeContainerBridge, ContainerService)> _pumpPage(
   WidgetTester tester,
-  FakeContainerBridge fake,
-) async {
+  FakeContainerBridge fake, {
+  ValueNotifier<String?>? selectContainerId,
+  ValueNotifier<String?>? runImageRequest,
+}) async {
   final readiness = ReadinessController(
     systemService: SystemService(bridge: fake),
     bridge: fake,
@@ -100,6 +102,8 @@ Future<(FakeContainerBridge, ContainerService)> _pumpPage(
           controller: readiness,
           onOpenRuntime: () {},
           managePolling: true,
+          selectContainerId: selectContainerId,
+          runImageRequest: runImageRequest,
         ),
       ),
     ),
@@ -1030,5 +1034,276 @@ void main() {
     expect(delegate.estimatedChildCount, 5000);
     expect(find.text('line-4'), findsNothing);
     expect(find.text('line-5004'), findsOneWidget);
+  });
+
+  testWidgets('支持暂停/恢复、重命名、发送信号(kill)、清理已停止容器与取消默认聚焦', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final fake = _twoContainers()
+      ..containerPruneResult = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: 'Deleted Containers:\ncache\n\nTotal reclaimed space: 12MB\n',
+        stderr: '',
+      );
+    await _pumpPage(tester, fake);
+
+    // Pause.
+    await tester.tap(find.byKey(const Key('container-actions-web-frontend')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('暂停'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '暂停'));
+    await tester.pumpAndSettle();
+    expect(fake.calls, contains('containerPause:web-frontend'));
+    expect(find.text('已暂停'), findsOneWidget);
+
+    // Unpause.
+    await tester.tap(find.byKey(const Key('container-actions-web-frontend')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('恢复'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '恢复'));
+    await tester.pumpAndSettle();
+    expect(fake.calls, contains('containerUnpause:web-frontend'));
+
+    // Kill with custom signal.
+    await tester.tap(find.byKey(const Key('container-actions-web-frontend')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('发送信号 (kill)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, 'SIGTERM'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '发送信号'));
+    await tester.pumpAndSettle();
+    expect(fake.calls, contains('containerKill:web-frontend signal=TERM'));
+
+    // Rename.
+    await _expandStopped(tester);
+    await tester.tap(find.byKey(const Key('container-actions-cache')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('重命名'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('rename-container-field')),
+      'cache-new',
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '重命名'));
+    await tester.pumpAndSettle();
+    expect(fake.calls, contains('containerRename:cache:cache-new'));
+    expect(find.text('cache-new'), findsOneWidget);
+
+    // Prune stopped containers.
+    await tester.tap(find.byKey(const Key('containers-toolbar-more')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('清理已停止容器'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '确认清理'));
+    await tester.pumpAndSettle();
+    expect(fake.containerPruneRequests, hasLength(1));
+  });
+
+  testWidgets('多选模式仅允许未受保护的独立容器并列出确认清单', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final fake = FakeContainerBridge()
+      ..containers = [
+        snapshotPayload(id: 'solo-a', status: 'running'),
+        snapshotPayload(
+          id: 'compose-web',
+          labels: const {'com.docker.compose.project': 'shop'},
+        ),
+        snapshotPayload(
+          id: 'k8s-pod',
+          labels: const {'io.kubernetes.pod.uid': 'uid-1'},
+        ),
+      ];
+    await _pumpPage(tester, fake);
+
+    await tester.tap(find.byKey(const Key('containers-toolbar-more')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('批量选择'));
+    await tester.pumpAndSettle();
+
+    expect(
+      tester
+          .widget<Checkbox>(find.byKey(const Key('container-batch-solo-a')))
+          .onChanged,
+      isNotNull,
+    );
+    expect(
+      tester
+          .widget<Checkbox>(
+            find.byKey(const Key('container-batch-compose-web')),
+          )
+          .onChanged,
+      isNull,
+    );
+    expect(
+      tester
+          .widget<Checkbox>(find.byKey(const Key('container-batch-k8s-pod')))
+          .onChanged,
+      isNull,
+    );
+
+    await tester.tap(find.byKey(const Key('container-batch-solo-a')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(TextButton, '停止'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('solo-a'), findsWidgets);
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '停止 (1)'));
+    await tester.pumpAndSettle();
+    expect(fake.stopCalls, 1);
+  });
+
+  testWidgets('终端支持 workdir/user/env/timeout 与 ↑/↓ 历史命令', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final fake = _twoContainers();
+    await _pumpPage(tester, fake);
+    await tester.tap(find.text('web-frontend'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('终端'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('container-terminal-options')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('container-terminal-workdir')),
+      '/srv',
+    );
+    await tester.enterText(
+      find.byKey(const Key('container-terminal-user')),
+      '1000:1000',
+    );
+    await tester.enterText(
+      find.byKey(const Key('container-terminal-timeout')),
+      '15',
+    );
+    await tester.enterText(
+      find.byKey(const Key('container-terminal-env')),
+      'FOO=bar\nNUM=1',
+    );
+    await tester.enterText(
+      find.byKey(const Key('container-terminal-command')),
+      'echo one',
+    );
+    await tester.tap(find.byKey(const Key('container-terminal-run')));
+    await tester.pumpAndSettle();
+
+    expect(fake.execRequests.single, {
+      'id': 'web-frontend',
+      'command': ['echo', 'one'],
+      'env': ['FOO=bar', 'NUM=1'],
+      'workdir': '/srv',
+      'user': '1000:1000',
+      'timeoutSeconds': 15,
+    });
+
+    await tester.enterText(
+      find.byKey(const Key('container-terminal-command')),
+      'draft',
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    expect(
+      tester
+          .widget<TextField>(
+            find.byKey(const Key('container-terminal-command')),
+          )
+          .controller!
+          .text,
+      'echo one',
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(
+      tester
+          .widget<TextField>(
+            find.byKey(const Key('container-terminal-command')),
+          )
+          .controller!
+          .text,
+      'draft',
+    );
+  });
+
+  testWidgets('支持挂载标签页、Inspect top/diff 以及跨页 select/runImage 请求', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final payload = snapshotPayload(id: 'web-frontend');
+    (payload['configuration']! as Map<String, Object?>)['mounts'] = [
+      {'type': 'bind', 'source': '/tmp/site', 'destination': '/var/www'},
+    ];
+    final fake = FakeContainerBridge()
+      ..images = [imagePayload('docker.io/library/nginx:latest')]
+      ..containers = [payload]
+      ..containerTopResults['web-frontend'] = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: 'PID USER COMMAND\n1 root nginx\n',
+        stderr: '',
+      )
+      ..containerDiffResults['web-frontend'] = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: 'A /tmp/added.txt\nC /etc/nginx.conf\n',
+        stderr: '',
+      );
+    final selectReq = ValueNotifier<String?>(null);
+    final runReq = ValueNotifier<String?>(null);
+    addTearDown(selectReq.dispose);
+    addTearDown(runReq.dispose);
+    await _pumpPage(
+      tester,
+      fake,
+      selectContainerId: selectReq,
+      runImageRequest: runReq,
+    );
+
+    selectReq.value = 'web-frontend';
+    await tester.pumpAndSettle();
+    expect(find.byType(ContainerDetailView), findsOneWidget);
+
+    await tester.tap(find.text('挂载'));
+    await tester.pumpAndSettle();
+    expect(find.text('/tmp/site'), findsOneWidget);
+    expect(find.byTooltip('在访达中显示'), findsOneWidget);
+
+    await tester.tap(find.text('Inspect'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('进程 (top)'));
+    await tester.pumpAndSettle();
+    expect(find.text('nginx'), findsOneWidget);
+
+    await tester.tap(find.text('文件变更 (diff)'));
+    await tester.pumpAndSettle();
+    expect(find.text('/tmp/added.txt'), findsOneWidget);
+
+    runReq.value = 'docker.io/library/nginx:latest';
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(find.text('新建容器'), findsOneWidget);
   });
 }

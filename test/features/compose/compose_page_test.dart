@@ -630,18 +630,109 @@ void main() {
     expect(service.cancelledTasks, ['gcm-task-1']);
     expect(find.textContaining('exited'), findsOneWidget);
 
-    // Confirm down with removeOrphans.
+    // Confirm down with removeOrphans (removeVolumes defaults false).
     await tester.tap(find.widgetWithText(OutlinedButton, 'down'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('同时移除孤立容器 (--remove-orphans)'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('确认执行 down'));
     await tester.pumpAndSettle();
-    expect(service.downCalls.single, (
-      file: '/managed/compose.yaml',
-      projectName: 'shop',
-      removeOrphans: true,
-    ));
+    final downCall = service.downProjectCalls.single;
+    expect(downCall.files, ['/managed/compose.yaml']);
+    expect(downCall.path, '/managed');
+    expect(downCall.removeOrphans, isTrue);
+    expect(downCall.removeVolumes, isFalse);
+  });
+
+  testWidgets('支持 build/pull/restart、down -v 警示确认以及 listTasks 枚举', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final service = _ManagedComposeService(fake)
+      ..listedTasks = [
+        {
+          'taskId': 'gcm-task-running',
+          'service': 'web',
+          'project': 'shop',
+          'state': 'running',
+          'createdAt': '2026-12-17T10:00:00Z',
+          'completed': false,
+        },
+        {
+          'taskId': 'gcm-task-done',
+          'service': 'db',
+          'project': 'shop',
+          'state': 'exited',
+          'exitCode': 0,
+          'createdAt': '2026-12-17T09:00:00Z',
+          'completed': true,
+        },
+        {
+          'taskId': 'gcm-task-other',
+          'service': 'api',
+          'project': 'other',
+          'state': 'running',
+          'completed': false,
+        },
+      ];
+    composeService = service;
+    await pump(tester);
+    await tester.tap(find.text('shop'));
+    await tester.pumpAndSettle();
+
+    // Project build.
+    await tester.tap(find.widgetWithText(OutlinedButton, '构建'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('不使用缓存 (--no-cache)'));
+    await tester.tap(find.widgetWithText(FilledButton, '确认构建'));
+    await tester.pumpAndSettle();
+    final buildCall = service.buildCalls.single;
+    expect(buildCall.services, isEmpty);
+    expect(buildCall.noCache, isTrue);
+
+    // Project pull.
+    await tester.tap(find.widgetWithText(OutlinedButton, '拉取'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '确认拉取'));
+    await tester.pumpAndSettle();
+    expect(service.pullCalls, hasLength(1));
+
+    // Project restart.
+    await tester.tap(find.widgetWithText(OutlinedButton, '重启'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '确认重启'));
+    await tester.pumpAndSettle();
+    expect(service.restartCalls, hasLength(1));
+
+    // Tasks tab shows listed tasks for this project only and toggles completed.
+    await tester.tap(find.text('任务'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('gcm-task-running'), findsWidgets);
+    expect(find.textContaining('gcm-task-done'), findsWidgets);
+    expect(find.textContaining('gcm-task-other'), findsNothing);
+    await tester.tap(find.byKey(const Key('compose-tasks-include-completed')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('gcm-task-done'), findsNothing);
+    expect(find.textContaining('gcm-task-running'), findsWidgets);
+
+    // Down with removeVolumes warning.
+    await tester.tap(find.widgetWithText(OutlinedButton, 'down'));
+    await tester.pumpAndSettle();
+    final checkbox = tester.widget<CheckboxListTile>(
+      find.byKey(const Key('compose-down-remove-volumes')),
+    );
+    expect(checkbox.value, isFalse);
+    await tester.tap(find.byKey(const Key('compose-down-remove-volumes')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('将永久删除关联命名卷数据'), findsWidgets);
+    expect(find.textContaining('高危警告'), findsOneWidget);
+    await tester.tap(find.text('确认执行 down'));
+    await tester.pumpAndSettle();
+    expect(service.downProjectCalls.single.removeVolumes, isTrue);
   });
 }
 
@@ -658,6 +749,19 @@ class _ManagedComposeService extends ComposeService {
   final cancelledTasks = <String>[];
   final downCalls =
       <({String? file, String? projectName, bool removeOrphans})>[];
+  final downProjectCalls =
+      <
+        ({
+          List<String> files,
+          String? path,
+          bool removeOrphans,
+          bool removeVolumes,
+        })
+      >[];
+  final buildCalls = <({List<String> services, bool noCache})>[];
+  final pullCalls = <List<String>>[];
+  final restartCalls = <List<String>>[];
+  List<Map<String, Object?>> listedTasks = const [];
 
   @override
   Future<List<ComposeBrowseProject>> listBrowseProjects() async => [
@@ -726,6 +830,91 @@ class _ManagedComposeService extends ComposeService {
       truncated: false,
     );
   }
+
+  @override
+  Future<ComposeRunResult> downProject(
+    ComposeProjectInput input, {
+    String? path,
+    bool removeOrphans = false,
+    bool removeVolumes = false,
+    String? removeImages,
+    int? timeoutSeconds,
+  }) async {
+    downProjectCalls.add((
+      files: input.files,
+      path: path,
+      removeOrphans: removeOrphans,
+      removeVolumes: removeVolumes,
+    ));
+    return const ComposeRunResult(
+      exitCode: 0,
+      output: 'down project ok',
+      truncated: false,
+    );
+  }
+
+  @override
+  Future<ComposeRunResult> buildServices(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const [],
+    bool noCache = false,
+    bool pull = false,
+    Map<String, String> buildArgs = const {},
+    Duration? timeout,
+  }) async {
+    buildCalls.add((services: services, noCache: noCache));
+    return const ComposeRunResult(
+      exitCode: 0,
+      output: 'build ok',
+      truncated: false,
+    );
+  }
+
+  @override
+  Future<ComposeRunResult> pullServices(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const [],
+    bool ignorePullFailures = false,
+    String? policy,
+    Duration? timeout,
+  }) async {
+    pullCalls.add(services);
+    return const ComposeRunResult(
+      exitCode: 0,
+      output: 'pull ok',
+      truncated: false,
+    );
+  }
+
+  @override
+  Future<ComposeRunResult> restartServices(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const [],
+    int? timeoutSeconds,
+    bool noDeps = false,
+  }) async {
+    restartCalls.add(services);
+    return const ComposeRunResult(
+      exitCode: 0,
+      output: 'restart ok',
+      truncated: false,
+    );
+  }
+
+  @override
+  List<Map<String, Object?>> listTasks({
+    String? project,
+    bool includeCompleted = true,
+  }) => listedTasks
+      .where((row) {
+        if (!includeCompleted && row['completed'] == true) return false;
+        if (project != null && row['project'] != project) return false;
+        return true;
+      })
+      .toList(growable: false);
 
   @override
   Future<ComposeRunResult> stopService(
