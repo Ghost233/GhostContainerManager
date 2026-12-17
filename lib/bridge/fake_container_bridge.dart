@@ -3,6 +3,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 
+import '../services/system_parser.dart';
 import 'container_bridge.dart';
 
 class FakeContainerBridge implements ContainerBridge {
@@ -12,9 +13,14 @@ class FakeContainerBridge implements ContainerBridge {
   BridgeCommandResult versionResult = _jsonOk(
     '{"Client":{"Version":"29.8.2"},"Server":{"Version":"28.1.0"}}',
   );
-  BridgeCommandResult statusResult = _jsonOk(
+  BridgeCommandResult _statusResult = _jsonOk(
     '{"ContainersRunning":1,"Containers":2,"Images":3,"DockerRootDir":"/engine/data"}',
   );
+  BridgeCommandResult get statusResult => _statusResult;
+  set statusResult(BridgeCommandResult value) {
+    _statusResult = value;
+    invalidateDockerEngineIdCache(this);
+  }
 
   /// Scripted ping outcomes, consumed one per call; repeats the last entry
   /// when exhausted. Defaults to a single success.
