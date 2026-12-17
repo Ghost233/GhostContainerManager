@@ -968,7 +968,12 @@ void main() {
       final sub = service.snapshots.listen(emissions.add);
 
       service.startPolling(foreground: true);
-      await Future<void>.delayed(const Duration(milliseconds: 130));
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while ((emissions.isEmpty ||
+              bridge.calls.where((c) => c == 'containerList').length < 2) &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
       service.stopPolling();
       await sub.cancel();
 

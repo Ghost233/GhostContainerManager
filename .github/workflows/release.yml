@@ -71,7 +71,7 @@ jobs:
           set -euo pipefail
           mkdir -p .tooling/ci
           test_exit=0
-          flutter test --no-pub --concurrency=1 2>&1 | tee .tooling/ci/flutter-test.log || test_exit=$?
+          flutter test --no-pub --concurrency=1 --reporter=expanded 2>&1 | tee .tooling/ci/flutter-test.log || test_exit=$?
           python3 -B scripts/verify_flutter_test_result.py \
             .tooling/ci/flutter-test.log "$test_exit" .tooling/ci/test-outcome.json
           exit "$test_exit"
