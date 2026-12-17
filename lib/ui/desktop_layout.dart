@@ -8,17 +8,34 @@ import 'package:flutter/services.dart';
 class DesktopLayout extends ChangeNotifier {
   DesktopLayout({this.channel = const MethodChannel('gcm/desktop_layout')}) {
     channel.setMethodCallHandler((call) async {
-      if (call.method != 'accentChanged' || _disposed) return;
-      _setAccent(call.arguments);
+      if (_disposed) return;
+      if (call.method == 'accentChanged') {
+        _setAccent(call.arguments);
+      } else if (call.method == 'appearanceChanged' && call.arguments is Map) {
+        _applyAppearanceMap(call.arguments as Map);
+      }
     });
   }
 
   final MethodChannel channel;
   final Map<String, Object?> _values = {};
   bool _disposed = false;
+  Timer? _persistTimer;
+  bool _dirty = false;
   final _accent = ValueNotifier<Color?>(null);
+  final _themeMode = ValueNotifier<ThemeMode>(ThemeMode.system);
+  final _windowVisible = ValueNotifier<bool>(true);
+  final _windowKey = ValueNotifier<bool>(true);
+  final _highContrast = ValueNotifier<bool>(false);
+  final _reduceTransparency = ValueNotifier<bool>(false);
 
   ValueListenable<Color?> get accent => _accent;
+  ValueListenable<ThemeMode> get themeMode => _themeMode;
+  ValueListenable<bool> get windowVisible => _windowVisible;
+  ValueListenable<bool> get windowKey => _windowKey;
+  ValueListenable<bool> get highContrast => _highContrast;
+  ValueListenable<bool> get reduceTransparency => _reduceTransparency;
+
   bool get sidebarCollapsed => _values['sidebarCollapsed'] == true;
   bool get stoppedExpanded => _values['stoppedExpanded'] == true;
   double get sidebarWidth => _width('sidebarWidth', 192, 160, 280);
@@ -58,7 +75,8 @@ class DesktopLayout extends ChangeNotifier {
           if (key is String) _values.putIfAbsent(key, () => entry.value);
         }
       }
-      _setAccent(result['accent']);
+      _syncThemeModeFromValues();
+      _applyAppearanceMap(result);
       notifyListeners();
     } on MissingPluginException {
       // Widget tests and non-macOS hosts use in-memory preferences.
@@ -67,8 +85,33 @@ class DesktopLayout extends ChangeNotifier {
     }
   }
 
+  void _syncThemeModeFromValues() {
+    final raw = _values['themeMode'];
+    _themeMode.value = switch (raw) {
+      'light' => ThemeMode.light,
+      'dark' => ThemeMode.dark,
+      _ => ThemeMode.system,
+    };
+  }
+
+  void _applyAppearanceMap(Map<Object?, Object?> map) {
+    if (map.containsKey('accent')) _setAccent(map['accent']);
+    if (map['highContrast'] case final bool hc) _highContrast.value = hc;
+    if (map['reduceTransparency'] case final bool rt) {
+      _reduceTransparency.value = rt;
+    }
+    if (map['windowKey'] case final bool wk) _windowKey.value = wk;
+    if (map['windowVisible'] case final bool wv) _windowVisible.value = wv;
+  }
+
   void _setAccent(Object? value) {
     _accent.value = value is int ? Color(value) : null;
+  }
+
+  void setThemeMode(ThemeMode mode) {
+    if (_themeMode.value == mode && _values['themeMode'] == mode.name) return;
+    _themeMode.value = mode;
+    _set('themeMode', mode.name);
   }
 
   void setSidebarCollapsed(bool value) => _set('sidebarCollapsed', value);
@@ -79,14 +122,30 @@ class DesktopLayout extends ChangeNotifier {
       _set('list.$page', value.clamp(280.0, 680.0));
 
   void reset() {
-    _values.clear();
+    _values.remove('sidebarCollapsed');
+    _values.remove('sidebarWidth');
+    _values.removeWhere((key, _) => key.startsWith('list.'));
     notifyListeners();
-    unawaited(_persist());
+    _flushPersist();
   }
 
   void _set(String key, Object value) {
     _values[key] = value;
     notifyListeners();
+    _schedulePersist();
+  }
+
+  void _schedulePersist() {
+    _dirty = true;
+    _persistTimer?.cancel();
+    _persistTimer = Timer(const Duration(milliseconds: 250), _flushPersist);
+  }
+
+  void _flushPersist() {
+    _persistTimer?.cancel();
+    _persistTimer = null;
+    if (!_dirty && _values.isEmpty) return;
+    _dirty = false;
     unawaited(_persist());
   }
 
@@ -105,9 +164,21 @@ class DesktopLayout extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
+    if (_dirty) {
+      _flushPersist();
+    } else {
+      _persistTimer?.cancel();
+      _persistTimer = null;
+    }
     channel.setMethodCallHandler(null);
     _accent.dispose();
+    _themeMode.dispose();
+    _windowVisible.dispose();
+    _windowKey.dispose();
+    _highContrast.dispose();
+    _reduceTransparency.dispose();
     super.dispose();
   }
 }
@@ -125,10 +196,12 @@ class PaneDivider extends StatefulWidget {
 
 class _PaneDividerState extends State<PaneDivider> {
   bool _focused = false;
+  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final active = _focused || _hovered;
     return Semantics(
       label: widget.label,
       onIncrease: () => widget.onResize(16),
@@ -147,18 +220,21 @@ class _PaneDividerState extends State<PaneDivider> {
         },
         child: MouseRegion(
           cursor: SystemMouseCursors.resizeLeftRight,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             onHorizontalDragUpdate: (details) =>
                 widget.onResize(details.delta.dx),
             child: SizedBox(
-              width: 8,
-              child: VerticalDivider(
-                width: 8,
-                thickness: _focused ? 2 : 1,
-                color: _focused
-                    ? theme.colorScheme.primary
-                    : theme.dividerColor,
+              width: 7,
+              child: Center(
+                child: Container(
+                  width: active ? 2 : 1,
+                  color: active
+                      ? theme.colorScheme.primary
+                      : theme.dividerColor,
+                ),
               ),
             ),
           ),

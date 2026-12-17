@@ -26,8 +26,13 @@ class SectionCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Card(
+      elevation: 0,
+      margin: EdgeInsets.zero,
       color: GcmColors.surfaceCard(context),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: theme.colorScheme.outlineVariant),
+      ),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -35,8 +40,17 @@ class SectionCard extends StatelessWidget {
           children: [
             Row(
               children: [
-                Text(title, style: theme.textTheme.titleSmall),
-                const Spacer(),
+                Expanded(
+                  child: Tooltip(
+                    message: title,
+                    child: Text(
+                      title,
+                      style: theme.textTheme.titleSmall,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
                 ...?actions,
               ],
             ),
@@ -83,16 +97,19 @@ class CopyValue extends StatelessWidget {
           ),
         ),
         const SizedBox(width: 4),
-        InkWell(
-          key: Key('copy-value-$value'),
-          onTap: () => _copy(context),
-          borderRadius: BorderRadius.circular(4),
-          child: Padding(
-            padding: const EdgeInsets.all(2),
-            child: Icon(
-              Icons.copy,
-              size: 14,
-              color: GcmColors.textSecondary(context),
+        Tooltip(
+          message: '复制',
+          child: InkWell(
+            key: Key('copy-value-$value'),
+            onTap: () => _copy(context),
+            borderRadius: BorderRadius.circular(4),
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Icon(
+                Icons.copy,
+                size: 14,
+                color: GcmColors.textSecondary(context),
+              ),
             ),
           ),
         ),
@@ -114,6 +131,17 @@ class MaskedValue extends StatefulWidget {
 class _MaskedValueState extends State<MaskedValue> {
   bool _shown = false;
 
+  Future<void> _copy(BuildContext context) async {
+    await Clipboard.setData(ClipboardData(text: widget.value));
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(content: Text('已复制'), duration: Duration(seconds: 1)),
+        );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Row(
@@ -127,16 +155,36 @@ class _MaskedValueState extends State<MaskedValue> {
           ),
         ),
         const SizedBox(width: 4),
-        InkWell(
-          key: Key('masked-toggle-${widget.value}'),
-          onTap: () => setState(() => _shown = !_shown),
-          borderRadius: BorderRadius.circular(4),
-          child: Padding(
-            padding: const EdgeInsets.all(2),
-            child: Icon(
-              _shown ? Icons.visibility_off : Icons.visibility,
-              size: 14,
-              color: GcmColors.textSecondary(context),
+        Tooltip(
+          message: _shown ? '隐藏' : '显示',
+          child: InkWell(
+            key: const Key('masked-toggle'),
+            onTap: () => setState(() => _shown = !_shown),
+            borderRadius: BorderRadius.circular(4),
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Icon(
+                _shown ? Icons.visibility_off : Icons.visibility,
+                size: 14,
+                color: GcmColors.textSecondary(context),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 2),
+        Tooltip(
+          message: '复制',
+          child: InkWell(
+            key: const Key('masked-copy'),
+            onTap: () => _copy(context),
+            borderRadius: BorderRadius.circular(4),
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Icon(
+                Icons.copy,
+                size: 14,
+                color: GcmColors.textSecondary(context),
+              ),
             ),
           ),
         ),
@@ -147,21 +195,25 @@ class _MaskedValueState extends State<MaskedValue> {
 
 /// 状态点：语义色圆点（配文字标签使用，不单独传达状态）。
 class StateDot extends StatelessWidget {
-  const StateDot({super.key, required this.state, this.size = 10});
+  const StateDot({super.key, required this.state, this.size = 10, this.label});
 
   /// 状态字符串（running/stopping/failed/…），经 GcmColors 映射。
   final String state;
   final double size;
+  final String? label;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      key: const Key('state-dot'),
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        color: GcmColors.stateColorOf(context, state),
-        shape: BoxShape.circle,
+    return Semantics(
+      label: label ?? state,
+      child: Container(
+        key: const Key('state-dot'),
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: GcmColors.stateColorOf(context, state),
+          shape: BoxShape.circle,
+        ),
       ),
     );
   }
