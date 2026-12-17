@@ -5,15 +5,38 @@ import 'dart:convert';
 import '../bridge/container_bridge.dart';
 import 'errors.dart';
 
+final Expando<({String id, DateTime expiresAt})> _engineIdCache =
+    Expando<({String id, DateTime expiresAt})>();
+const Duration _engineIdCacheTtl = Duration(seconds: 2);
+
+/// Invalidates the cached Docker engine ID for [bridge].
+void invalidateDockerEngineIdCache(ContainerBridge bridge) {
+  _engineIdCache[bridge] = null;
+}
+
 /// A daemon reports its own ID. A socket, context name or data path can be reused.
 Future<String?> readDockerEngineId(ContainerBridge bridge) async {
+  final now = DateTime.now();
+  final cached = _engineIdCache[bridge];
+  if (cached != null && now.isBefore(cached.expiresAt)) {
+    return cached.id;
+  }
   try {
     final result = await bridge.systemStatus();
-    if (!result.ok || result.outputMayBeIncomplete) return null;
+    if (!result.ok || result.outputMayBeIncomplete) {
+      _engineIdCache[bridge] = null;
+      return null;
+    }
     final data = jsonDecode(result.stdout);
     final id = data is Map ? data['ID'] : null;
-    return id is String && id.isNotEmpty && id == id.trim() ? id : null;
+    if (id is String && id.isNotEmpty && id == id.trim()) {
+      _engineIdCache[bridge] = (id: id, expiresAt: now.add(_engineIdCacheTtl));
+      return id;
+    }
+    _engineIdCache[bridge] = null;
+    return null;
   } on Object {
+    _engineIdCache[bridge] = null;
     return null;
   }
 }

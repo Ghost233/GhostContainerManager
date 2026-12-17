@@ -7,6 +7,8 @@ import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
+import 'package:ghost_container_manager/services/kubernetes_joint_test.dart';
+import 'package:ghost_container_manager/services/kubernetes_test_run.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 
 import 'project_service_test.dart' show FakeProjectCli;
@@ -535,5 +537,128 @@ void main() {
     await registry.register(original.path, 'container:one');
     final moved = await original.rename('${root.path}/moved');
     expect(await registry.query(moved.path), isEmpty);
+  });
+
+  test('联合测试成员移除、组删除与过期 K8s 命名空间注销', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-k8s-cleanup-');
+    addTearDown(() => root.delete(recursive: true));
+    final dirA = await Directory('${root.path}/a').create();
+    final dirB = await Directory('${root.path}/b').create();
+    final pathA = await dirA.resolveSymbolicLinks();
+    final pathB = await dirB.resolveSymbolicLinks();
+    final registry = DirectoryRegistry(File('${root.path}/registry.json'));
+
+    await registry.registerKubernetesNamespace(pathA, 't1', 'uid-a');
+    await registry.registerKubernetesNamespace(pathB, 't1', 'uid-b');
+    await registry.bindKubernetesJointTestMember(
+      'grp',
+      't1',
+      JointTestMember(
+        namespace: 'ns-a',
+        service: 'svc-a',
+        ownership: JointTestOwnership.workspace,
+        directory: pathA,
+      ),
+    );
+    await registry.bindKubernetesJointTestMember(
+      'grp',
+      't1',
+      JointTestMember(
+        namespace: 'ns-b',
+        service: 'svc-b',
+        ownership: JointTestOwnership.workspace,
+        directory: pathB,
+      ),
+    );
+
+    expect(
+      await registry.removeJointTestMember(group: 'grp', directory: pathA),
+      isTrue,
+    );
+    expect(
+      await registry.removeJointTestMember(group: 'grp', directory: pathA),
+      isFalse,
+    );
+    final group = await registry.kubernetesJointTestGroup('grp');
+    expect(group?.members.single.directory, pathB);
+
+    expect(await registry.deleteJointTestGroup('grp'), isTrue);
+    expect(await registry.deleteJointTestGroup('grp'), isFalse);
+    expect(await registry.kubernetesJointTestGroup('grp'), isNull);
+
+    expect(
+      await registry.unregisterStaleKubernetesNamespace(
+        pathA,
+        targetId: 't1',
+        namespaceUid: 'uid-a',
+      ),
+      isTrue,
+    );
+    expect(await registry.kubernetesNamespaceOwner('t1', 'uid-a'), isNull);
+    expect(await registry.kubernetesNamespaceOwner('t1', 'uid-b'), pathB);
+  });
+
+  test('gone testRuns 按工作区上限 50 条裁剪最旧记录', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-testruns-cap-');
+    addTearDown(() => root.delete(recursive: true));
+    final work = await Directory('${root.path}/work').create();
+    final workPath = await work.resolveSymbolicLinks();
+    final registry = DirectoryRegistry(File('${root.path}/registry.json'));
+
+    await registry.registerKubernetesNamespace(workPath, 't1', 'uid-1');
+    String hexId(int i) => i.toRadixString(16).padLeft(32, '0');
+    for (var i = 0; i < 55; i++) {
+      final runId = hexId(i);
+      await registry.reserveKubernetesTestRun(
+        KubernetesTestRun(
+          id: runId,
+          workspace: workPath,
+          targetId: 't1',
+          namespace: 'ns',
+          namespaceUid: 'uid-1',
+          jobName: 'gcm-test-$runId',
+        ),
+      );
+      await registry.recordKubernetesTestSubmission(
+        runId,
+        cleanup: KubernetesTestCleanup.gone,
+      );
+    }
+
+    final runs = await registry.kubernetesTestRuns(
+      workPath,
+      includeHistory: true,
+    );
+    final goneIds = runs
+        .where((r) => r.cleanup == KubernetesTestCleanup.gone)
+        .map((r) => r.id)
+        .toList();
+    expect(goneIds.length, 50);
+    expect(goneIds, isNot(contains(hexId(0))));
+    expect(goneIds, isNot(contains(hexId(4))));
+    expect(goneIds, contains(hexId(5)));
+    expect(goneIds, contains(hexId(54)));
+  });
+
+  test('缓存命中与外部损坏 JSON 保护（不静默清空）', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-cache-corrupt-');
+    addTearDown(() => root.delete(recursive: true));
+    final work = await Directory('${root.path}/work').create();
+    final storage = File('${root.path}/registry.json');
+    final registry = DirectoryRegistry(storage);
+
+    await registry.register(work.path, 'container:one');
+    // Cached read
+    expect(await registry.query(work.path), ['container:one']);
+
+    // External corrupt write should invalidate cache and throw FormatException
+    // without wiping the file.
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await storage.writeAsString('{corrupt json');
+    await expectLater(
+      registry.query(work.path),
+      throwsA(isA<FormatException>()),
+    );
+    expect(await storage.readAsString(), '{corrupt json');
   });
 }

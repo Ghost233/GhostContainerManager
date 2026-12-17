@@ -74,25 +74,35 @@ void main() {
       expect(bridge.calls, contains('networkList'));
     });
 
-    test('getNetwork returns members; unknown id → NOT_FOUND', () async {
-      bridge.containers = [snapshotPayload(id: 'web')];
+    test(
+      'getNetwork inspects directly without full networkList scan',
+      () async {
+        bridge.containers = [snapshotPayload(id: 'web')];
+        bridge.networkInspectResults['bridge'] = const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '[{"Name":"bridge","Scope":"local","Driver":"bridge","Labels":{},"IPAM":{"Config":[{"Subnet":"192.168.64.0/24","Gateway":"192.168.64.1"}]}}]',
+          stderr: '',
+        );
 
-      final detail = await service.getNetwork('bridge');
-      expect(detail.containers, hasLength(1));
-      expect(detail.containers.single.containerId, 'web');
-      expect(detail.containers.single.hostname, 'web');
+        final detail = await service.getNetwork('bridge');
+        expect(detail.containers, hasLength(1));
+        expect(detail.containers.single.containerId, 'web');
+        expect(detail.containers.single.hostname, 'web');
+        expect(bridge.calls, contains('networkInspect:bridge'));
+        expect(bridge.calls, isNot(contains('networkList')));
 
-      await expectLater(
-        service.getNetwork('nope'),
-        throwsA(
-          isA<GcmException>().having(
-            (e) => e.code,
-            'code',
-            GcmErrorCode.notFound,
+        await expectLater(
+          service.getNetwork('nope'),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.notFound,
+            ),
           ),
-        ),
-      );
-    });
+        );
+      },
+    );
 
     test('CLI failure surfaces as INTERNAL with stderr hint', () async {
       bridge.networkListResult = const BridgeCommandResult(

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
@@ -59,4 +61,43 @@ void main() {
       );
     },
   );
+
+  test(
+    'status reuses checkReadiness and coalesces concurrent docker info',
+    () async {
+      final gate = Completer<BridgeCommandResult>();
+      final bridge = _SingleFlightStatusBridge(gate);
+      final service = SystemService(bridge: bridge);
+
+      final f1 = service.status();
+      final f2 = service.checkReadiness();
+      await Future<void>.delayed(Duration.zero);
+      expect(bridge.statusCalls, 1);
+
+      gate.complete(
+        const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '{"ContainersRunning":1,"Containers":2,"Images":3,"DockerRootDir":"/engine/data"}',
+          stderr: '',
+        ),
+      );
+      final (s, r) = await (f1, f2).wait;
+      expect(s.statusData?.appRoot, '/engine/data');
+      expect(r.ready, isTrue);
+      expect(bridge.statusCalls, 1);
+    },
+  );
+}
+
+class _SingleFlightStatusBridge extends FakeContainerBridge {
+  _SingleFlightStatusBridge(this._gate);
+
+  final Completer<BridgeCommandResult> _gate;
+  int statusCalls = 0;
+
+  @override
+  Future<BridgeCommandResult> systemStatus() {
+    statusCalls++;
+    return _gate.future;
+  }
 }
