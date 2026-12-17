@@ -820,6 +820,69 @@ final List<ToolCatalogEntry> projectCatalog = <ToolCatalogEntry>[
     annotations: readOnlyAnnotations('List Managed Directories'),
   ),
   ToolCatalogEntry(
+    name: 'directory_register',
+    domain: 'project',
+    title: 'Register Managed Directory',
+    description:
+        '显式登记一个已存在的绝对路径为 GCM 管理目录，返回规范化后的路径。'
+        '仅写入目录登记元数据：不会修改磁盘文件，也不会创建或认领任何既有/未关联的 Docker 或 Kubernetes 资源。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'path': JsonString(
+          description: '要登记的已存在绝对管理目录路径',
+          minLength: 1,
+          pattern: r'^/',
+        ),
+      },
+      required: ['path'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'path': JsonString(description: '规范化后的已登记目录路径'),
+        'registered': JsonBoolean(),
+      },
+      required: ['path', 'registered'],
+      additionalProperties: false,
+    ),
+    annotations: catalogAnnotations(
+      'Register Managed Directory',
+      idempotent: true,
+    ),
+  ),
+  ToolCatalogEntry(
+    name: 'directory_unregister',
+    domain: 'project',
+    title: 'Unregister Managed Directory',
+    description:
+        '取消登记指定管理目录（允许目录已在磁盘上缺失）。'
+        '纯元数据操作：仅从 GCM 目录登记表移除记录，绝不删除磁盘文件或任何 Docker/Kubernetes 对象；'
+        '若存在进行中的回收或未完成意图将被阻止。目录本未登记时返回 removed=false。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'path': JsonString(
+          description: '要取消登记的绝对管理目录路径',
+          minLength: 1,
+          pattern: r'^/',
+        ),
+      },
+      required: ['path'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'path': JsonString(),
+        'removed': JsonBoolean(description: '是否实际移除了已有登记记录'),
+      },
+      required: ['path', 'removed'],
+      additionalProperties: false,
+    ),
+    annotations: catalogAnnotations(
+      'Unregister Managed Directory',
+      idempotent: true,
+    ),
+  ),
+  ToolCatalogEntry(
     name: 'resource_protection_list',
     domain: 'project',
     title: 'List Resource Protection',

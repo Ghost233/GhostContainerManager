@@ -193,8 +193,23 @@ void registerContainerTools(
                 .toList(growable: false);
       final ports = (args['ports'] as List? ?? const <Object?>[])
           .map((raw) {
+            if (raw is String) return raw;
             final port = raw as Map;
-            return '${port['host']}:${port['container']}/${port['proto'] ?? 'tcp'}';
+            final hostIpValue = port['hostIp'];
+            final proto = port['proto'] ?? 'tcp';
+            final base = '${port['host']}:${port['container']}/$proto';
+            if (hostIpValue == null) return base;
+            final hostIp = (hostIpValue as String).trim();
+            if (hostIp.isEmpty) {
+              throw const GcmException(
+                GcmErrorCode.invalidArgument,
+                'Port hostIp must not be blank.',
+              );
+            }
+            final formattedIp = hostIp.contains(':') && !hostIp.startsWith('[')
+                ? '[$hostIp]'
+                : hostIp;
+            return '$formattedIp:$base';
           })
           .toList(growable: false);
       final mounts = (args['mounts'] as List? ?? const <Object?>[])
@@ -355,6 +370,155 @@ void registerContainerTools(
         summary:
             '命令已结束，退出码 ${result.exitCode}'
             '${result.truncated ? '；输出已达 64 KiB 上限并截断' : ''}',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'container_pause',
+    callback: (args, extra) => guardToolCall(() async {
+      final id = args['id'] as String;
+      await containerService.pause(id, dockerId: args['dockerId'] as String?);
+      return (
+        data: <String, Object?>{'id': id, 'paused': true},
+        summary: '容器 $id 已暂停',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'container_unpause',
+    callback: (args, extra) => guardToolCall(() async {
+      final id = args['id'] as String;
+      await containerService.unpause(id, dockerId: args['dockerId'] as String?);
+      return (
+        data: <String, Object?>{'id': id, 'paused': false},
+        summary: '容器 $id 已恢复运行',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'container_rename',
+    callback: (args, extra) => guardToolCall(() async {
+      final id = args['id'] as String;
+      final newName = args['newName'] as String;
+      await containerService.rename(
+        id,
+        newName,
+        dockerId: args['dockerId'] as String?,
+      );
+      final normalized = newName.trim();
+      return (
+        data: <String, Object?>{
+          'id': normalized,
+          'name': normalized,
+          'previousId': id,
+          'newName': normalized,
+        },
+        summary: '容器 $id 已重命名为 $normalized',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'container_cp',
+    callback: (args, extra) => guardToolCall(() async {
+      final id = args['id'] as String;
+      final direction = args['direction'] as String;
+      final containerPath = args['containerPath'] as String;
+      final hostPath = args['hostPath'] as String;
+      final archive = args['archive'] == true;
+      final followLink = args['followLink'] == true;
+      final dockerId = args['dockerId'] as String?;
+      if (direction == 'from') {
+        await containerService.copyFromContainer(
+          id,
+          containerPath: containerPath,
+          hostPath: hostPath,
+          archive: archive,
+          followLink: followLink,
+          dockerId: dockerId,
+        );
+      } else if (direction == 'to') {
+        await containerService.copyToContainer(
+          id,
+          hostPath: hostPath,
+          containerPath: containerPath,
+          archive: archive,
+          followLink: followLink,
+          dockerId: dockerId,
+        );
+      } else {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          'direction 必须为 from 或 to。',
+        );
+      }
+      return (
+        data: <String, Object?>{
+          'id': id,
+          'direction': direction,
+          'containerPath': containerPath,
+          'hostPath': hostPath,
+          'archive': archive,
+          'followLink': followLink,
+          'copied': true,
+        },
+        summary: direction == 'from'
+            ? '已从容器 $id:$containerPath 复制到 $hostPath'
+            : '已从 $hostPath 复制到容器 $id:$containerPath',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'container_prune',
+    callback: (args, extra) => guardToolCall(() async {
+      final result = await containerService.pruneStopped(
+        labelFilter: args['labelFilter'] as String?,
+      );
+      return (
+        data: result.toJson(),
+        summary:
+            '已清理 ${result.deletedIds.length} 个已停止容器'
+            '${result.reclaimedBytes != null ? '，回收 ${result.reclaimedBytes} 字节' : ''}。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'container_top',
+    callback: (args, extra) => guardToolCall(() async {
+      final id = args['id'] as String;
+      final psArgs =
+          (args['psArgs'] as List?)?.cast<String>() ?? const <String>[];
+      final result = await containerService.top(id, psArgs: psArgs);
+      return (
+        data: <String, Object?>{'id': id, ...result.toJson()},
+        summary: '容器 $id 当前有 ${result.processes.length} 个进程。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'container_diff',
+    callback: (args, extra) => guardToolCall(() async {
+      final id = args['id'] as String;
+      final entries = await containerService.diff(id);
+      return (
+        data: <String, Object?>{
+          'id': id,
+          'changes': entries.map((e) => e.toJson()).toList(growable: false),
+        },
+        summary: '容器 $id 共有 ${entries.length} 项文件系统变更。',
       );
     }),
   );

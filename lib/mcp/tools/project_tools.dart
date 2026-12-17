@@ -578,6 +578,35 @@ void registerProjectTools(
 
   registerCatalogTool(
     service,
+    'directory_register',
+    callback: (args, extra) => guardToolCall(() async {
+      final canonical = await projectService.registerDirectory(
+        args['path'] as String,
+      );
+      return (
+        data: <String, Object?>{'path': canonical, 'registered': true},
+        summary: '已登记管理目录 $canonical（仅写入元数据，未修改磁盘文件或认领任何运行时资源）。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'directory_unregister',
+    callback: (args, extra) => guardToolCall(() async {
+      final path = args['path'] as String;
+      final removed = await projectService.unregisterDirectory(path);
+      return (
+        data: <String, Object?>{'path': path, 'removed': removed},
+        summary: removed
+            ? '已取消登记管理目录 $path（仅移除元数据登记，未删除磁盘文件或 Docker/Kubernetes 对象）。'
+            : '管理目录 $path 未登记，无需取消。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
     'resource_protection_list',
     callback: (args, extra) => guardToolCall(() async {
       final kind = args['kind'] as String;

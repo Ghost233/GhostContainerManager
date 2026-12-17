@@ -166,8 +166,9 @@ final List<ToolCatalogEntry> containerCatalog = <ToolCatalogEntry>[
     title: 'Create Container',
     description:
         '从本地镜像创建容器，默认只创建不启动。镜像不存在时不会自动拉取；'
-        'name 重名会返回 CONFLICT。env 是键值对象，ports 是 host/container 端口对象数组。'
-        'mounts 定义主机目录挂载，labels 是字符串标签对象。'
+        'name 重名会返回 CONFLICT。env 是键值对象；ports 支持 {hostIp?, host, container, proto?} '
+        '对象或 [hostIp:]host:container[/tcp|udp] 字符串（如 127.0.0.1:8080:80、[::1]:8080:80）。'
+        'mounts 支持 bind（默认）、volume 与 tmpfs（无需 source）；labels 是字符串标签对象。'
         '项目工程容器应先维护 Compose 及环境配置，传入参数须与配置一致；可优先使用 compose_up。',
     inputSchema: JsonObject(
       properties: <String, JsonSchema>{
@@ -182,30 +183,56 @@ final List<ToolCatalogEntry> containerCatalog = <ToolCatalogEntry>[
           additionalProperties: JsonString(),
         ),
         'ports': const JsonArray(
-          description: '端口映射；proto 缺省为 tcp',
-          items: JsonObject(
-            properties: <String, JsonSchema>{
-              'host': JsonInteger(minimum: 1, maximum: 65535),
-              'container': JsonInteger(minimum: 1, maximum: 65535),
-              'proto': JsonString(enumValues: ['tcp', 'udp']),
-            },
-            required: ['host', 'container'],
-            additionalProperties: false,
-          ),
+          description:
+              '端口映射；支持对象（{hostIp?, host, container, proto?}，proto 缺省 tcp）'
+              '或字符串（如 8080:80、127.0.0.1:8080:80、[::1]:8080:80/udp）',
+          items: JsonUnion([
+            JsonObject(
+              properties: <String, JsonSchema>{
+                'hostIp': JsonString(
+                  description: '可选宿主机绑定 IP（如 127.0.0.1 或 ::1）',
+                  minLength: 1,
+                ),
+                'host': JsonInteger(minimum: 1, maximum: 65535),
+                'container': JsonInteger(minimum: 1, maximum: 65535),
+                'proto': JsonString(enumValues: ['tcp', 'udp']),
+              },
+              required: ['host', 'container'],
+              additionalProperties: false,
+            ),
+            JsonString(
+              description: '[hostIp:]host:container[/tcp|udp]（如 127.0.0.1:8080:80、[::1]:8080:80）',
+              minLength: 1,
+            ),
+          ]),
         ),
         'network': const JsonString(description: '目标网络名称'),
         'mounts': const JsonArray(
-          description: '主机目录挂载；target 必须是容器内绝对路径',
+          description:
+              '容器挂载；支持 bind（默认，source 为宿主机路径）、volume（source 为命名卷名）'
+              '或 tmpfs（无需 source）。target 必须是容器内绝对路径',
           items: JsonObject(
             properties: <String, JsonSchema>{
-              'source': JsonString(description: '主机目录绝对路径'),
-              'target': JsonString(description: '容器内挂载点绝对路径'),
+              'type': JsonString(
+                description: '挂载类型：bind（默认）、volume 或 tmpfs',
+                enumValues: ['bind', 'volume', 'tmpfs'],
+                defaultValue: 'bind',
+              ),
+              'source': JsonString(
+                description: 'bind 为宿主机路径，volume 为命名卷名；tmpfs 无需填写',
+                minLength: 1,
+              ),
+              'target': JsonString(
+                description: '容器内挂载点绝对路径',
+                minLength: 1,
+                pattern: r'^/',
+              ),
               'readonly': JsonBoolean(
                 description: '是否只读挂载',
                 defaultValue: false,
               ),
             },
-            required: ['source', 'target'],
+            required: ['target'],
             additionalProperties: false,
           ),
         ),
@@ -330,12 +357,13 @@ final List<ToolCatalogEntry> containerCatalog = <ToolCatalogEntry>[
     name: 'container_kill',
     domain: 'container',
     title: 'Kill Container',
-    description: '向容器主进程发送信号；signal 默认 KILL，也可为 TERM、INT、HUP 等。',
+    description:
+        '向容器主进程发送信号；signal 默认 KILL，也接受带 SIG 前缀形式（如 SIGKILL、TERM、INT、HUP 等）。',
     inputSchema: JsonObject(
       properties: <String, JsonSchema>{
         'id': const JsonString(description: '容器 id'),
         'signal': const JsonString(
-          description: 'Unix 信号名称',
+          description: 'Unix 信号名称（如 KILL、SIGKILL、TERM、INT、HUP）',
           defaultValue: 'KILL',
         ),
       },
@@ -436,5 +464,242 @@ final List<ToolCatalogEntry> containerCatalog = <ToolCatalogEntry>[
       additionalProperties: false,
     ),
     annotations: catalogAnnotations('Execute Container Command'),
+  ),
+  ToolCatalogEntry(
+    name: 'container_pause',
+    domain: 'container',
+    title: 'Pause Container',
+    description: '暂停运行中容器内的全部进程（docker container pause）。可选传 dockerId 精确锁定容器身份。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(description: '容器 id', minLength: 1),
+        'dockerId': JsonString(
+          description: '可选完整 Docker 容器 ID，用于精确锁定容器身份',
+          minLength: 1,
+        ),
+      },
+      required: ['id'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(),
+        'paused': JsonBoolean(),
+      },
+      required: ['id', 'paused'],
+      additionalProperties: false,
+    ),
+    annotations: catalogAnnotations('Pause Container', idempotent: true),
+  ),
+  ToolCatalogEntry(
+    name: 'container_unpause',
+    domain: 'container',
+    title: 'Unpause Container',
+    description:
+        '恢复已暂停容器内的全部进程（docker container unpause）。可选传 dockerId 精确锁定容器身份。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(description: '容器 id', minLength: 1),
+        'dockerId': JsonString(
+          description: '可选完整 Docker 容器 ID，用于精确锁定容器身份',
+          minLength: 1,
+        ),
+      },
+      required: ['id'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(),
+        'paused': JsonBoolean(),
+      },
+      required: ['id', 'paused'],
+      additionalProperties: false,
+    ),
+    annotations: catalogAnnotations('Unpause Container', idempotent: true),
+  ),
+  ToolCatalogEntry(
+    name: 'container_rename',
+    domain: 'container',
+    title: 'Rename Container',
+    description: '重命名容器（docker container rename）。newName 须与当前名称不同且符合 Docker 容器名规则；可选传 dockerId 精确锁定容器身份。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(description: '当前容器 id 或名称', minLength: 1),
+        'newName': JsonString(description: '新容器名称', minLength: 1),
+        'dockerId': JsonString(
+          description: '可选完整 Docker 容器 ID，用于精确锁定容器身份',
+          minLength: 1,
+        ),
+      },
+      required: ['id', 'newName'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(description: '重命名后的容器名称'),
+        'name': JsonString(description: '重命名后的容器名称'),
+        'previousId': JsonString(description: '原容器 id 或名称'),
+        'newName': JsonString(description: '新容器名称'),
+      },
+      required: ['id', 'name', 'previousId', 'newName'],
+      additionalProperties: false,
+    ),
+    annotations: catalogAnnotations('Rename Container', idempotent: false),
+  ),
+  ToolCatalogEntry(
+    name: 'container_cp',
+    domain: 'container',
+    title: 'Copy Container Files',
+    description:
+        '在容器与宿主机之间复制文件或目录（docker container cp）。'
+        'direction=from 从容器复制到宿主机，direction=to 从宿主机复制到容器；hostPath 必须为绝对路径。'
+        '注意：可能覆盖目标路径的已有文件，调用前请确认目标路径。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(description: '容器 id', minLength: 1),
+        'direction': JsonString(
+          description: '复制方向：from（容器 → 宿主机）或 to（宿主机 → 容器）',
+          enumValues: ['from', 'to'],
+        ),
+        'containerPath': JsonString(description: '容器内文件或目录路径', minLength: 1),
+        'hostPath': JsonString(
+          description: '宿主机绝对文件或目录路径',
+          minLength: 1,
+          pattern: r'^/',
+        ),
+        'archive': JsonBoolean(
+          description: '归档模式（保留 uid/gid 等元数据，-a）',
+          defaultValue: false,
+        ),
+        'followLink': JsonBoolean(
+          description: '跟随源路径中的符号链接（-L）',
+          defaultValue: false,
+        ),
+        'dockerId': JsonString(
+          description: '可选完整 Docker 容器 ID，用于精确锁定容器身份',
+          minLength: 1,
+        ),
+      },
+      required: ['id', 'direction', 'containerPath', 'hostPath'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(),
+        'direction': JsonString(enumValues: ['from', 'to']),
+        'containerPath': JsonString(),
+        'hostPath': JsonString(),
+        'archive': JsonBoolean(),
+        'followLink': JsonBoolean(),
+        'copied': JsonBoolean(),
+      },
+      required: [
+        'id',
+        'direction',
+        'containerPath',
+        'hostPath',
+        'archive',
+        'followLink',
+        'copied',
+      ],
+      additionalProperties: false,
+    ),
+    annotations: catalogAnnotations(
+      'Copy Container Files',
+      destructive: true,
+      idempotent: false,
+    ),
+  ),
+  ToolCatalogEntry(
+    name: 'container_prune',
+    domain: 'container',
+    title: 'Prune Stopped Containers',
+    description:
+        '显式删除已停止的容器（docker container prune --force）。'
+        '可选通过 labelFilter（key 或 key=value，映射为 label=<value>）缩小范围。'
+        '属于破坏性批量操作，不会触碰运行中容器；调用前请与用户确认。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'labelFilter': JsonString(
+          description: '可选标签过滤（key 或 key=value），将作为 label=<value> 传入 --filter',
+          minLength: 1,
+        ),
+      },
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'deletedIds': JsonArray(items: JsonString()),
+        'reclaimedBytes': JsonInteger(),
+        'rawOutput': JsonString(),
+      },
+      required: ['deletedIds', 'rawOutput'],
+      additionalProperties: false,
+    ),
+    annotations: catalogAnnotations(
+      'Prune Stopped Containers',
+      destructive: true,
+      idempotent: false,
+    ),
+  ),
+  ToolCatalogEntry(
+    name: 'container_top',
+    domain: 'container',
+    title: 'List Container Processes',
+    description: '只读列出运行中容器内的进程表（docker container top），返回表头与各行字段。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(description: '容器 id', minLength: 1),
+        'psArgs': JsonArray(
+          description: '可选传给 ps 的额外参数数组（argv）',
+          items: JsonString(minLength: 1),
+        ),
+      },
+      required: ['id'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(),
+        'titles': JsonArray(items: JsonString()),
+        'processes': JsonArray(items: JsonArray(items: JsonString())),
+      },
+      required: ['id', 'titles', 'processes'],
+      additionalProperties: false,
+    ),
+    annotations: readOnlyAnnotations('List Container Processes'),
+  ),
+  ToolCatalogEntry(
+    name: 'container_diff',
+    domain: 'container',
+    title: 'Diff Container Filesystem',
+    description: '只读列出容器可写层相对基础镜像的文件系统变更（docker container diff：added/A、modified/C、deleted/D）。',
+    inputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(description: '容器 id', minLength: 1),
+      },
+      required: ['id'],
+      additionalProperties: false,
+    ),
+    outputSchema: const JsonObject(
+      properties: <String, JsonSchema>{
+        'id': JsonString(),
+        'changes': JsonArray(
+          items: JsonObject(
+            properties: <String, JsonSchema>{
+              'kind': JsonString(enumValues: ['modified', 'added', 'deleted']),
+              'code': JsonString(enumValues: ['C', 'A', 'D']),
+              'path': JsonString(),
+            },
+            required: ['kind', 'code', 'path'],
+            additionalProperties: false,
+          ),
+        ),
+      },
+      required: ['id', 'changes'],
+      additionalProperties: false,
+    ),
+    annotations: readOnlyAnnotations('Diff Container Filesystem'),
   ),
 ];
