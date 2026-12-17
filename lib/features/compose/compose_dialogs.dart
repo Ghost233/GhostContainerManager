@@ -9,6 +9,7 @@ import '../../services/compose_service.dart';
 import '../../services/container_service.dart';
 import '../../services/errors.dart';
 import '../../ui/colors.dart';
+import '../../ui/command_argv.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart' hide formatBytes;
 
@@ -16,53 +17,9 @@ String composeErrorText(Object error) =>
     error is GcmException ? [error.message, ?error.hint].join('\n') : '$error';
 
 /// Splits a command line into argv tokens without invoking a shell.
-/// Returns `null` when a single or double quote is left unclosed.
-List<String>? parseComposeCommandArgs(String input) {
-  final args = <String>[];
-  final current = StringBuffer();
-  var hasToken = false;
-  var inSingle = false;
-  var inDouble = false;
-  var escaping = false;
-
-  for (var i = 0; i < input.length; i++) {
-    final char = input[i];
-    if (escaping) {
-      current.write(char);
-      hasToken = true;
-      escaping = false;
-      continue;
-    }
-    if (char == r'\' && !inSingle) {
-      escaping = true;
-      hasToken = true;
-      continue;
-    }
-    if (char == "'" && !inDouble) {
-      inSingle = !inSingle;
-      hasToken = true;
-      continue;
-    }
-    if (char == '"' && !inSingle) {
-      inDouble = !inDouble;
-      hasToken = true;
-      continue;
-    }
-    if (!inSingle && !inDouble && RegExp(r'\s').hasMatch(char)) {
-      if (hasToken) {
-        args.add(current.toString());
-        current.clear();
-        hasToken = false;
-      }
-      continue;
-    }
-    current.write(char);
-    hasToken = true;
-  }
-  if (inSingle || inDouble || escaping) return null;
-  if (hasToken) args.add(current.toString());
-  return args;
-}
+/// Returns `null` when a quote or trailing escape backslash is left unclosed.
+List<String>? parseComposeCommandArgs(String input) =>
+    tryParseCommandArgv(input);
 
 List<String> _splitLines(String raw) => raw
     .split('\n')

@@ -13,6 +13,7 @@ import '../../services/container_logs_parser.dart';
 import '../../services/container_models.dart';
 import '../../services/container_service.dart';
 import '../../ui/colors.dart';
+import '../../ui/command_argv.dart';
 import '../../ui/components.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart' hide formatBytes;
@@ -1264,7 +1265,10 @@ class _ContainerTerminalTabState extends State<_ContainerTerminalTab>
     final Map<String, String> env;
     final int timeoutSeconds;
     try {
-      command = _parseArgv(rawCommand);
+      command = parseCommandArgv(rawCommand);
+      if (command.isEmpty || command.first.isEmpty) {
+        throw const FormatException('请输入要执行的命令');
+      }
       env = _parseEnvLines(_env.text);
       final rawTimeout = _timeout.text.trim();
       if (rawTimeout.isEmpty) {
@@ -1513,52 +1517,6 @@ class _TerminalOutput extends StatelessWidget {
       ),
     );
   }
-}
-
-List<String> _parseArgv(String input) {
-  final arguments = <String>[];
-  final current = StringBuffer();
-  String? quote;
-  var escaped = false;
-  var started = false;
-  for (final character in input.runes) {
-    final value = String.fromCharCode(character);
-    if (escaped) {
-      current.write(value);
-      escaped = false;
-      started = true;
-    } else if (value == r'\' && quote != "'") {
-      escaped = true;
-      started = true;
-    } else if (quote != null) {
-      if (value == quote) {
-        quote = null;
-      } else {
-        current.write(value);
-      }
-      started = true;
-    } else if (value == "'" || value == '"') {
-      quote = value;
-      started = true;
-    } else if (value.trim().isEmpty) {
-      if (started) {
-        arguments.add(current.toString());
-        current.clear();
-        started = false;
-      }
-    } else {
-      current.write(value);
-      started = true;
-    }
-  }
-  if (escaped || quote != null) {
-    throw const FormatException('命令包含未闭合的引号或转义符');
-  }
-  if (started) arguments.add(current.toString());
-  if (arguments.isEmpty || arguments.first.isEmpty) {
-    throw const FormatException('请输入要执行的命令');
-  }
-  return List<String>.unmodifiable(arguments);
 }
 
 enum _LogEntryKind { data, error, eof }

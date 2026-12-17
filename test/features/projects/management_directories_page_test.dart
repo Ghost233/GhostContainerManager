@@ -245,6 +245,105 @@ void main() {
     });
     expect(unregistered, hasLength(1));
   });
+
+  testWidgets('取消目录选择不登记；未提供注销回调时按钮禁用；移除登记仅清元数据且不删磁盘文件', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final data = Directory.systemTemp.createTempSync('gcm-dir-meta-only-');
+    addTearDown(() => data.deleteSync(recursive: true));
+    final workspace = Directory('${data.path}/keep-me')..createSync();
+    final marker = File('${workspace.path}/README.txt')
+      ..writeAsStringSync('do-not-delete');
+    final registry = DirectoryRegistry(File('${data.path}/directory.json'));
+    final bridge = FakeContainerBridge();
+    final containers = ContainerService(bridge: bridge);
+    final service = ProjectService(
+      cli: BridgeProjectCli(bridge),
+      containerService: containers,
+      imageService: ImageService(bridge: bridge),
+      directoryRegistry: registry,
+    );
+    final layout = DesktopLayout();
+    addTearDown(layout.dispose);
+    addTearDown(containers.dispose);
+
+    String? picked;
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ManagementDirectoriesPage(
+              service: service,
+              layout: layout,
+              selectDirectory: () async => picked,
+            ),
+          ),
+        ),
+      );
+      await _waitForVisible(tester, find.text('尚无已登记的管理目录'));
+
+      // Cancelling the directory picker leaves the registry untouched.
+      await tester.tap(find.byKey(const Key('register-directory-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+    });
+    expect(find.text('尚无已登记的管理目录'), findsOneWidget);
+
+    // Registering without onUnregisterDirectory renders the unregister button disabled.
+    picked = workspace.path;
+    await tester.runAsync(() async {
+      await tester.tap(find.byKey(const Key('register-directory-button')));
+      await _waitForVisible(tester, find.text('已登记 · 1'));
+      await _waitForVisible(
+        tester,
+        find.byKey(const Key('unregister-directory-button')),
+      );
+    });
+    await tester.pump();
+    final disabledBtn = tester.widget<ButtonStyleButton>(
+      find.byKey(const Key('unregister-directory-button')),
+    );
+    expect(disabledBtn.onPressed, isNull);
+
+    // Confirming unregister removes only metadata and keeps the directory & file on disk.
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ManagementDirectoriesPage(
+              key: const ValueKey('with-unregister'),
+              service: service,
+              layout: layout,
+              onUnregisterDirectory: (path) async {
+                await registry.unregisterDirectory(path);
+              },
+            ),
+          ),
+        ),
+      );
+      await _waitForVisible(tester, find.text('已登记 · 1'));
+      await tester.tap(find.text('keep-me'));
+      await _waitForVisible(
+        tester,
+        find.byKey(const Key('unregister-directory-button')),
+      );
+      await _waitForVisible(
+        tester,
+        find.byKey(const Key('overview-init-project-button')),
+      );
+    });
+    final unregisterBtn = find.byKey(const Key('unregister-directory-button'));
+    await tester.ensureVisible(unregisterBtn);
+    await tester.tap(unregisterBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.runAsync(() async {
+      await tester.tap(find.widgetWithText(FilledButton, '移除登记'));
+      await _waitForVisible(tester, find.text('尚无已登记的管理目录'));
+    });
+    expect(workspace.existsSync(), isTrue);
+    expect(marker.readAsStringSync(), 'do-not-delete');
+  });
 }
 
 // Call inside runAsync so registry I/O and Flutter frames can both settle.
