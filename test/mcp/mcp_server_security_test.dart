@@ -9,6 +9,30 @@ import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
 
 void main() {
+  Future<Set<int>> listeningTcpPortsForSelf() async {
+    final result = await Process.run('/usr/sbin/lsof', <String>[
+      '-nP',
+      '-a',
+      '-p',
+      '$pid',
+      '-iTCP',
+      '-sTCP:LISTEN',
+      '-Fn',
+    ]);
+    if (result.exitCode != 0 && (result.stdout as String).trim().isEmpty) {
+      return const <int>{};
+    }
+    final ports = <int>{};
+    for (final line in const LineSplitter().convert(result.stdout as String)) {
+      if (!line.startsWith('n')) continue;
+      final colonIdx = line.lastIndexOf(':');
+      if (colonIdx == -1) continue;
+      final parsed = int.tryParse(line.substring(colonIdx + 1));
+      if (parsed != null) ports.add(parsed);
+    }
+    return ports;
+  }
+
   Future<HttpClientResponse> sendRaw(
     int port, {
     String method = 'POST',
@@ -100,6 +124,11 @@ void main() {
       );
       await allowed.drain<void>();
       expect(allowed.statusCode, 200);
+      expect(
+        allowed.headers.value('access-control-expose-headers')?.toLowerCase(),
+        contains('mcp-session-id'),
+      );
+      expect(allowed.headers.value('vary')?.toLowerCase(), contains('origin'));
 
       final denied = await sendRaw(
         server.boundPort,
@@ -168,9 +197,9 @@ void main() {
       final s2 = await newSession();
       final s3 = await newSession();
       expect(s3, isNot(s1));
+      expect(server.debugActiveSessionCount, 2);
 
-      // Wait briefly for async DELETE eviction to complete on backend.
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      // Eviction happens synchronously in the single HttpServer session map.
 
       final checkS1 = await sendRaw(
         server.boundPort,
@@ -197,6 +226,19 @@ void main() {
       );
       await checkS2.drain<void>();
       expect(checkS2.statusCode, 200);
+
+      final checkS3 = await sendRaw(
+        server.boundPort,
+        headers: {
+          'content-type': 'application/json',
+          'accept': 'application/json, text/event-stream',
+          'mcp-session-id': s3,
+          'mcp-protocol-version': '2025-06-18',
+        },
+        body: {'jsonrpc': '2.0', 'id': 4, 'method': 'ping'},
+      );
+      await checkS3.drain<void>();
+      expect(checkS3.statusCode, 200);
     });
 
     test('evicts session after idle TTL', () async {
@@ -235,6 +277,7 @@ void main() {
       );
       await pingRes.drain<void>();
       expect(pingRes.statusCode, 404);
+      expect(server.debugActiveSessionCount, 0);
     });
 
     test('returns 413 when request body exceeds maxRequestBodyBytes', () async {
@@ -428,6 +471,19 @@ void main() {
         expect(dupSession, startsWith('HTTP/1.1 400'));
         expect(dupSession, contains('duplicate header mcp-session-id'));
 
+        final dupProto = await sendRawHttp(
+          p,
+          'POST /mcp HTTP/1.1\r\n'
+          'Host: 127.0.0.1:$p\r\n'
+          'Mcp-Protocol-Version: 2025-06-18\r\n'
+          'Mcp-Protocol-Version: 2025-03-26\r\n'
+          'Content-Length: 2\r\n'
+          'Connection: close\r\n'
+          '\r\n{}',
+        );
+        expect(dupProto, startsWith('HTTP/1.1 400'));
+        expect(dupProto, contains('duplicate header mcp-protocol-version'));
+
         // dart:io HttpServer uses last-Host-wins during header parsing, so
         // request.headers['host'] only exposes the final Host value; a trailing
         // disallowed Host must still be rejected with 403.
@@ -458,10 +514,16 @@ void main() {
         addTearDown(server.stop);
         final p = server.boundPort;
 
+        // Note: dart:io parses request targets through Uri.parse before
+        // emitting HttpRequest, which already normalizes unreserved escapes
+        // (e.g. /%6dcp) and dot segments; reserved escapes and raw fragments
+        // must still be rejected without double-decoding.
         for (final badPath in const [
           '/mcp%23foo',
           '/%25',
           '/mcp%5B',
+          '/mcp%2F',
+          '/mcp#frag',
           '/other',
         ]) {
           final res = await sendRawHttp(
@@ -550,7 +612,10 @@ void main() {
       expect(zoneErrors, isEmpty);
     });
 
-    test('rejects direct backend requests without internal auth token and direct OPTIONS with Origin', () async {
+    test('binds only a single listening TCP socket and ignores spoofed internal auth headers', () async {
+      final portsBefore = Platform.isMacOS
+          ? await listeningTcpPortsForSelf()
+          : const <int>{};
       final server = GcmMcpServer(
         systemService: SystemService(bridge: FakeContainerBridge()),
         containerService: ContainerService(bridge: FakeContainerBridge()),
@@ -559,45 +624,30 @@ void main() {
       );
       await server.start();
       addTearDown(server.stop);
-      final backendPort = server.debugBackendPort!;
 
-      for (final method in const ['POST', 'GET', 'DELETE']) {
-        final noToken = await sendRaw(
-          backendPort,
-          method: method,
-          headers: {
-            'content-type': 'application/json',
-            'accept': 'application/json, text/event-stream',
-          },
-          body: method == 'POST' ? initBody() : null,
-        );
-        await noToken.drain<void>();
-        expect(noToken.statusCode, 403, reason: 'direct $method without token');
-
-        final badToken = await sendRaw(
-          backendPort,
-          method: method,
-          headers: {
-            'content-type': 'application/json',
-            'accept': 'application/json, text/event-stream',
-            'x-gcm-internal-auth': 'forged-token',
-          },
-          body: method == 'POST' ? initBody() : null,
-        );
-        await badToken.drain<void>();
-        expect(badToken.statusCode, 403, reason: 'direct $method wrong token');
+      if (Platform.isMacOS) {
+        final portsAfterStart = await listeningTcpPortsForSelf();
+        expect(portsAfterStart.difference(portsBefore), <int>{
+          server.boundPort,
+        });
       }
 
-      final directOptionsWithOrigin = await sendRaw(
-        backendPort,
+      final optionsWithDisallowedOrigin = await sendRaw(
+        server.boundPort,
         method: 'OPTIONS',
         headers: {'origin': 'http://127.0.0.1:3000'},
       );
-      await directOptionsWithOrigin.drain<void>();
-      expect(directOptionsWithOrigin.statusCode, 403);
+      await optionsWithDisallowedOrigin.drain<void>();
+      expect(optionsWithDisallowedOrigin.statusCode, 403);
+      expect(
+        optionsWithDisallowedOrigin.headers.value(
+          'access-control-allow-origin',
+        ),
+        isNull,
+      );
 
-      // Spoofed x-gcm-internal-auth and Connection header on frontend must be stripped/replaced.
-      final viaFrontend = await sendRaw(
+      // Spoofed x-gcm-internal-auth and non-MCP Connection headers are ignored.
+      final initRes = await sendRaw(
         server.boundPort,
         headers: {
           'content-type': 'application/json',
@@ -611,9 +661,15 @@ void main() {
         },
         body: initBody(),
       );
-      await viaFrontend.drain<void>();
-      expect(viaFrontend.statusCode, 200);
-      expect(viaFrontend.headers.value('access-control-allow-origin'), isNull);
+      await initRes.drain<void>();
+      expect(initRes.statusCode, 200);
+      expect(initRes.headers.value('access-control-allow-origin'), isNull);
+
+      await server.stop();
+      if (Platform.isMacOS) {
+        final portsAfterStop = await listeningTcpPortsForSelf();
+        expect(portsAfterStop.contains(server.boundPort), isFalse);
+      }
     });
 
     test('allows non-loopback allowedOrigins with case-insensitive scheme/host across OPTIONS/POST/GET/DELETE', () async {
@@ -640,6 +696,19 @@ void main() {
       expect(optRes.statusCode, 200);
       expect(optRes.headers['access-control-allow-origin'], [mixedOrigin]);
       expect(optRes.headers.value('access-control-allow-credentials'), 'true');
+      expect(
+        optRes.headers.value('access-control-allow-methods'),
+        contains('POST'),
+      );
+      expect(
+        optRes.headers.value('access-control-allow-headers')?.toLowerCase(),
+        contains('mcp-session-id'),
+      );
+      expect(
+        optRes.headers.value('access-control-expose-headers')?.toLowerCase(),
+        contains('mcp-session-id'),
+      );
+      expect(optRes.headers.value('vary')?.toLowerCase(), contains('origin'));
 
       final initRes = await sendRaw(
         server.boundPort,
@@ -748,7 +817,7 @@ void main() {
     });
 
     test(
-      'concurrent start() rejects second call without leaking backend',
+      'concurrent start() rejects second call without leaking socket',
       () async {
         final server = GcmMcpServer(
           systemService: SystemService(bridge: FakeContainerBridge()),
@@ -825,7 +894,7 @@ void main() {
       },
     );
 
-    test('rejects Connection header attempting to strip MCP headers, traps direct backend zone errors, and waits for in-flight start on stop()', () async {
+    test('rejects Connection header attempting to strip MCP headers, traps malformed-header/body errors without zone leak, and waits for in-flight start on stop()', () async {
       final zoneErrors = <Object>[];
       await runZonedGuarded(() async {
         final server = GcmMcpServer(
@@ -833,6 +902,7 @@ void main() {
           containerService: ContainerService(bridge: FakeContainerBridge()),
           port: 0,
           enableJsonResponse: true,
+          allowedOrigins: const {'http://localhost:3000'},
         );
         // Concurrent stop() while start() is in flight leaves server restartable.
         final firstStartError = server.start().then<Object?>(
@@ -849,7 +919,6 @@ void main() {
         await server.start();
         addTearDown(server.stop);
         final p = server.boundPort;
-        final bp = server.debugBackendPort!;
 
         final stripSession = await sendRawHttp(
           p,
@@ -873,25 +942,325 @@ void main() {
         );
         expect(stripProto, startsWith('HTTP/1.1 400'));
 
-        // Direct hit to backend with duplicate Origin must not escape to outer zone.
-        try {
-          final sock = await Socket.connect('127.0.0.1', bp);
-          sock.write(
-            'POST /mcp HTTP/1.1\r\n'
-            'Host: 127.0.0.1:$bp\r\n'
-            'Origin: http://a.example\r\n'
-            'Origin: http://b.example\r\n'
-            'Content-Length: 2\r\n'
-            'Connection: close\r\n'
-            '\r\n{}',
-          );
-          await sock.flush();
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          sock.destroy();
-        } on Object catch (_) {}
+        // Duplicate Access-Control-Request-Headers must be accepted cleanly
+        // (never crash via HttpHeaders.value) and never leak stack traces.
+        final dupAcrh = await sendRawHttp(
+          p,
+          'OPTIONS /mcp HTTP/1.1\r\n'
+          'Host: 127.0.0.1:$p\r\n'
+          'Origin: http://localhost:3000\r\n'
+          'Access-Control-Request-Headers: content-type\r\n'
+          'Access-Control-Request-Headers: mcp-session-id, X-Custom-Header\r\n'
+          'Connection: close\r\n'
+          '\r\n',
+        );
+        expect(dupAcrh, startsWith('HTTP/1.1 200'));
+        expect(dupAcrh.toLowerCase(), contains('x-custom-header'));
+
+        // Malformed Content-Type, invalid JSON, and duplicate Origin must
+        // return 400 without leaking internal stack traces or zone errors.
+        for (final raw in <String>[
+          'POST /mcp HTTP/1.1\r\n'
+              'Host: 127.0.0.1:$p\r\n'
+              'Accept: application/json, text/event-stream\r\n'
+              'Content-Type: application/json; charset="unterminated\r\n'
+              'Content-Length: 2\r\n'
+              'Connection: close\r\n'
+              '\r\n{}',
+          'POST /mcp HTTP/1.1\r\n'
+              'Host: 127.0.0.1:$p\r\n'
+              'Accept: application/json, text/event-stream\r\n'
+              'Content-Type: application/json\r\n'
+              'Content-Type: application/json\r\n'
+              'Content-Length: 2\r\n'
+              'Connection: close\r\n'
+              '\r\n{}',
+          'POST /mcp HTTP/1.1\r\n'
+              'Host: 127.0.0.1:$p\r\n'
+              'Accept: application/json, text/event-stream\r\n'
+              'Content-Type: application/json\r\n'
+              'Content-Length: 5\r\n'
+              'Connection: close\r\n'
+              '\r\n{bad!',
+          'POST /mcp HTTP/1.1\r\n'
+              'Host: 127.0.0.1:$p\r\n'
+              'Origin: http://a.example\r\n'
+              'Origin: http://b.example\r\n'
+              'Content-Length: 2\r\n'
+              'Connection: close\r\n'
+              '\r\n{}',
+        ]) {
+          final res = await sendRawHttp(p, raw);
+          expect(res, startsWith('HTTP/1.1 400'));
+          expect(res, isNot(contains('package:')));
+          expect(res, isNot(contains('.dart:')));
+        }
         await Future<void>.delayed(const Duration(milliseconds: 50));
       }, (error, _) => zoneErrors.add(error));
       expect(zoneErrors, isEmpty);
+    });
+
+    test('caps concurrent initialize bursts at maxSessions, keeps healthy sessions on bad initialize, and cleans up on DELETE', () async {
+      final server = GcmMcpServer(
+        systemService: SystemService(bridge: FakeContainerBridge()),
+        containerService: ContainerService(bridge: FakeContainerBridge()),
+        port: 0,
+        enableJsonResponse: true,
+        maxSessions: 2,
+      );
+      await server.start();
+      addTearDown(server.stop);
+
+      // Concurrent initialize burst must never exceed maxSessions.
+      final results = await Future.wait(
+        List<Future<({int status, String? sid})>>.generate(6, (i) async {
+          final res = await sendRaw(
+            server.boundPort,
+            headers: {
+              'content-type': 'application/json',
+              'accept': 'application/json, text/event-stream',
+            },
+            body: initBody(i + 1),
+          );
+          await res.drain<void>();
+          return (
+            status: res.statusCode,
+            sid: res.headers.value('mcp-session-id'),
+          );
+        }),
+      );
+      for (final result in results) {
+        expect(
+          result.status == 200 || result.status == 503,
+          isTrue,
+          reason: 'unexpected status ${result.status}',
+        );
+      }
+      final createdSids = results
+          .where((r) => r.status == 200)
+          .map((r) => r.sid!)
+          .toList();
+      expect(createdSids, isNotEmpty);
+      expect(server.debugActiveSessionCount, lessThanOrEqualTo(2));
+      expect(server.debugActiveSessionCount, greaterThanOrEqualTo(1));
+
+      // Malformed initialize must return 400 without evicting existing sessions
+      // or leaking reserved slots.
+      final countBefore = server.debugActiveSessionCount;
+      final badInit = await sendRaw(
+        server.boundPort,
+        headers: {
+          'content-type': 'application/json',
+          'accept': 'application/json, text/event-stream',
+        },
+        body: <String, Object?>{
+          'jsonrpc': '2.0',
+          'id': 99,
+          'method': 'initialize',
+          'params': <String, Object?>{},
+        },
+      );
+      final badInitBody = await utf8.decoder.bind(badInit).join();
+      expect(badInit.statusCode, 400);
+      expect(badInitBody, isNot(contains('package:')));
+      expect(server.debugActiveSessionCount, countBefore);
+
+      // DELETE cleans up all surviving sessions; subsequent ping & DELETE -> 404.
+      for (final sid in createdSids) {
+        final del = await sendRaw(
+          server.boundPort,
+          method: 'DELETE',
+          headers: {
+            'mcp-session-id': sid,
+            'mcp-protocol-version': '2025-06-18',
+          },
+        );
+        await del.drain<void>();
+        expect(del.statusCode == 200 || del.statusCode == 404, isTrue);
+
+        final afterDel = await sendRaw(
+          server.boundPort,
+          headers: {
+            'content-type': 'application/json',
+            'accept': 'application/json, text/event-stream',
+            'mcp-session-id': sid,
+            'mcp-protocol-version': '2025-06-18',
+          },
+          body: {'jsonrpc': '2.0', 'id': 100, 'method': 'ping'},
+        );
+        await afterDel.drain<void>();
+        expect(afterDel.statusCode, 404);
+      }
+      expect(server.debugActiveSessionCount, 0);
+    });
+
+    test('returns 405/400/404 for protocol errors and keeps GET SSE alive past bodyReadTimeout', () async {
+      final server = GcmMcpServer(
+        systemService: SystemService(bridge: FakeContainerBridge()),
+        containerService: ContainerService(bridge: FakeContainerBridge()),
+        port: 0,
+        enableJsonResponse: false,
+        bodyReadTimeout: const Duration(milliseconds: 50),
+      );
+      await server.start();
+      addTearDown(server.stop);
+
+      final putRes = await sendRaw(
+        server.boundPort,
+        method: 'PUT',
+        headers: {'content-type': 'application/json'},
+        body: <String, Object?>{},
+      );
+      await putRes.drain<void>();
+      expect(putRes.statusCode, 405);
+      expect(putRes.headers.value('allow'), contains('POST'));
+
+      for (final payload in <String>[
+        'null',
+        '[]',
+        '{"jsonrpc":"2.0","id":1,"method":"ping"}',
+      ]) {
+        final res = await sendRaw(
+          server.boundPort,
+          headers: {
+            'content-type': 'application/json',
+            'accept': 'application/json, text/event-stream',
+          },
+          body: utf8.encode(payload),
+        );
+        await res.drain<void>();
+        expect(res.statusCode, 400, reason: 'payload $payload');
+      }
+
+      final unknownSession = await sendRaw(
+        server.boundPort,
+        headers: {
+          'content-type': 'application/json',
+          'accept': 'application/json, text/event-stream',
+          'mcp-session-id': 'does-not-exist',
+          'mcp-protocol-version': '2025-06-18',
+        },
+        body: {'jsonrpc': '2.0', 'id': 1, 'method': 'ping'},
+      );
+      await unknownSession.drain<void>();
+      expect(unknownSession.statusCode, 404);
+
+      // SSE POST initialize returns text/event-stream with Mcp-Session-Id.
+      final initRes = await sendRaw(
+        server.boundPort,
+        headers: {
+          'content-type': 'application/json',
+          'accept': 'application/json, text/event-stream',
+        },
+        body: initBody(),
+      );
+      final initText = await utf8.decoder.bind(initRes).join();
+      expect(initRes.statusCode, 200);
+      expect(initRes.headers.contentType?.mimeType, 'text/event-stream');
+      expect(initText, contains('data:'));
+      final sid = initRes.headers.value('mcp-session-id')!;
+
+      // GET SSE must not be aborted by the 50ms bodyReadTimeout.
+      final sseClient = HttpClient();
+      addTearDown(() => sseClient.close(force: true));
+      final sseReq = await sseClient.getUrl(
+        Uri.parse('http://127.0.0.1:${server.boundPort}/mcp'),
+      );
+      sseReq.headers
+        ..set('accept', 'text/event-stream')
+        ..set('mcp-session-id', sid)
+        ..set('mcp-protocol-version', '2025-06-18');
+      final sseResFuture = sseReq.close();
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      final delRes = await sendRaw(
+        server.boundPort,
+        method: 'DELETE',
+        headers: {'mcp-session-id': sid, 'mcp-protocol-version': '2025-06-18'},
+      );
+      await delRes.drain<void>();
+      expect(delRes.statusCode, 200);
+
+      final sseRes = await sseResFuture.timeout(const Duration(seconds: 2));
+      await sseRes.drain<void>();
+      expect(sseRes.statusCode, 200);
+
+      // stop() with an open GET SSE connection returns promptly without hanging.
+      final init2 = await sendRaw(
+        server.boundPort,
+        headers: {
+          'content-type': 'application/json',
+          'accept': 'application/json, text/event-stream',
+        },
+        body: initBody(2),
+      );
+      await init2.drain<void>();
+      final sid2 = init2.headers.value('mcp-session-id')!;
+      final openReq = await sseClient.getUrl(
+        Uri.parse('http://127.0.0.1:${server.boundPort}/mcp'),
+      );
+      openReq.headers
+        ..set('accept', 'text/event-stream')
+        ..set('mcp-session-id', sid2)
+        ..set('mcp-protocol-version', '2025-06-18');
+      unawaited(openReq.close().then<void>((_) {}, onError: (Object _) {}));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await server.stop().timeout(const Duration(seconds: 2));
+      expect(server.running, isFalse);
+    });
+
+    test('handles MCP 2026-07-28 stateless requests with CORS and rejects stateless GET/DELETE with 405', () async {
+      final server = GcmMcpServer(
+        systemService: SystemService(bridge: FakeContainerBridge()),
+        containerService: ContainerService(bridge: FakeContainerBridge()),
+        port: 0,
+        enableJsonResponse: true,
+        allowedOrigins: const {'http://localhost:3000'},
+      );
+      await server.start();
+      addTearDown(server.stop);
+
+      final discoverRes = await sendRaw(
+        server.boundPort,
+        headers: {
+          'content-type': 'application/json',
+          'accept': 'application/json, text/event-stream',
+          'origin': 'http://localhost:3000',
+          'mcp-protocol-version': '2026-07-28',
+          'mcp-method': 'server/discover',
+        },
+        body: <String, Object?>{
+          'jsonrpc': '2.0',
+          'id': 1,
+          'method': 'server/discover',
+          'params': <String, Object?>{
+            '_meta': <String, Object?>{
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': <String, Object?>{},
+            },
+          },
+        },
+      );
+      final discoverBody = await utf8.decoder.bind(discoverRes).join();
+      expect(discoverRes.statusCode, 200, reason: discoverBody);
+      expect(
+        discoverRes.headers.value('access-control-allow-origin'),
+        'http://localhost:3000',
+      );
+      expect(server.debugActiveSessionCount, 0);
+
+      for (final method in const ['GET', 'DELETE']) {
+        final res = await sendRaw(
+          server.boundPort,
+          method: method,
+          headers: {
+            'mcp-protocol-version': '2026-07-28',
+            'accept': 'text/event-stream',
+          },
+        );
+        await res.drain<void>();
+        expect(res.statusCode, 405, reason: 'stateless $method');
+      }
     });
   });
 }
