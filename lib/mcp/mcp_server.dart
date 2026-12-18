@@ -14,7 +14,6 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:mcp_dart/mcp_dart.dart';
@@ -87,21 +86,23 @@ class GcmMcpServer {
   /// Default request body read timeout.
   static const Duration defaultBodyReadTimeout = Duration(seconds: 30);
 
-  static const String _internalAuthHeader = 'x-gcm-internal-auth';
-  static const Set<String> _backendNoOriginAllowlist = <String>{
-    'http://gcm-internal-no-origin.invalid',
-  };
-  static const Set<String> _hopByHopHeaders = <String>{
-    'connection',
-    'keep-alive',
-    'expect',
-    'transfer-encoding',
-    'upgrade',
-    'proxy-connection',
-    'te',
-    'trailer',
-  };
+  static const String _corsMaxAgeSeconds = '86400';
+  static const List<String> _defaultCorsAllowedHeaders = <String>[
+    'Origin',
+    'X-Requested-With',
+    'Content-Type',
+    'Accept',
+    'Mcp-Session-Id',
+    'Last-Event-ID',
+    'Authorization',
+    'MCP-Protocol-Version',
+    'Mcp-Method',
+    'Mcp-Name',
+  ];
   static final RegExp _digitsOnly = RegExp(r'^[0-9]+$');
+  static final RegExp _httpTokenPattern = RegExp(
+    r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$",
+  );
 
   /// Application version reported in the MCP handshake. Same source as the
   /// settings page「关于」区块（issue #32）：[gcmAppVersion]，构建时由
@@ -162,28 +163,30 @@ class GcmMcpServer {
   /// receiving the tool's domain name (e.g. `'container'`, `'project'`).
   final void Function(String domain)? onMutation;
 
-  HttpServer? _frontendServer;
-  HttpClient? _proxyClient;
-  StreamableMcpServer? _backendTransport;
-  String? _internalAuthToken;
+  HttpServer? _httpServer;
+  Zone? _serverZone;
   bool _starting = false;
   Future<void>? _startFuture;
   int _lifecycleEpoch = 0;
   ToolCallbackRegistry? _cachedAuditedRegistry;
-  final LinkedHashMap<String, Timer> _sessionTimers =
-      LinkedHashMap<String, Timer>();
+  final LinkedHashMap<String, _McpSession> _sessions =
+      LinkedHashMap<String, _McpSession>();
+  final Set<_StatelessSession> _activeStatelessSessions =
+      Set<_StatelessSession>.identity();
+  int _pendingSessionInitializations = 0;
+  late final String _encodedPath = Uri(path: path).toString();
   late final Set<String> _normalizedAllowedOrigins = allowedOrigins
       .map(_normalizeOrigin)
       .whereType<String>()
       .toSet();
 
   /// Port actually bound (differs from [port] when port 0 was requested).
-  int get boundPort => _frontendServer?.port ?? port;
+  int get boundPort => _httpServer?.port ?? port;
 
-  /// Bound port of the internal loopback backend while running (for tests).
-  int? get debugBackendPort => _backendTransport?.boundPort;
+  /// Number of currently tracked active stateful HTTP sessions (for tests).
+  int get debugActiveSessionCount => _sessions.length;
 
-  bool get running => _frontendServer != null;
+  bool get running => _httpServer != null;
 
   /// Builds a protocol server with the slim entry surface registered.
   /// Exposed so tests can attach their own transports.
@@ -344,14 +347,16 @@ class GcmMcpServer {
     return audited;
   }
 
-  /// Starts the Streamable HTTP transport on [host]:[port] behind a security
-  /// and session-management HTTP front-end.
+  /// Starts a single [HttpServer] on [host]:[port] that enforces HTTP security
+  /// gates and session limits before dispatching directly to per-session
+  /// [StreamableHTTPServerTransport] instances.
   Future<void> start() {
-    if (_starting || _frontendServer != null || _backendTransport != null) {
+    if (_starting || _httpServer != null) {
       return Future<void>.error(StateError('MCP server already started'));
     }
     _starting = true;
     final epoch = ++_lifecycleEpoch;
+    _pendingSessionInitializations = 0;
     late final Future<void> tracked;
     tracked = _startInternal(epoch).whenComplete(() {
       if (identical(_startFuture, tracked)) {
@@ -364,63 +369,57 @@ class GcmMcpServer {
   }
 
   Future<void> _startInternal(int epoch) async {
-    final token = _generateInternalAuthToken();
-    StreamableMcpServer? backend;
-    HttpServer? frontend;
+    final bound = Completer<({HttpServer server, Zone zone})>();
+    runZonedGuarded(
+      () {
+        final serverZone = Zone.current;
+        HttpServer.bind(host, port).then(
+          (server) {
+            if (!bound.isCompleted) {
+              bound.complete((server: server, zone: serverZone));
+            } else {
+              unawaited(server.close(force: true).catchError((Object _) {}));
+            }
+          },
+          onError: (Object error, StackTrace stack) {
+            if (!bound.isCompleted) {
+              bound.completeError(error, stack);
+            }
+          },
+        );
+      },
+      (Object error, StackTrace stack) {
+        if (!bound.isCompleted) {
+          bound.completeError(error, stack);
+        }
+        // Trap unhandled async errors from dart:io's HttpServer or mcp_dart's
+        // StreamableHTTPServerTransport (e.g. unguarded response.done.then on
+        // standalone SSE disconnects or late sends after client abort) so they
+        // cannot escape to the root zone.
+      },
+    );
+
+    HttpServer? server;
     try {
-      backend = StreamableMcpServer(
-        serverFactory: (_) => buildServer(),
-        host: '127.0.0.1',
-        port: 0,
-        path: path,
-        enableJsonResponse: enableJsonResponse,
-        allowedHosts: const <String>{'127.0.0.1'},
-        allowedOrigins: _backendNoOriginAllowlist,
-        authenticator: (request) => _hasValidInternalAuth(request, token),
-      );
-      final backendStart = Completer<void>();
-      runZonedGuarded(
-        () {
-          backend!.start().then(
-            (_) {
-              if (!backendStart.isCompleted) backendStart.complete();
-            },
-            onError: (Object error, StackTrace stack) {
-              if (!backendStart.isCompleted) {
-                backendStart.completeError(error, stack);
-              }
-            },
-          );
-        },
-        (Object error, StackTrace stack) {
-          if (!backendStart.isCompleted) {
-            backendStart.completeError(error, stack);
-          }
-          // Trap post-start unhandled async errors inside mcp_dart's internal
-          // HttpServer.listen (e.g. duplicate Origin /
-          // Access-Control-Request-Headers on direct loopback hits before
-          // authenticator runs) so they cannot crash the root zone.
-        },
-      );
-      await backendStart.future;
+      final result = await bound.future;
+      server = result.server;
       if (_lifecycleEpoch != epoch) {
         throw StateError('MCP server stopped while starting');
       }
-      frontend = await HttpServer.bind(host, port);
-      if (_lifecycleEpoch != epoch) {
-        throw StateError('MCP server stopped while starting');
-      }
-      _internalAuthToken = token;
-      _backendTransport = backend;
-      _frontendServer = frontend;
-      _proxyClient = HttpClient()..findProxy = (_) => 'DIRECT';
-      frontend.listen(_handleHttpRequest, onError: (Object _, StackTrace _) {});
+      _httpServer = server;
+      _serverZone = result.zone;
+      result.zone.run(() {
+        server!.listen((request) {
+          unawaited(_handleHttpRequest(request, epoch));
+        }, onError: (Object _, StackTrace _) {});
+      });
     } catch (_) {
+      if (identical(_httpServer, server)) {
+        _httpServer = null;
+        _serverZone = null;
+      }
       try {
-        await frontend?.close(force: true);
-      } on Object catch (_) {}
-      try {
-        await backend?.stop();
+        await server?.close(force: true);
       } on Object catch (_) {}
       rethrow;
     }
@@ -434,38 +433,54 @@ class GcmMcpServer {
         await pendingStart;
       } on Object catch (_) {}
     }
-    _internalAuthToken = null;
-    for (final timer in _sessionTimers.values) {
-      timer.cancel();
+
+    final server = _httpServer;
+    final serverZone = _serverZone;
+    _httpServer = null;
+    _serverZone = null;
+    _pendingSessionInitializations = 0;
+
+    final sessions = _sessions.values.toList(growable: false);
+    _sessions.clear();
+    for (final session in sessions) {
+      session.idleTimer?.cancel();
+      session.idleTimer = null;
+      session.closed = true;
     }
-    _sessionTimers.clear();
 
-    final frontend = _frontendServer;
-    _frontendServer = null;
-    try {
-      await frontend?.close(force: true);
-    } on Object catch (_) {}
+    final stateless = _activeStatelessSessions.toList(growable: false);
+    _activeStatelessSessions.clear();
 
-    final client = _proxyClient;
-    _proxyClient = null;
-    try {
-      client?.close(force: true);
-    } on Object catch (_) {}
+    Future<void> closeAll() async {
+      try {
+        await server?.close(force: true);
+      } on Object catch (_) {}
+      await Future.wait(<Future<void>>[
+        for (final session in sessions) _closeSession(session),
+        for (final entry in stateless) _closeStatelessSession(entry),
+      ]);
+    }
 
-    final backend = _backendTransport;
-    _backendTransport = null;
-    try {
-      await backend?.stop();
-    } on Object catch (_) {}
+    if (serverZone != null && !Zone.current.inSameErrorZone(serverZone)) {
+      final done = Completer<void>();
+      serverZone.run(() {
+        closeAll().whenComplete(() {
+          if (!done.isCompleted) done.complete();
+        });
+      });
+      await done.future;
+    } else {
+      await closeAll();
+    }
   }
 
-  Future<void> _handleHttpRequest(HttpRequest request) async {
+  bool _isActiveEpoch(int epoch) =>
+      _httpServer != null && _lifecycleEpoch == epoch;
+
+  Future<void> _handleHttpRequest(HttpRequest request, int epoch) async {
     var headersCommitted = false;
     try {
-      final backend = _backendTransport;
-      final client = _proxyClient;
-      final authToken = _internalAuthToken;
-      if (backend == null || client == null || authToken == null) {
+      if (!_isActiveEpoch(epoch)) {
         headersCommitted = true;
         await _writeTextResponse(
           request.response,
@@ -478,10 +493,12 @@ class GcmMcpServer {
       final String? hostHeader;
       final String? origin;
       final String? incomingSessionId;
+      final String? protocolVersionHeader;
       try {
         // Note: dart:io HttpServer uses last-Host-wins while parsing (so
         // request.headers['host'] has length 1 even when multiple Host lines
-        // are sent); duplicate Origin and Mcp-Session-Id are rejected below.
+        // are sent); duplicate Origin, Mcp-Session-Id, and other single-valued
+        // MCP headers are rejected below before mcp_dart calls headers.value().
         hostHeader = _singleHeaderValue(
           request.headers,
           HttpHeaders.hostHeader,
@@ -491,6 +508,20 @@ class GcmMcpServer {
           request.headers,
           'mcp-session-id',
         );
+        protocolVersionHeader = _singleHeaderValue(
+          request.headers,
+          'mcp-protocol-version',
+        );
+        _singleHeaderValue(request.headers, 'mcp-method');
+        _singleHeaderValue(request.headers, 'mcp-name');
+        _singleHeaderValue(request.headers, 'last-event-id');
+        _singleHeaderValue(request.headers, HttpHeaders.contentTypeHeader);
+        request.headers.forEach((name, values) {
+          if (values.length > 1 &&
+              name.toLowerCase().startsWith('mcp-param-')) {
+            throw _DuplicateHeaderException(name.toLowerCase());
+          }
+        });
       } on _DuplicateHeaderException catch (error) {
         headersCommitted = true;
         await _writeTextResponse(
@@ -528,7 +559,8 @@ class GcmMcpServer {
         return;
       }
 
-      if (request.uri.path != path) {
+      if (request.uri.hasFragment ||
+          _rawRequestPath(request.uri) != _encodedPath) {
         headersCommitted = true;
         await _writeTextResponse(
           request.response,
@@ -588,159 +620,63 @@ class GcmMcpServer {
         return;
       }
 
-      if (incomingSessionId != null &&
-          _sessionTimers.containsKey(incomingSessionId)) {
-        _touchSession(incomingSessionId);
-      }
-
-      final targetUri = _backendUri(
-        backend.boundPort,
-        query: request.uri.hasQuery ? request.uri.query : null,
-      );
-      HttpClientRequest? backendReq;
-      StreamIterator<List<int>>? backendIter;
-      var proxyCompleted = false;
-      var clientDisconnected = false;
-      void handleClientDisconnect() {
-        if (!proxyCompleted) {
-          clientDisconnected = true;
-          backendReq?.abort();
-          final iter = backendIter;
-          if (iter != null) {
-            unawaited(iter.cancel().catchError((Object _, StackTrace _) {}));
-          }
-        }
-      }
-
-      unawaited(
-        request.response.done.then(
-          (_) => handleClientDisconnect(),
-          onError: (Object _, StackTrace _) => handleClientDisconnect(),
-        ),
-      );
-      try {
-        backendReq = await client.openUrl(request.method, targetUri);
-        if (clientDisconnected) {
-          backendReq.abort();
-          return;
-        }
-        backendReq.followRedirects = false;
-        request.headers.forEach((name, values) {
-          final lower = name.toLowerCase();
-          if (lower == 'host' ||
-              lower == 'content-length' ||
-              lower == 'origin' ||
-              lower == _internalAuthHeader ||
-              _hopByHopHeaders.contains(lower) ||
-              requestHopByHop.contains(lower)) {
-            return;
-          }
-          for (final value in values) {
-            backendReq!.headers.add(name, value);
-          }
-        });
-        backendReq.headers.set('host', '127.0.0.1:${backend.boundPort}');
-        backendReq.headers.set(_internalAuthHeader, authToken);
-        if (bodyBytes != null) {
-          backendReq.contentLength = bodyBytes.length;
-          backendReq.add(bodyBytes);
-        }
-
-        final backendRes = await backendReq.close();
-        if (clientDisconnected) {
-          unawaited(
-            backendRes
-                .listen((_) {}, onError: (Object _, StackTrace _) {})
-                .cancel()
-                .catchError((Object _, StackTrace _) {}),
-          );
-          return;
-        }
-        final responseSessionId = _singleHeaderValueOrFirst(
-          backendRes.headers,
-          'mcp-session-id',
-        );
-        if (responseSessionId != null &&
-            request.method == 'POST' &&
-            backendRes.statusCode < 400 &&
-            (incomingSessionId == null ||
-                !_sessionTimers.containsKey(responseSessionId))) {
-          _registerSession(responseSessionId);
-        } else if (request.method == 'DELETE' &&
-            incomingSessionId != null &&
-            backendRes.statusCode < 400) {
-          _sessionTimers.remove(incomingSessionId)?.cancel();
-        }
-
-        request.response.statusCode = backendRes.statusCode;
-        final isSse =
-            backendRes.headers.contentType?.mimeType == 'text/event-stream';
-        final responseHopByHop = _connectionHeaderTokens(backendRes.headers);
-        backendRes.headers.forEach((name, values) {
-          final lower = name.toLowerCase();
-          if (lower == 'content-length' ||
-              _hopByHopHeaders.contains(lower) ||
-              responseHopByHop.contains(lower)) {
-            return;
-          }
-          if (!originAllowed && lower.startsWith('access-control-')) return;
-          if (originAllowed &&
-              (lower == 'access-control-allow-origin' ||
-                  lower == 'access-control-allow-credentials')) {
-            return;
-          }
-          for (final value in values) {
-            request.response.headers.add(name, value);
-          }
-        });
-        if (originAllowed && trimmedOrigin != null) {
-          request.response.headers.set(
-            'access-control-allow-origin',
-            trimmedOrigin,
-          );
-          request.response.headers.set(
-            'access-control-allow-credentials',
-            'true',
-          );
-        }
-
-        if (isSse) {
-          request.response.bufferOutput = false;
-        }
-
-        final iter = StreamIterator<List<int>>(backendRes);
-        backendIter = iter;
-        try {
-          if (clientDisconnected) {
-            return;
-          }
-          while (await iter.moveNext()) {
-            if (clientDisconnected) {
-              return;
-            }
-            headersCommitted = true;
-            request.response.add(iter.current);
-            if (isSse) {
-              await request.response.flush();
-            }
-          }
-        } finally {
-          backendIter = null;
-          unawaited(iter.cancel().catchError((Object _, StackTrace _) {}));
-        }
-        proxyCompleted = true;
+      if (!_isActiveEpoch(epoch)) {
         headersCommitted = true;
-        await request.response.close();
-      } on Object {
-        proxyCompleted = true;
-        backendReq?.abort();
-        await _safeAbortOrErrorResponse(
+        await _writeTextResponse(
           request.response,
-          statusCode: HttpStatus.badGateway,
-          body: 'Bad Gateway',
-          headersCommitted: headersCommitted,
+          HttpStatus.serviceUnavailable,
+          'Service Unavailable',
         );
+        return;
+      }
+
+      _applyCorsHeaders(
+        request,
+        request.response,
+        originAllowed: originAllowed,
+        trimmedOrigin: trimmedOrigin,
+      );
+
+      if (request.method == 'OPTIONS') {
         headersCommitted = true;
+        request.response.statusCode = HttpStatus.ok;
+        await request.response.close();
+        return;
+      }
+
+      final trimmedProtocolVersion = protocolVersionHeader?.trim();
+      final requiresStateless = _requiresStatelessTransport(
+        trimmedProtocolVersion,
+      );
+
+      if (request.method == 'POST') {
+        await _handlePostRequest(
+          request,
+          epoch,
+          bodyBytes: bodyBytes!,
+          incomingSessionId: incomingSessionId,
+          trimmedProtocolVersion: trimmedProtocolVersion,
+        );
+      } else if (requiresStateless) {
+        await _handleStatelessRequest(request, epoch);
+      } else if (request.method == 'GET') {
+        await _handleGetRequest(request, incomingSessionId: incomingSessionId);
+      } else if (request.method == 'DELETE') {
+        await _handleDeleteRequest(
+          request,
+          incomingSessionId: incomingSessionId,
+        );
+      } else {
+        headersCommitted = true;
+        request.response.headers.set(
+          HttpHeaders.allowHeader,
+          'GET, POST, DELETE, OPTIONS',
+        );
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.methodNotAllowed,
+          'Method Not Allowed',
+        );
       }
     } on FormatException {
       await _safeAbortOrErrorResponse(
@@ -766,38 +702,586 @@ class GcmMcpServer {
     }
   }
 
-  Uri _backendUri(int backendPort, {String? query}) => Uri(
-    scheme: 'http',
-    host: '127.0.0.1',
-    port: backendPort,
-    path: path,
-    query: query,
-  );
-
-  static String _generateInternalAuthToken() {
-    final random = Random.secure();
-    final bytes = Uint8List(32);
-    for (var i = 0; i < bytes.length; i++) {
-      bytes[i] = random.nextInt(256);
+  Future<void> _handlePostRequest(
+    HttpRequest request,
+    int epoch, {
+    required List<int> bodyBytes,
+    required String? incomingSessionId,
+    required String? trimmedProtocolVersion,
+  }) async {
+    if (trimmedProtocolVersion != null &&
+        trimmedProtocolVersion.isNotEmpty &&
+        !allSupportedProtocolVersions.contains(trimmedProtocolVersion)) {
+      Object? parsedForId;
+      try {
+        parsedForId = jsonDecode(utf8.decode(bodyBytes));
+      } on Object {
+        // Unsupported-version response takes precedence; id stays null.
+      }
+      await _writeJsonRpcErrorResponse(
+        request.response,
+        httpStatus: HttpStatus.badRequest,
+        errorCode: ErrorCode.unsupportedProtocolVersion,
+        id: _extractRequestId(parsedForId),
+        message: 'Unsupported protocol version',
+        data: <String, Object?>{
+          'requested': trimmedProtocolVersion,
+          'supported': allSupportedProtocolVersions,
+        },
+      );
+      return;
     }
-    return base64UrlEncode(bytes);
+
+    final mediaPreflightError = _postMediaPreflightError(request);
+
+    final Object? body;
+    try {
+      body = jsonDecode(utf8.decode(bodyBytes));
+    } on Object {
+      if (mediaPreflightError != null) {
+        await _writeJsonRpcErrorResponse(
+          request.response,
+          httpStatus: mediaPreflightError.httpStatus,
+          errorCode: ErrorCode.connectionClosed,
+          message: mediaPreflightError.message,
+        );
+        return;
+      }
+      if (incomingSessionId != null &&
+          !_sessions.containsKey(incomingSessionId) &&
+          !_requiresStatelessTransport(trimmedProtocolVersion)) {
+        await _writeJsonRpcErrorResponse(
+          request.response,
+          httpStatus: HttpStatus.notFound,
+          errorCode: ErrorCode.connectionClosed,
+          message: 'Session not found',
+        );
+        return;
+      }
+      await _writeJsonRpcErrorResponse(
+        request.response,
+        httpStatus: HttpStatus.badRequest,
+        errorCode: ErrorCode.parseError,
+        message: 'Parse error',
+      );
+      return;
+    }
+
+    final requestId = _extractRequestId(body);
+    if (mediaPreflightError != null) {
+      await _writeJsonRpcErrorResponse(
+        request.response,
+        httpStatus: mediaPreflightError.httpStatus,
+        errorCode: ErrorCode.connectionClosed,
+        id: requestId,
+        message: mediaPreflightError.message,
+      );
+      return;
+    }
+
+    if (body is List) {
+      await _writeJsonRpcErrorResponse(
+        request.response,
+        httpStatus: HttpStatus.badRequest,
+        errorCode: ErrorCode.invalidRequest,
+        message: 'Invalid Request: Batch JSON-RPC payloads are not supported',
+      );
+      return;
+    }
+
+    if (body is! Map) {
+      await _writeJsonRpcErrorResponse(
+        request.response,
+        httpStatus: HttpStatus.badRequest,
+        errorCode: ErrorCode.invalidRequest,
+        message:
+            'Invalid Request: POST body must contain a JSON-RPC message object',
+      );
+      return;
+    }
+
+    final bodyMap = body is Map<String, dynamic>
+        ? body
+        : body.cast<String, dynamic>();
+    final isStateless = _isStatelessRequest(trimmedProtocolVersion, bodyMap);
+
+    if (incomingSessionId != null &&
+        !_sessions.containsKey(incomingSessionId) &&
+        !isStateless) {
+      await _writeJsonRpcErrorResponse(
+        request.response,
+        httpStatus: HttpStatus.notFound,
+        errorCode: ErrorCode.connectionClosed,
+        id: requestId,
+        message: 'Session not found',
+      );
+      return;
+    }
+
+    if (isStateless) {
+      await _handleStatelessRequest(
+        request,
+        epoch,
+        parsedBody: bodyMap,
+        connectServer: true,
+      );
+      return;
+    }
+
+    if (incomingSessionId != null) {
+      final session = _sessions[incomingSessionId];
+      if (session == null || session.closed) {
+        await _writeJsonRpcErrorResponse(
+          request.response,
+          httpStatus: HttpStatus.notFound,
+          errorCode: ErrorCode.connectionClosed,
+          id: requestId,
+          message: 'Session not found',
+        );
+        return;
+      }
+      _touchSession(incomingSessionId, session);
+      await _dispatchToTransport(session.transport, request, bodyMap);
+      return;
+    }
+
+    if (bodyMap['method'] == Method.initialize) {
+      await _handleInitializeRequest(
+        request,
+        epoch,
+        bodyMap: bodyMap,
+        requestId: requestId,
+      );
+      return;
+    }
+
+    await _writeJsonRpcErrorResponse(
+      request.response,
+      httpStatus: HttpStatus.badRequest,
+      errorCode: ErrorCode.connectionClosed,
+      id: requestId,
+      message: 'Bad Request: No valid session ID provided or not an initialization request',
+    );
   }
 
-  static bool _hasValidInternalAuth(HttpRequest request, String expectedToken) {
-    final values = request.headers[_internalAuthHeader];
-    if (values == null || values.length != 1) return false;
-    return _constantTimeEquals(values.single, expectedToken);
+  Future<void> _handleInitializeRequest(
+    HttpRequest request,
+    int epoch, {
+    required Map<String, dynamic> bodyMap,
+    required Object? requestId,
+  }) async {
+    // Validate the initialize envelope before reserving a session slot so a
+    // malformed payload cannot evict an active LRU session or leak parser text.
+    final JsonRpcMessage parsedMessage;
+    try {
+      parsedMessage = JsonRpcMessage.fromJson(bodyMap);
+    } on Object {
+      final hasRequestEnvelope =
+          bodyMap['jsonrpc'] == jsonRpcVersion &&
+          bodyMap['method'] is String &&
+          requestId != null &&
+          !bodyMap.containsKey('result') &&
+          !bodyMap.containsKey('error');
+      await _writeJsonRpcErrorResponse(
+        request.response,
+        httpStatus: HttpStatus.badRequest,
+        errorCode: hasRequestEnvelope
+            ? ErrorCode.invalidParams
+            : ErrorCode.invalidRequest,
+        id: requestId,
+        message: hasRequestEnvelope ? 'Invalid params' : 'Invalid Request',
+      );
+      return;
+    }
+
+    if (parsedMessage is! JsonRpcRequest ||
+        parsedMessage.method != Method.initialize) {
+      await _writeJsonRpcErrorResponse(
+        request.response,
+        httpStatus: HttpStatus.badRequest,
+        errorCode: ErrorCode.connectionClosed,
+        id: requestId,
+        message: 'Bad Request: No valid session ID provided or not an initialization request',
+      );
+      return;
+    }
+
+    if (!_tryReserveSessionSlot()) {
+      await _writeJsonRpcErrorResponse(
+        request.response,
+        httpStatus: HttpStatus.serviceUnavailable,
+        errorCode: ErrorCode.connectionClosed,
+        id: requestId,
+        message: 'Service Unavailable: maximum concurrent sessions reached',
+      );
+      return;
+    }
+
+    var slotConsumed = false;
+    var registered = false;
+    final mcpServer = buildServer();
+    late final StreamableHTTPServerTransport transport;
+    late final _McpSession session;
+
+    void releaseReservedSlot() {
+      if (slotConsumed) return;
+      slotConsumed = true;
+      if (_lifecycleEpoch == epoch && _pendingSessionInitializations > 0) {
+        _pendingSessionInitializations--;
+      }
+    }
+
+    void handleClosed() {
+      session.transportClosed = true;
+      if (session.closeHandled) return;
+      session.closeHandled = true;
+      final sid = session.sessionId;
+      if (sid != null) {
+        _removeSessionIfSame(sid, session);
+      } else {
+        session.idleTimer?.cancel();
+        session.idleTimer = null;
+        session.closed = true;
+      }
+      unawaited(_closeSession(session));
+    }
+
+    transport = StreamableHTTPServerTransport(
+      options: StreamableHTTPServerTransportOptions(
+        sessionIdGenerator: generateUUID,
+        enableDnsRebindingProtection: false,
+        enableJsonResponse: enableJsonResponse,
+        strictProtocolVersionHeaderValidation: true,
+        rejectBatchJsonRpcPayloads: true,
+        onsessioninitialized: (sid) {
+          session.sessionId = sid;
+          releaseReservedSlot();
+          if (!_isActiveEpoch(epoch)) {
+            session.closed = true;
+            unawaited(_closeSession(session));
+            return;
+          }
+          registered = true;
+          _touchSession(sid, session);
+          _evictOverflowSessions(keepSessionId: sid);
+        },
+      ),
+    );
+    transport.onclose = handleClosed;
+
+    session = _McpSession(server: mcpServer, transport: transport);
+
+    // Protocol.connect replaces transport.onclose with its own handler; hook
+    // mcpServer.server.onclose as well so cleanup survives connection wiring.
+    final previousOnClose = mcpServer.server.onclose;
+    mcpServer.server.onclose = () {
+      try {
+        previousOnClose?.call();
+      } finally {
+        handleClosed();
+      }
+    };
+
+    try {
+      await mcpServer.connect(transport);
+      if (!_isActiveEpoch(epoch)) {
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.serviceUnavailable,
+          'Service Unavailable',
+        );
+        return;
+      }
+      await _dispatchToTransport(transport, request, bodyMap);
+    } finally {
+      releaseReservedSlot();
+      if (!registered) {
+        session.closed = true;
+        unawaited(_closeSession(session));
+      }
+    }
   }
 
-  static bool _constantTimeEquals(String a, String b) {
-    final aUnits = a.codeUnits;
-    final bUnits = b.codeUnits;
-    var diff = aUnits.length ^ bUnits.length;
-    for (var i = 0; i < bUnits.length; i++) {
-      final aUnit = i < aUnits.length ? aUnits[i] : 0;
-      diff |= aUnit ^ bUnits[i];
+  Future<void> _handleGetRequest(
+    HttpRequest request, {
+    required String? incomingSessionId,
+  }) async {
+    if (incomingSessionId == null) {
+      await _writeTextResponse(
+        request.response,
+        HttpStatus.badRequest,
+        'Missing session ID',
+      );
+      return;
     }
-    return diff == 0;
+    final session = _sessions[incomingSessionId];
+    if (session == null || session.closed) {
+      await _writeTextResponse(
+        request.response,
+        HttpStatus.notFound,
+        'Session not found',
+      );
+      return;
+    }
+    _touchSession(incomingSessionId, session);
+    await _dispatchToTransport(session.transport, request);
+  }
+
+  Future<void> _handleDeleteRequest(
+    HttpRequest request, {
+    required String? incomingSessionId,
+  }) async {
+    if (incomingSessionId == null) {
+      await _writeTextResponse(
+        request.response,
+        HttpStatus.badRequest,
+        'Missing session ID',
+      );
+      return;
+    }
+    final session = _sessions[incomingSessionId];
+    if (session == null || session.closed) {
+      await _writeTextResponse(
+        request.response,
+        HttpStatus.notFound,
+        'Session not found',
+      );
+      return;
+    }
+    _removeSessionIfSame(incomingSessionId, session);
+    try {
+      await _dispatchToTransport(session.transport, request);
+    } finally {
+      await _closeSession(session);
+    }
+  }
+
+  Future<void> _handleStatelessRequest(
+    HttpRequest request,
+    int epoch, {
+    Map<String, dynamic>? parsedBody,
+    bool connectServer = false,
+  }) async {
+    if (!_isActiveEpoch(epoch)) {
+      await _writeTextResponse(
+        request.response,
+        HttpStatus.serviceUnavailable,
+        'Service Unavailable',
+      );
+      return;
+    }
+
+    final transport = StreamableHTTPServerTransport(
+      options: StreamableHTTPServerTransportOptions(
+        sessionIdGenerator: () => null,
+        enableDnsRebindingProtection: false,
+        enableJsonResponse: enableJsonResponse,
+        strictProtocolVersionHeaderValidation: true,
+        rejectBatchJsonRpcPayloads: true,
+      ),
+    );
+    final mcpServer = connectServer ? buildServer() : null;
+    final entry = _StatelessSession(server: mcpServer, transport: transport);
+    transport.onclose = () {
+      entry.transportClosed = true;
+    };
+    if (mcpServer != null) {
+      final previousOnClose = mcpServer.server.onclose;
+      mcpServer.server.onclose = () {
+        try {
+          previousOnClose?.call();
+        } finally {
+          entry.transportClosed = true;
+        }
+      };
+    }
+
+    _activeStatelessSessions.add(entry);
+    try {
+      if (mcpServer != null) {
+        await mcpServer.connect(transport);
+        if (!_isActiveEpoch(epoch)) {
+          await _writeTextResponse(
+            request.response,
+            HttpStatus.serviceUnavailable,
+            'Service Unavailable',
+          );
+          return;
+        }
+      }
+      await _dispatchToTransport(transport, request, parsedBody);
+    } finally {
+      void finishCleanup() {
+        _activeStatelessSessions.remove(entry);
+        unawaited(_closeStatelessSession(entry));
+      }
+
+      unawaited(
+        request.response.done
+            .then<void>((_) {}, onError: (Object _, StackTrace _) {})
+            .whenComplete(finishCleanup),
+      );
+    }
+  }
+
+  Future<void> _dispatchToTransport(
+    StreamableHTTPServerTransport transport,
+    HttpRequest request, [
+    Map<String, dynamic>? parsedBody,
+  ]) async {
+    try {
+      await transport.handleRequest(request, parsedBody);
+    } on FormatException {
+      rethrow;
+    } on HttpException {
+      rethrow;
+    } on Object {
+      await _safeAbortOrErrorResponse(
+        request.response,
+        statusCode: HttpStatus.internalServerError,
+        body: 'Internal Server Error',
+        headersCommitted: false,
+      );
+    }
+  }
+
+  void _applyCorsHeaders(
+    HttpRequest request,
+    HttpResponse response, {
+    required bool originAllowed,
+    required String? trimmedOrigin,
+  }) {
+    response.headers.set(
+      HttpHeaders.varyHeader,
+      'Origin, Access-Control-Request-Headers',
+    );
+    if (!originAllowed || trimmedOrigin == null) return;
+    response.headers
+      ..set('Access-Control-Allow-Origin', trimmedOrigin)
+      ..set('Access-Control-Allow-Credentials', 'true')
+      ..set('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+      ..set('Access-Control-Allow-Headers', _corsAllowedHeaders(request))
+      ..set('Access-Control-Max-Age', _corsMaxAgeSeconds)
+      ..set('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+  }
+
+  static String _corsAllowedHeaders(HttpRequest request) {
+    final allowedHeaders = <String>[];
+    final seenHeaders = <String>{};
+
+    void addAllowedHeader(String headerName) {
+      if (seenHeaders.add(headerName.toLowerCase())) {
+        allowedHeaders.add(headerName);
+      }
+    }
+
+    for (final headerName in _defaultCorsAllowedHeaders) {
+      addAllowedHeader(headerName);
+    }
+
+    final requestedHeaderLines =
+        request.headers['access-control-request-headers'];
+    if (requestedHeaderLines != null) {
+      for (final line in requestedHeaderLines) {
+        for (final rawName in line.split(',')) {
+          final headerName = rawName.trim();
+          if (headerName.isNotEmpty && _httpTokenPattern.hasMatch(headerName)) {
+            addAllowedHeader(headerName);
+          }
+        }
+      }
+    }
+
+    return allowedHeaders.join(', ');
+  }
+
+  static ({int httpStatus, String message})? _postMediaPreflightError(
+    HttpRequest request,
+  ) {
+    final acceptedMediaTypes =
+        request.headers[HttpHeaders.acceptHeader]
+            ?.expand((value) => value.split(','))
+            .map((value) => value.split(';').first.trim().toLowerCase())
+            .where((value) => value.isNotEmpty)
+            .toSet() ??
+        const <String>{};
+    if (!acceptedMediaTypes.contains('application/json') ||
+        !acceptedMediaTypes.contains('text/event-stream')) {
+      return (
+        httpStatus: HttpStatus.notAcceptable,
+        message:
+            'Not Acceptable: Client must accept both application/json '
+            'and text/event-stream',
+      );
+    }
+
+    final contentType = request.headers.contentType?.mimeType.toLowerCase();
+    if (contentType != 'application/json') {
+      return (
+        httpStatus: HttpStatus.unsupportedMediaType,
+        message:
+            'Unsupported Media Type: Content-Type must be application/json',
+      );
+    }
+    return null;
+  }
+
+  static bool _requiresStatelessTransport(String? trimmedProtocolVersion) {
+    if (trimmedProtocolVersion == null || trimmedProtocolVersion.isEmpty) {
+      return false;
+    }
+    return isStatelessProtocolVersion(trimmedProtocolVersion) ||
+        !allSupportedProtocolVersions.contains(trimmedProtocolVersion);
+  }
+
+  static bool _isStatelessRequest(
+    String? trimmedProtocolVersion,
+    Map<String, dynamic> body,
+  ) {
+    if (_requiresStatelessTransport(trimmedProtocolVersion)) return true;
+    final bodyVersion = _bodyProtocolVersion(body);
+    return bodyVersion != null &&
+        (isStatelessProtocolVersion(bodyVersion) ||
+            !allSupportedProtocolVersions.contains(bodyVersion));
+  }
+
+  static String? _bodyProtocolVersion(Map<String, dynamic> body) {
+    final params = body['params'];
+    if (params is Map) {
+      final meta = params['_meta'];
+      if (meta is Map) {
+        final version = meta[McpMetaKey.protocolVersion];
+        if (version is String) return version;
+      }
+    }
+    final topLevelMeta = body['_meta'];
+    if (topLevelMeta is Map) {
+      final version = topLevelMeta[McpMetaKey.protocolVersion];
+      if (version is String) return version;
+    }
+    return null;
+  }
+
+  static Object? _extractRequestId(Object? body) {
+    if (body is! Map || !body.containsKey('id')) return null;
+    final id = body['id'];
+    if (id is String || id is int) return id;
+    return null;
+  }
+
+  static String _rawRequestPath(Uri uri) {
+    final raw = uri.toString();
+    final queryIdx = raw.indexOf('?');
+    final withoutQuery = queryIdx == -1 ? raw : raw.substring(0, queryIdx);
+    final fragmentIdx = withoutQuery.indexOf('#');
+    final withoutFragment = fragmentIdx == -1
+        ? withoutQuery
+        : withoutQuery.substring(0, fragmentIdx);
+    if (!uri.hasAuthority) return withoutFragment;
+    final schemeSep = withoutFragment.indexOf('://');
+    if (schemeSep == -1) return withoutFragment;
+    final pathStart = withoutFragment.indexOf('/', schemeSep + 3);
+    return pathStart == -1 ? '' : withoutFragment.substring(pathStart);
   }
 
   static String? _singleHeaderValue(HttpHeaders headers, String name) {
@@ -805,12 +1289,6 @@ class GcmMcpServer {
     if (values == null || values.isEmpty) return null;
     if (values.length > 1) throw _DuplicateHeaderException(name);
     return values.single;
-  }
-
-  static String? _singleHeaderValueOrFirst(HttpHeaders headers, String name) {
-    final values = headers[name];
-    if (values == null || values.isEmpty) return null;
-    return values.first;
   }
 
   static Set<String> _connectionHeaderTokens(HttpHeaders headers) {
@@ -959,42 +1437,109 @@ class GcmMcpServer {
     return completer.future;
   }
 
-  void _registerSession(String sessionId) {
-    _touchSession(sessionId);
-    while (_sessionTimers.length > maxSessions) {
-      final oldestId = _sessionTimers.keys.first;
-      _evictSession(oldestId);
+  bool _tryReserveSessionSlot() {
+    while (_sessions.length + _pendingSessionInitializations >= maxSessions &&
+        _sessions.isNotEmpty) {
+      _evictSession(_sessions.keys.first);
+    }
+    if (_sessions.length + _pendingSessionInitializations >= maxSessions) {
+      return false;
+    }
+    _pendingSessionInitializations++;
+    return true;
+  }
+
+  void _touchSession(String sessionId, _McpSession session) {
+    _sessions.remove(sessionId);
+    _sessions[sessionId] = session;
+    session.idleTimer?.cancel();
+    session.idleTimer = Timer(sessionIdleTtl, () {
+      if (identical(_sessions[sessionId], session)) {
+        _evictSession(sessionId);
+      }
+    });
+  }
+
+  void _evictOverflowSessions({String? keepSessionId}) {
+    while (_sessions.length > maxSessions) {
+      String? victim;
+      for (final key in _sessions.keys) {
+        if (key != keepSessionId) {
+          victim = key;
+          break;
+        }
+      }
+      if (victim == null) break;
+      _evictSession(victim);
     }
   }
 
-  void _touchSession(String sessionId) {
-    _sessionTimers.remove(sessionId)?.cancel();
-    _sessionTimers[sessionId] = Timer(
-      sessionIdleTtl,
-      () => _evictSession(sessionId),
-    );
+  void _removeSessionIfSame(String sessionId, _McpSession session) {
+    if (identical(_sessions[sessionId], session)) {
+      _sessions.remove(sessionId);
+    }
+    session.idleTimer?.cancel();
+    session.idleTimer = null;
+    session.closed = true;
   }
 
   void _evictSession(String sessionId) {
-    _sessionTimers.remove(sessionId)?.cancel();
-    final backend = _backendTransport;
-    final client = _proxyClient;
-    final authToken = _internalAuthToken;
-    if (backend == null || client == null || authToken == null) return;
-    unawaited(() async {
+    final session = _sessions.remove(sessionId);
+    if (session == null) return;
+    session.idleTimer?.cancel();
+    session.idleTimer = null;
+    session.closed = true;
+    unawaited(_closeSession(session));
+  }
+
+  Future<void> _closeSession(_McpSession session) async {
+    try {
+      await session.server.close();
+    } on Object catch (_) {}
+    if (!session.transportClosed) {
+      session.transportClosed = true;
       try {
-        final req = await client
-            .deleteUrl(_backendUri(backend.boundPort))
-            .timeout(const Duration(seconds: 2));
-        req.headers.set('host', '127.0.0.1:${backend.boundPort}');
-        req.headers.set(_internalAuthHeader, authToken);
-        req.headers.set('mcp-session-id', sessionId);
-        final res = await req.close().timeout(const Duration(seconds: 2));
-        await res.drain<void>().timeout(const Duration(seconds: 2));
-      } on Object {
-        // Best-effort cleanup when evicting idle/overflow sessions.
-      }
-    }());
+        await session.transport.close();
+      } on Object catch (_) {}
+    }
+  }
+
+  Future<void> _closeStatelessSession(_StatelessSession entry) async {
+    try {
+      await entry.server?.close();
+    } on Object catch (_) {}
+    if (!entry.transportClosed) {
+      entry.transportClosed = true;
+      try {
+        await entry.transport.close();
+      } on Object catch (_) {}
+    }
+  }
+
+  Future<void> _writeJsonRpcErrorResponse(
+    HttpResponse response, {
+    required int httpStatus,
+    required ErrorCode errorCode,
+    required String message,
+    Object? id,
+    Object? data,
+  }) async {
+    response
+      ..statusCode = httpStatus
+      ..headers.contentType = ContentType.json
+      ..write(
+        jsonEncode(
+          JsonRpcError(
+            id: id,
+            error: JsonRpcErrorData(
+              code: errorCode.value,
+              message: message,
+              data: data,
+            ),
+          ).toJson(),
+        ),
+      );
+    await response.close();
   }
 
   Future<void> _writeTextResponse(
@@ -1014,7 +1559,8 @@ class GcmMcpServer {
     required String body,
     required bool headersCommitted,
   }) async {
-    if (!headersCommitted) {
+    if (!headersCommitted &&
+        response.headers.contentType?.mimeType != 'text/event-stream') {
       try {
         response.statusCode = statusCode;
         response.write(body);
@@ -1028,6 +1574,26 @@ class GcmMcpServer {
       // Response may already be closed/aborted by client disconnect.
     }
   }
+}
+
+class _McpSession {
+  _McpSession({required this.server, required this.transport});
+
+  final McpServer server;
+  final StreamableHTTPServerTransport transport;
+  String? sessionId;
+  Timer? idleTimer;
+  bool closed = false;
+  bool closeHandled = false;
+  bool transportClosed = false;
+}
+
+class _StatelessSession {
+  _StatelessSession({required this.server, required this.transport});
+
+  final McpServer? server;
+  final StreamableHTTPServerTransport transport;
+  bool transportClosed = false;
 }
 
 class _BodyReadAbortedException implements Exception {
