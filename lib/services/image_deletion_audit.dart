@@ -62,13 +62,18 @@ class ImageDeletionAudit {
 
   void stopMaintenance() => _midnight?.cancel();
 
-  /// Closes the cached SQLite connection and stops scheduled maintenance.
-  void close() {
-    stopMaintenance();
+  /// Closes only the cached SQLite handle without cancelling maintenance.
+  void _closeDatabase() {
     _db?.dispose();
     _db = null;
     _dbReadOnly = false;
     _schemaInitialized = false;
+  }
+
+  /// Closes the cached SQLite connection and stops scheduled maintenance.
+  void close() {
+    stopMaintenance();
+    _closeDatabase();
   }
 
   /// Alias for [close] matching standard Dart service lifecycle.
@@ -214,7 +219,7 @@ class ImageDeletionAudit {
           try {
             db.execute('ROLLBACK');
           } on Object catch (_) {
-            close();
+            _closeDatabase();
           }
           rethrow;
         }
@@ -250,7 +255,7 @@ class ImageDeletionAudit {
         try {
           db.execute('ROLLBACK');
         } on Object catch (_) {
-          close();
+          _closeDatabase();
         }
         rethrow;
       }
@@ -317,7 +322,7 @@ class ImageDeletionAudit {
         try {
           db.execute('ROLLBACK');
         } on Object catch (_) {
-          close();
+          _closeDatabase();
         }
         rethrow;
       }

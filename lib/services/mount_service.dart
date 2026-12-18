@@ -504,7 +504,7 @@ class MountService {
         final volumeName = row?['Name'] as String? ?? entry.key.identity;
         final stillUsed = ignoreContainerIds.isEmpty
             ? protection.inUse
-            : survivingUsedNames!.contains(volumeName);
+            : (protection.inUse && survivingUsedNames!.contains(volumeName));
         if (stillUsed ||
             !_isBlockingVolumeProtection(
               protection,

@@ -559,7 +559,9 @@ class NetworkService {
         final protection = entry.value;
         final stillUsed = ignoreContainerIds.isEmpty
             ? protection.inUse
-            : (network != null && isUsedBySurviving(network));
+            : (protection.inUse &&
+                  network != null &&
+                  isUsedBySurviving(network));
         if (!stillUsed &&
             _isBlockingNetworkProtection(
               protection,

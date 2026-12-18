@@ -448,6 +448,7 @@ class McpStdioProxy {
       }
       request.add(utf8.encode(line));
       final response = await request.close();
+      responseStarted = true;
 
       final sessionValues = response.headers['mcp-session-id'];
       if (sessionValues != null && sessionValues.isNotEmpty) {
@@ -477,7 +478,6 @@ class McpStdioProxy {
         return const _SendOutcome.failed();
       }
 
-      responseStarted = true;
       final contentType = response.headers.contentType?.mimeType ?? '';
       if (contentType == 'text/event-stream') {
         await _consumeSse(
@@ -514,7 +514,8 @@ class McpStdioProxy {
       return const _SendOutcome.failed();
     } on HttpException catch (error) {
       final message = 'MCP HTTP 连接中断 ($_endpoint)：${error.message}';
-      final recoverable = !responseStarted && _isStaleKeepAliveFailure(error);
+      final recoverable =
+          !responseStarted && !mutating && _isStaleKeepAliveFailure(error);
       if (suppressErrorEmit && recoverable) {
         return _SendOutcome.recoverableFailure(message);
       }

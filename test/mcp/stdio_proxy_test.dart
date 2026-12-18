@@ -855,5 +855,64 @@ void main() {
     );
     expect(initCalls, 1);
     expect(toolCalls, 1);
+
+    // Pre-header FIN during a mutating gcm_call must not trigger replay either.
+    var finCalls = 0;
+    var finInits = 0;
+    final finServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => finServer.close(force: true));
+    unawaited(
+      finServer.forEach((req) async {
+        if (req.method == 'DELETE') {
+          req.response.statusCode = HttpStatus.ok;
+          await req.response.close();
+          return;
+        }
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map;
+        final method = body['method'] as String?;
+        if (method == 'initialize') {
+          finInits++;
+          req.response.headers.set('mcp-session-id', 'fin-$finInits');
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'id': body['id'],
+              'result': {'protocolVersion': '2025-06-18'},
+            }),
+          );
+          await req.response.close();
+          return;
+        }
+        if (method == 'notifications/initialized') {
+          req.response.statusCode = HttpStatus.accepted;
+          await req.response.close();
+          return;
+        }
+        finCalls++;
+        final socket = await req.response.detachSocket(writeHeaders: false);
+        await socket.close();
+        socket.destroy();
+      }),
+    );
+    final finProxy = McpStdioProxy(port: finServer.port);
+    addTearDown(finProxy.close);
+    await finProxy.forward(
+      jsonEncode({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'}),
+    );
+    await finProxy.forward(
+      jsonEncode({'jsonrpc': '2.0', 'method': 'notifications/initialized'}),
+    );
+    final finRes = await finProxy.forward(
+      jsonEncode({
+        'jsonrpc': '2.0',
+        'id': 2,
+        'method': 'tools/call',
+        'params': {'name': 'gcm_call', 'arguments': <String, Object?>{}},
+      }),
+    );
+    expect(finInits, 1);
+    expect(finCalls, 1);
+    expect((jsonDecode(finRes!) as Map)['error'], isA<Map>());
   });
 }
