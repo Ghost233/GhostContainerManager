@@ -968,7 +968,10 @@ class ComposeService {
       'container',
       'inspect',
       '--format',
-      '[{{json .Id}},{{json .Config.Labels}},{{json .State}}]',
+      '[{{json (index . "Id")}},'
+          '{{with (index . "Config")}}{{json (index . "Labels")}}'
+          '{{else}}null{{end}},'
+          '{{json (index . "State")}}]',
       id ?? name,
     ]);
     if (inspected.ok && !inspected.outputMayBeIncomplete) {

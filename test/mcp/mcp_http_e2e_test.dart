@@ -2383,7 +2383,7 @@ void main() {
           'container',
           'inspect',
           '--format',
-          '{"Id":{{json .Id}},"Mounts":{{json .Mounts}}}',
+          '{"Id":{{json (index . "Id")}},"Mounts":{{json (index . "Mounts")}}}',
           final String id,
         ] =>
           jsonEncode({'Id': id, 'Mounts': mounts}),

@@ -1154,11 +1154,13 @@ class DockerContainerBridge
     if (!ids.every(fullId.hasMatch)) throw incomplete;
 
     const format =
-        '{"Id":{{json .Id}},"RepoTags":{{json (index . "RepoTags")}},'
+        '{"Id":{{json (index . "Id")}},'
+        '"RepoTags":{{json (index . "RepoTags")}},'
         '"RepoDigests":{{json (index . "RepoDigests")}},'
         '"Size":{{json (index . "Size")}},'
         '"Created":{{json (index . "Created")}},'
-        '"Labels":{{if .Config}}{{json .Config.Labels}}{{else}}null{{end}}}';
+        '"Labels":{{with (index . "Config")}}{{json (index . "Labels")}}'
+        '{{else}}null{{end}}}';
     final rows = <Map<String, Object?>>[];
     const batchSize = 100;
     for (var i = 0; i < ids.length; i += batchSize) {
