@@ -4,35 +4,10 @@
 
 ## 更新内容
 
-本版本围绕 `v1.2.1` 发布后审计结果进行稳定性、安全与生命周期加固：
+本版本为 `v1.2.2` 的补丁发布，修复 Docker CLI 在 `missingkey=error` 模式下省略可选字段时的 `inspect --format` 模板报错：
 
-### 稳定性与安全加固
-
-- 修复 Docker 轮询退化为 `0ms` 的忙轮询问题。
-- 加固 `container_create` 参数注入防护。
-- 修复 SQLite 事务失败后的 `ROLLBACK` 回滚处理。
-- 启动首检报错现支持直接重试，避免卡在初始失败状态。
-- 补齐普通 `local` 卷删除支持，并完善多项 `prune` 保护，避免受保护或保留资源被误清理。
-- 补齐 GUI 启动环境 `PATH` 中的 `~/.orbstack/bin` 与 `Docker.app` 路径，并修复 `buildx prune` 输出解析。
-
-### Kubernetes 与资源回收
-
-- 补齐 Kubernetes 8 种新增资源的登记跟踪，修复失联命名空间清理损坏问题。
-- 支持在桌面 UI 中直接批准 Kubernetes 工作区释放候选。
-
-### MCP 服务与代理
-
-- 加固 MCP HTTP 异常处理与后端鉴权校验。
-- `gcm_query` 拒绝 `kubernetes_resource_get(includeSecretData: true)` 读取明文 `Secret`，读取明文须改用 `gcm_call`。
-- `gcm-mcp-proxy` 在遇到 `404` 会话失效或应用重启时自动恢复会话。
-
-### 桌面界面与 macOS 集成
-
-- 修复跨页面刷新同步与 `Cmd+R` 刷新问题。
-- 修复关闭主窗口后轮询未停止的问题，并同步处理应用隐藏/显示状态与通知观察者释放。
-- 恢复经由 `MacLauncherBridge` 或单实例锁唤醒主窗口时的可靠前台激活。
-- 应用通过 `⌘Q` 退出时按 `pid` 校验并清理 `mcp-endpoint.json`，防止残留过期端点文件。
-- 修复多项 UI 生命周期问题。
+- 修复 `docker image inspect --format` 在镜像 `Config` 省略 `Labels`（或 `Config` 缺失）时触发 `map has no entry for key "Labels"`，导致 `image_list`、桌面「镜像」页、`project_list` 及 `resource_protection_list(kind: "image")` 失败的问题。
+- 同步将 `ComposeService` 与 `docker_deep_cleanup` 中两处 `docker container inspect --format` 字段读取改为 `index` / `with` 安全写法，避免省略 `Config`、`Labels`、`State` 或 `Mounts` 时触发模板错误（`Mounts` 缺失仍保持 fail-closed 拒绝）。
 
 ## 安装与升级
 

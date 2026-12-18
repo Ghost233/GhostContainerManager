@@ -303,7 +303,7 @@ class _Fixture {
         'container',
         'inspect',
         '--format',
-        '{"Id":{{json .Id}},"Mounts":{{json .Mounts}}}',
+        '{"Id":{{json (index . "Id")}},"Mounts":{{json (index . "Mounts")}}}',
         ...final ids,
       ] =>
         ids.map((id) => jsonEncode(_mountProjection(id))).join('\n'),

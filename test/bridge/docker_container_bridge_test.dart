@@ -199,7 +199,9 @@ void main() {
         );
         final format = args.indexOf('--format');
         if (format >= 0) {
-          expect(args[format + 1], contains('Config.Labels'));
+          expect(args[format + 1], contains('index . "Config"'));
+          expect(args[format + 1], contains('index . "Labels"'));
+          expect(args[format + 1], isNot(contains('.Config')));
         }
         return BridgeCommandResult(
           exitCode: 0,
@@ -246,9 +248,19 @@ void main() {
           return BridgeCommandResult(exitCode: 0, stdout: id, stderr: '');
         }
         final format = args[args.indexOf('--format') + 1];
-        for (final field in ['RepoTags', 'RepoDigests', 'Size', 'Created']) {
+        for (final field in [
+          'Id',
+          'RepoTags',
+          'RepoDigests',
+          'Size',
+          'Created',
+          'Config',
+          'Labels',
+        ]) {
           expect(format, contains('index . "$field"'));
         }
+        expect(format, isNot(contains('.Config')));
+        expect(format, isNot(contains('.Id')));
         return BridgeCommandResult(
           exitCode: 0,
           stdout: jsonEncode({
@@ -257,6 +269,7 @@ void main() {
             'RepoDigests': null,
             'Size': null,
             'Created': null,
+            'Labels': null,
           }),
           stderr: '',
         );
@@ -268,6 +281,62 @@ void main() {
         'digest': id,
         'repoDigests': null,
         'sizeBytes': null,
+        'createdAt': null,
+        'labels': const <String, String>{},
+      },
+    ]);
+  });
+
+  test('image inventory keeps string labels and handles null labels', () async {
+    final labeledId = 'sha256:${'b' * 64}';
+    final plainId = 'sha256:${'c' * 64}';
+    final bridge = DockerContainerBridge(
+      runner: (args, _) async {
+        if (args[1] == 'ls') {
+          return BridgeCommandResult(
+            exitCode: 0,
+            stdout: '$labeledId\n$plainId',
+            stderr: '',
+          );
+        }
+        return BridgeCommandResult(
+          exitCode: 0,
+          stdout: [
+            jsonEncode({
+              'Id': labeledId,
+              'RepoTags': ['example/labeled:1'],
+              'RepoDigests': null,
+              'Size': 128,
+              'Created': null,
+              'Labels': {'com.example.role': 'app', 'com.example.ignored': 42},
+            }),
+            jsonEncode({
+              'Id': plainId,
+              'RepoTags': ['example/plain:1'],
+              'RepoDigests': null,
+              'Size': 64,
+              'Created': null,
+              'Labels': null,
+            }),
+          ].join('\n'),
+          stderr: '',
+        );
+      },
+    );
+    expect(await bridge.imageList(), [
+      {
+        'reference': 'example/labeled:1',
+        'digest': labeledId,
+        'repoDigests': null,
+        'sizeBytes': 128,
+        'createdAt': null,
+        'labels': {'com.example.role': 'app'},
+      },
+      {
+        'reference': 'example/plain:1',
+        'digest': plainId,
+        'repoDigests': null,
+        'sizeBytes': 64,
         'createdAt': null,
         'labels': const <String, String>{},
       },
