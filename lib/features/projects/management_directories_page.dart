@@ -6,9 +6,11 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../app/refresh_scope.dart';
 import '../../services/container_models.dart';
 import '../../services/container_service.dart';
 import '../../services/directory_registry.dart';
@@ -17,11 +19,13 @@ import '../../services/image_service.dart';
 import '../../services/kubernetes_service.dart';
 import '../../services/project_cleanup.dart';
 import '../../services/project_service.dart';
+import '../../services/resource_events.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/desktop_layout.dart';
 import '../../ui/text.dart';
 import '../containers/container_detail.dart' show ContainerLogTab;
+import '../containers/container_dialogs.dart' show showContainerConfirmation;
 import '../resource_browser.dart' show kWideDetailBreakpoint;
 import 'cleanup_labels.dart';
 import 'cleanup_preview_panel.dart';
@@ -42,6 +46,7 @@ class ManagementDirectoriesPage extends StatefulWidget {
     this.containerService,
     this.imageService,
     this.selectDirectory,
+    this.selectDirectoryPath,
     this.onRegisterDirectory,
     this.onUnregisterDirectory,
   });
@@ -58,8 +63,12 @@ class ManagementDirectoriesPage extends StatefulWidget {
   /// 可选目录选择钩子（测试注入；缺省使用 `file_selector` 的 `getDirectoryPath`）。
   final Future<String?> Function()? selectDirectory;
 
+  /// 可选外部目录跳转请求（与 `ContainersPage.selectContainerId` 一致）。
+  final ValueListenable<String?>? selectDirectoryPath;
+
   /// 可选目录登记回调（缺省使用 `service.directoryRegistry.registerImageHistoryDirectory`）。
-  final Future<void> Function(String path)? onRegisterDirectory;
+  /// 若返回非空规范路径 [String]，将用于选中新登记的目录。
+  final Future<Object?> Function(String path)? onRegisterDirectory;
 
   /// 可选移除登记回调（仅移除本地登记，绝不删除磁盘或 Docker 对象）。
   /// 当前 `DirectoryRegistry` / `ProjectService` 尚未暴露目录注销接口；
@@ -71,17 +80,24 @@ class ManagementDirectoriesPage extends StatefulWidget {
       _ManagementDirectoriesPageState();
 }
 
-class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
+class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage>
+    with AppRefreshSubscriber<ManagementDirectoriesPage> {
   static const _layoutPage = 'management-directory';
   static const _registeredGroup = 'registered';
 
   final _search = TextEditingController();
   final _searchFocus = FocusNode();
   late Future<Map<String, String>> _directories;
+  Map<String, String> _knownPaths = const <String, String>{};
+  int _loadGeneration = 0;
+  bool _loadingDirectories = false;
   String? _selectedPath;
+  String? _pendingSelectDirectoryPath;
+  bool _refreshedForPendingSelect = false;
   bool _legacy = false;
   bool _wide = false;
   bool _registering = false;
+  bool _unregistering = false;
 
   ContainerService? get _effectiveContainerService =>
       widget.containerService ??
@@ -96,20 +112,105 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
           : null);
 
   @override
+  Set<ResourceDomain> get refreshDomains => const {
+    ResourceDomain.projects,
+    ResourceDomain.directories,
+    ResourceDomain.compose,
+    ResourceDomain.kubernetes,
+  };
+
+  @override
+  void onAppRefresh(Set<ResourceDomain> domains) {
+    if (_loadingDirectories || _registering || _unregistering) return;
+    _refresh();
+  }
+
+  @override
   void initState() {
     super.initState();
-    _directories = widget.service.managedDirectoryStatuses();
+    widget.selectDirectoryPath?.addListener(_handleSelectDirectoryRequest);
+    final initialPath = widget.selectDirectoryPath?.value?.trim();
+    if (initialPath != null && initialPath.isNotEmpty) {
+      _pendingSelectDirectoryPath = initialPath;
+    }
+    _directories = _fetchDirectories();
+  }
+
+  @override
+  void didUpdateWidget(covariant ManagementDirectoriesPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selectDirectoryPath != widget.selectDirectoryPath) {
+      oldWidget.selectDirectoryPath?.removeListener(
+        _handleSelectDirectoryRequest,
+      );
+      widget.selectDirectoryPath?.addListener(_handleSelectDirectoryRequest);
+      _handleSelectDirectoryRequest();
+    }
   }
 
   @override
   void dispose() {
+    widget.selectDirectoryPath?.removeListener(_handleSelectDirectoryRequest);
     _search.dispose();
     _searchFocus.dispose();
     super.dispose();
   }
 
+  Future<Map<String, String>> _fetchDirectories() async {
+    final generation = ++_loadGeneration;
+    _loadingDirectories = true;
+    try {
+      final result = await widget.service.managedDirectoryStatuses();
+      if (mounted && generation == _loadGeneration) {
+        _knownPaths = result;
+        _loadingDirectories = false;
+        _tryApplyPendingSelect(allowRefresh: false);
+      }
+      return result;
+    } catch (_) {
+      if (mounted && generation == _loadGeneration) {
+        _loadingDirectories = false;
+      }
+      rethrow;
+    }
+  }
+
+  void _handleSelectDirectoryRequest() {
+    final target = widget.selectDirectoryPath?.value?.trim();
+    if (target == null || target.isEmpty) {
+      _pendingSelectDirectoryPath = null;
+      _refreshedForPendingSelect = false;
+      return;
+    }
+    _pendingSelectDirectoryPath = target;
+    _refreshedForPendingSelect = false;
+    _tryApplyPendingSelect(allowRefresh: true);
+  }
+
+  void _tryApplyPendingSelect({required bool allowRefresh}) {
+    final target = _pendingSelectDirectoryPath;
+    if (target == null || !mounted) return;
+    if (_knownPaths.containsKey(target)) {
+      _pendingSelectDirectoryPath = null;
+      _refreshedForPendingSelect = false;
+      setState(() {
+        final query = _search.text.trim().toLowerCase();
+        if (query.isNotEmpty && !target.toLowerCase().contains(query)) {
+          _search.clear();
+        }
+        _legacy = false;
+        _selectedPath = target;
+      });
+      return;
+    }
+    if (allowRefresh && !_loadingDirectories && !_refreshedForPendingSelect) {
+      _refreshedForPendingSelect = true;
+      _refresh();
+    }
+  }
+
   void _refresh() => setState(() {
-    _directories = widget.service.managedDirectoryStatuses();
+    _directories = _fetchDirectories();
   });
 
   void _returnToSearch() {
@@ -133,7 +234,10 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
       String selectedPath = picked;
       final custom = widget.onRegisterDirectory;
       if (custom != null) {
-        await custom(picked);
+        final returned = await custom(picked);
+        if (returned is String && returned.isNotEmpty) {
+          selectedPath = returned;
+        }
       } else {
         final registry = widget.service.directoryRegistry;
         final canonical = await registry.canonicalPath(picked);
@@ -147,7 +251,7 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
       if (!mounted) return;
       setState(() {
         _selectedPath = selectedPath;
-        _directories = widget.service.managedDirectoryStatuses();
+        _directories = _fetchDirectories();
       });
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
@@ -167,7 +271,7 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
 
   Future<void> _confirmUnregisterDirectory(String path) async {
     final unregister = widget.onUnregisterDirectory;
-    if (unregister == null) return;
+    if (unregister == null || _unregistering) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -204,13 +308,14 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
         ],
       ),
     );
-    if (!mounted || confirmed != true) return;
+    if (!mounted || confirmed != true || _unregistering) return;
+    setState(() => _unregistering = true);
     try {
       await unregister(path);
       if (!mounted) return;
       setState(() {
         if (_selectedPath == path) _selectedPath = null;
-        _directories = widget.service.managedDirectoryStatuses();
+        _directories = _fetchDirectories();
       });
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
@@ -223,6 +328,8 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
           ..hideCurrentSnackBar()
           ..showSnackBar(SnackBar(content: Text('移除登记失败：$error')));
       }
+    } finally {
+      if (mounted) setState(() => _unregistering = false);
     }
   }
 
@@ -258,7 +365,7 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
             _returnToSearch();
           }
         },
-        if (_selectedPath != null || _legacy)
+        if (_legacy)
           const SingleActivator(LogicalKeyboardKey.escape): _returnToSearch,
       },
       child: Focus(
@@ -318,12 +425,19 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage> {
               mode: CleanupPreviewMode.workspace,
               powerAction: WorkspacePowerAction.pause,
             ),
-            onUnregister: widget.onUnregisterDirectory == null
+            onUnregister: widget.onUnregisterDirectory == null || _unregistering
                 ? null
                 : () => _confirmUnregisterDirectory(selected),
             revision: _directories,
           );
-    if (!_wide && detail != null) return detail;
+    if (!_wide && detail != null) {
+      return CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.escape): _returnToSearch,
+        },
+        child: detail,
+      );
+    }
     final list = _buildList(context, snapshot);
     if (!_wide) return list;
     final listWidth = widget.layout
@@ -810,9 +924,25 @@ class _DirectoryDetailState extends State<_DirectoryDetail> {
   }
 
   Future<void> _openInFinder() async {
-    if (!Platform.isMacOS) return;
+    if (!Platform.isMacOS || !widget.path.startsWith('/')) return;
     try {
-      await Process.run('open', [widget.path]);
+      final result = await Process.run('open', [
+        '--',
+        widget.path,
+      ], runInShell: false);
+      if (result.exitCode != 0 && mounted) {
+        final detail = '${result.stderr}'.trim();
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                '无法在访达中打开：'
+                '${detail.isEmpty ? '退出码 ${result.exitCode}' : detail}',
+              ),
+            ),
+          );
+      }
     } on Object catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -826,46 +956,12 @@ class _DirectoryDetailState extends State<_DirectoryDetail> {
     final defaultPrefix = _directoryName(widget.path)
         .toLowerCase()
         .replaceAll(RegExp(r'[^a-z0-9_-]'), '-');
-    final controller = TextEditingController(
-      text: defaultPrefix.isEmpty ? 'project' : defaultPrefix,
-    );
     final chosen = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('初始化项目配置'),
-        content: SizedBox(
-          width: 400,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text('将在当前目录创建 ghostcontainer.toml，启用构建、推送与失败日志查看。'),
-              const SizedBox(height: 10),
-              TextField(
-                controller: controller,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: '项目前缀（prefix）',
-                  hintText: '例如 myapp',
-                ),
-                onSubmitted: (value) => Navigator.of(context).pop(value.trim()),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(controller.text.trim()),
-            child: const Text('初始化'),
-          ),
-        ],
+      builder: (_) => _InitProjectPrefixDialog(
+        initialPrefix: defaultPrefix.isEmpty ? 'project' : defaultPrefix,
       ),
     );
-    controller.dispose();
     if (!mounted || chosen == null) return;
     try {
       final result = await widget.service.initProject(
@@ -1280,15 +1376,46 @@ class _DirectoryDetailState extends State<_DirectoryDetail> {
 
   Future<void> _toggleContainer(ContainerSnapshotInfo container) async {
     final containers = widget.containerService;
-    if (containers == null || _busyContainers.contains(container.id)) return;
+    if (containers == null ||
+        container.kubernetesManaged ||
+        _busyContainers.contains(container.id)) {
+      return;
+    }
+    final running = container.state == ContainerState.running;
+    final confirmed = await showContainerConfirmation(
+      context,
+      title: running ? '停止容器' : '启动容器',
+      message: running
+          ? '将先优雅停止「${container.id}」，5 秒后仍未退出会由 runtime 发送 SIGKILL。'
+          : '确定启动容器「${container.id}」吗？',
+      confirmText: running ? '停止' : '启动',
+      destructive: running,
+    );
+    if (!mounted || !confirmed || _busyContainers.contains(container.id)) {
+      return;
+    }
     setState(() => _busyContainers.add(container.id));
     try {
-      if (container.state == ContainerState.running) {
-        await containers.stop(container.id);
+      if (running) {
+        await containers
+            .stop(container.id, dockerId: container.dockerId)
+            .timeout(
+              const Duration(seconds: 15),
+              onTimeout: () {
+                throw const GcmException(
+                  GcmErrorCode.timeout,
+                  '停止容器等待超过 15 秒。',
+                  hint: '后台停止操作仍会继续，请稍后刷新状态。',
+                );
+              },
+            );
       } else {
-        await containers.start(container.id);
+        await containers.start(container.id, dockerId: container.dockerId);
       }
-      if (mounted) _switchSection(_DirectorySection.resources);
+      if (mounted) {
+        _switchSection(_DirectorySection.resources);
+        setState(_reloadOverview);
+      }
     } on Object catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -1302,7 +1429,11 @@ class _DirectoryDetailState extends State<_DirectoryDetail> {
 
   Future<void> _deleteContainer(ContainerSnapshotInfo container) async {
     final containers = widget.containerService;
-    if (containers == null || _busyContainers.contains(container.id)) return;
+    if (containers == null ||
+        container.kubernetesManaged ||
+        _busyContainers.contains(container.id)) {
+      return;
+    }
     final running = container.state == ContainerState.running;
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1330,11 +1461,22 @@ class _DirectoryDetailState extends State<_DirectoryDetail> {
         ],
       ),
     );
-    if (!mounted || confirmed != true) return;
+    if (!mounted ||
+        confirmed != true ||
+        _busyContainers.contains(container.id)) {
+      return;
+    }
     setState(() => _busyContainers.add(container.id));
     try {
-      await containers.delete(container.id, force: running);
-      if (mounted) _switchSection(_DirectorySection.resources);
+      await containers.delete(
+        container.id,
+        force: running,
+        dockerId: container.dockerId,
+      );
+      if (mounted) {
+        _switchSection(_DirectorySection.resources);
+        setState(_reloadOverview);
+      }
     } on Object catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -1446,16 +1588,17 @@ class _DirectoryDetailState extends State<_DirectoryDetail> {
                       : Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            IconButton(
-                              tooltip: running ? '停止' : '启动',
-                              icon: Icon(
-                                running ? Icons.stop : Icons.play_arrow,
-                                size: 16,
+                            if (!container.kubernetesManaged)
+                              IconButton(
+                                tooltip: running ? '停止' : '启动',
+                                icon: Icon(
+                                  running ? Icons.stop : Icons.play_arrow,
+                                  size: 16,
+                                ),
+                                onPressed: busy
+                                    ? null
+                                    : () => _toggleContainer(container),
                               ),
-                              onPressed: busy
-                                  ? null
-                                  : () => _toggleContainer(container),
-                            ),
                             IconButton(
                               tooltip: '日志',
                               icon: const Icon(
@@ -1464,14 +1607,18 @@ class _DirectoryDetailState extends State<_DirectoryDetail> {
                               ),
                               onPressed: () => _showContainerLogs(container),
                             ),
-                            IconButton(
-                              tooltip: '删除',
-                              color: GcmColors.destructive(context),
-                              icon: const Icon(Icons.delete_outline, size: 16),
-                              onPressed: busy
-                                  ? null
-                                  : () => _deleteContainer(container),
-                            ),
+                            if (!container.kubernetesManaged)
+                              IconButton(
+                                tooltip: '删除',
+                                color: GcmColors.destructive(context),
+                                icon: const Icon(
+                                  Icons.delete_outline,
+                                  size: 16,
+                                ),
+                                onPressed: busy
+                                    ? null
+                                    : () => _deleteContainer(container),
+                              ),
                           ],
                         ),
                 );
@@ -1559,6 +1706,65 @@ class _DirectoryDetailState extends State<_DirectoryDetail> {
         },
         children: rows,
       );
+}
+
+class _InitProjectPrefixDialog extends StatefulWidget {
+  const _InitProjectPrefixDialog({required this.initialPrefix});
+
+  final String initialPrefix;
+
+  @override
+  State<_InitProjectPrefixDialog> createState() =>
+      _InitProjectPrefixDialogState();
+}
+
+class _InitProjectPrefixDialogState extends State<_InitProjectPrefixDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initialPrefix,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('初始化项目配置'),
+      content: SizedBox(
+        width: 400,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text('将在当前目录创建 ghostcontainer.toml，启用构建、推送与失败日志查看。'),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: '项目前缀（prefix）',
+                hintText: '例如 myapp',
+              ),
+              onSubmitted: (value) => Navigator.of(context).pop(value.trim()),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_controller.text.trim()),
+          child: const Text('初始化'),
+        ),
+      ],
+    );
+  }
 }
 
 String _containerStateLabel(String wireName) => switch (wireName) {

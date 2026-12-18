@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
+import '../../app/refresh_scope.dart';
 import '../../services/container_models.dart';
 import '../../services/container_service.dart';
 import '../../services/errors.dart';
 import '../../services/kubernetes_service.dart';
+import '../../services/resource_events.dart';
 import '../../ui/colors.dart';
 import '../../ui/desktop_layout.dart';
 import '../../ui/motion.dart';
@@ -29,7 +33,8 @@ class KubernetesPage extends StatefulWidget {
   State<KubernetesPage> createState() => _KubernetesPageState();
 }
 
-class _KubernetesPageState extends State<KubernetesPage> {
+class _KubernetesPageState extends State<KubernetesPage>
+    with AppRefreshSubscriber<KubernetesPage> {
   KubernetesTarget? _target;
   List<KubernetesNamespace> _namespaces = [];
   KubernetesNamespace? _selected;
@@ -42,6 +47,18 @@ class _KubernetesPageState extends State<KubernetesPage> {
   var _loading = true;
   var _updatingPublic = false;
   String? _error;
+
+  @override
+  Set<ResourceDomain> get refreshDomains => const {
+    ResourceDomain.kubernetes,
+    ResourceDomain.projects,
+  };
+
+  @override
+  void onAppRefresh(Set<ResourceDomain> domains) {
+    if (_loading || _updatingPublic) return;
+    unawaited(_refresh());
+  }
 
   @override
   void initState() {
@@ -119,7 +136,10 @@ class _KubernetesPageState extends State<KubernetesPage> {
       'recovered' => '新版本接管未通过，已核实旧镜像恢复服务。',
       _ => '接管或恢复状态待核实，旧镜像已保留。',
     };
-    final history = rollout['imageHistory'] as List;
+    final rawHistory = rollout['imageHistory'];
+    final history = rawHistory is List
+        ? rawHistory.whereType<Map<Object?, Object?>>().toList(growable: false)
+        : const <Map<Object?, Object?>>[];
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -130,7 +150,7 @@ class _KubernetesPageState extends State<KubernetesPage> {
           [
             message,
             '${rollout['reason']}',
-            for (final item in history.cast<Map>())
+            for (final item in history)
               '${item['reference'] ?? item['id']} · ${item['result']} · ${item['reason']}',
           ].join('\n'),
         ),
@@ -397,9 +417,21 @@ class _KubernetesPageState extends State<KubernetesPage> {
           if (_error case final error?)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Text(
-                error,
-                style: TextStyle(color: theme.colorScheme.error),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Text(
+                      error,
+                      style: TextStyle(color: theme.colorScheme.error),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton(
+                    onPressed: busy ? null : _refresh,
+                    child: const Text('重试'),
+                  ),
+                ],
               ),
             ),
           if (target != null && _namespaces.isEmpty && !_loading)

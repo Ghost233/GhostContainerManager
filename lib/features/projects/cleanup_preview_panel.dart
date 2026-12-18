@@ -92,13 +92,14 @@ class _CleanupPreviewPanelState extends State<CleanupPreviewPanel> {
   SelectedCleanupItem? _selectedItem;
   _PendingApproval? _pendingApproval;
   bool _batchMode = false;
+  bool _batchBusy = false;
   String? _error;
   bool _selecting = false;
   bool _loading = false;
   bool _showingVolumeDialog = false;
   int _requestId = 0;
 
-  bool get _busy => _selecting || _loading;
+  bool get _busy => _selecting || _loading || _batchBusy;
 
   @override
   void initState() {
@@ -124,10 +125,16 @@ class _CleanupPreviewPanelState extends State<CleanupPreviewPanel> {
     }
   }
 
-  void _setBusy({bool? selecting, bool? loading, bool? showingVolumeDialog}) {
+  void _setBusy({
+    bool? selecting,
+    bool? loading,
+    bool? batchBusy,
+    bool? showingVolumeDialog,
+  }) {
     final wasBusy = _busy;
     if (selecting != null) _selecting = selecting;
     if (loading != null) _loading = loading;
+    if (batchBusy != null) _batchBusy = batchBusy;
     if (showingVolumeDialog != null) _showingVolumeDialog = showingVolumeDialog;
     final nowBusy = _busy;
     if (wasBusy != nowBusy) {
@@ -158,6 +165,7 @@ class _CleanupPreviewPanelState extends State<CleanupPreviewPanel> {
       _selectedItem = null;
       _pendingApproval = null;
       _batchMode = false;
+      _setBusy(batchBusy: false);
       _error = null;
     });
   }
@@ -518,13 +526,14 @@ class _CleanupPreviewPanelState extends State<CleanupPreviewPanel> {
 
     Widget? dropdown() {
       if (registeredPaths == null || registeredPaths.isEmpty) return null;
+      final uniquePaths = registeredPaths.toSet().toList(growable: false);
       return DropdownButton<String>(
-        value: registeredPaths.contains(_path) ? _path : null,
+        value: uniquePaths.contains(_path) ? _path : null,
         hint: const Text('选择已登记目录'),
         isExpanded: true,
         isDense: true,
         items: [
-          for (final directory in registeredPaths)
+          for (final directory in uniquePaths)
             DropdownMenuItem<String>(
               value: directory,
               child: Tooltip(
@@ -900,18 +909,46 @@ class _CleanupPreviewPanelState extends State<CleanupPreviewPanel> {
     );
   }
 
+  bool _isSelectedVolumeCandidate() {
+    final plan = _volumePlan;
+    final selected = _selectedItem;
+    if (plan == null || plan['planId'] is! String || selected == null) {
+      return false;
+    }
+    if (selected.group == 'retained' || selected.group == 'unavailable') {
+      return false;
+    }
+    final selectedId = selected.item['id'];
+    if (selectedId is! String) return false;
+    final candidates = plan['candidates'];
+    if (candidates is! List<Object?>) return false;
+    return candidates.any(
+      (candidate) =>
+          candidate is Map<Object?, Object?> && candidate['id'] == selectedId,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final path = _report?['path'] as String? ?? _path;
 
     if (_batchMode) {
+      final uniquePaths = (_registeredPaths ?? const <String>[]).toSet().toList(
+        growable: false,
+      );
       return SingleChildScrollView(
         padding: const EdgeInsets.all(16),
         child: InlineHistoryBatchSection(
           service: widget.service,
-          paths: _registeredPaths ?? const [],
-          onClose: () => setState(() => _batchMode = false),
+          paths: uniquePaths,
+          onClose: () => setState(() {
+            _batchMode = false;
+            _setBusy(batchBusy: false);
+          }),
           onChanged: widget.onChanged,
+          onBusyChanged: (busy) {
+            if (mounted) setState(() => _setBusy(batchBusy: busy));
+          },
         ),
       );
     }
@@ -998,9 +1035,7 @@ class _CleanupPreviewPanelState extends State<CleanupPreviewPanel> {
                     child: CleanupCandidateDetailPane(
                       report: _report ?? _powerReport,
                       selected: _selectedItem,
-                      onConfirmVolume:
-                          _volumePlan != null &&
-                              _volumePlan!['planId'] is String
+                      onConfirmVolume: _isSelectedVolumeCandidate()
                           ? _confirmVolume
                           : null,
                       volumeBusy: _busy,

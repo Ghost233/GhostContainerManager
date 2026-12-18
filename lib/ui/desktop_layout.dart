@@ -126,6 +126,7 @@ class DesktopLayout extends ChangeNotifier {
   void reset() {
     _values.removeWhere((key, _) => key != 'themeMode');
     notifyListeners();
+    _dirty = true;
     _flushPersist();
   }
 
@@ -151,7 +152,7 @@ class DesktopLayout extends ChangeNotifier {
   void _flushPersist() {
     _persistTimer?.cancel();
     _persistTimer = null;
-    if (!_dirty && _values.isEmpty) return;
+    if (!_dirty) return;
     _dirty = false;
     unawaited(_persist());
   }

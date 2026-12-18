@@ -8,11 +8,13 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../app/placeholders.dart';
+import '../../app/refresh_scope.dart';
 import '../../app/section_widgets.dart';
 import '../../services/container_models.dart';
 import '../../services/container_service.dart';
 import '../../services/errors.dart';
 import '../../services/network_service.dart';
+import '../../services/resource_events.dart';
 import '../../services/resource_protection.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
@@ -104,11 +106,26 @@ class NetworksPage extends StatefulWidget {
   State<NetworksPage> createState() => _NetworksPageState();
 }
 
-class _NetworksPageState extends State<NetworksPage> {
+class _NetworksPageState extends State<NetworksPage>
+    with AppRefreshSubscriber<NetworksPage> {
   late final NetworksController _networks;
   bool _ready = false;
   bool _mutating = false;
   int _memberRevision = 0;
+
+  @override
+  Set<ResourceDomain> get refreshDomains => const {
+    ResourceDomain.networks,
+    ResourceDomain.containers,
+    ResourceDomain.compose,
+  };
+
+  @override
+  void onAppRefresh(Set<ResourceDomain> domains) {
+    if (!_ready || _networks.loading) return;
+    setState(() => _memberRevision++);
+    unawaited(_networks.refresh());
+  }
 
   @override
   void initState() {

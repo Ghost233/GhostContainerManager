@@ -288,24 +288,18 @@ class _ComposeLogsTabState extends State<ComposeLogsTab> {
       return;
     }
     if (widget.refreshToken != oldWidget.refreshToken) {
-      if (_loading) {
-        _requestId++;
-        setState(() {
-          _loading = false;
-          _text = null;
-          _error = null;
-          _truncated = false;
-        });
-      } else {
-        unawaited(_load());
-      }
+      unawaited(_load());
     }
   }
 
   Future<void> _load() async {
     final source = widget.project.source;
     final directory = widget.project.managedDirectory;
-    if (source == null || directory == null) return;
+    if (source == null || directory == null) {
+      _requestId++;
+      if (_loading) setState(() => _loading = false);
+      return;
+    }
     final request = ++_requestId;
     setState(() {
       _loading = true;
@@ -321,12 +315,14 @@ class _ComposeLogsTabState extends State<ComposeLogsTab> {
       final entries = <String>[];
       var anyTruncated = false;
       for (final name in targets) {
+        if (!mounted || request != _requestId) return;
         final logs = await widget.service.readServiceLogs(
           source,
           path: directory,
           service: name,
           tail: _tail,
         );
+        if (!mounted || request != _requestId) return;
         if (logs.truncated) anyTruncated = true;
         entries.add('=== $name ===\n${logs.stdout}${logs.stderr}');
       }
@@ -504,23 +500,18 @@ class _ComposeConfigTabState extends State<ComposeConfigTab> {
       return;
     }
     if (widget.refreshToken != oldWidget.refreshToken) {
-      if (_loading) {
-        _requestId++;
-        setState(() {
-          _loading = false;
-          _text = null;
-          _error = null;
-        });
-      } else {
-        unawaited(_load());
-      }
+      unawaited(_load());
     }
   }
 
   Future<void> _load() async {
     final source = widget.project.source;
     final directory = widget.project.managedDirectory;
-    if (source == null || directory == null) return;
+    if (source == null || directory == null) {
+      _requestId++;
+      if (_loading) setState(() => _loading = false);
+      return;
+    }
     final request = ++_requestId;
     setState(() {
       _loading = true;
@@ -703,12 +694,7 @@ class _ComposeEventsTabState extends State<ComposeEventsTab> {
       return;
     }
     if (widget.refreshToken != oldWidget.refreshToken) {
-      if (_loading) {
-        _requestId++;
-        setState(() => _loading = false);
-      } else {
-        unawaited(_load());
-      }
+      unawaited(_load());
     }
   }
 

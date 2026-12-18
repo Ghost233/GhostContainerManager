@@ -96,6 +96,10 @@ class _ResourceBrowserState extends State<ResourceBrowser> {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
+    final composing = _search.value.composing;
+    if (composing.isValid && !composing.isCollapsed) {
+      return KeyEventResult.ignored;
+    }
     final key = event.logicalKey;
     if (key != LogicalKeyboardKey.arrowDown &&
         key != LogicalKeyboardKey.arrowUp) {

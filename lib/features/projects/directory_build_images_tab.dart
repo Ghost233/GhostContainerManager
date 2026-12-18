@@ -55,12 +55,23 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
   bool _initializing = false;
   final Set<String> _busyImages = {};
 
+  static const int _maxLogLines = 5000;
+
   BuildLogState _logState = BuildLogState.closed;
+  bool _logVisible = false;
+  bool _buildRunning = false;
   String _logTitle = '';
   final List<String> _logLines = [];
   String? _lastFailureLogPath;
   bool _followLog = true;
   int _buildSequence = 0;
+
+  void _appendLogLine(String line) {
+    _logLines.add(line);
+    if (_logLines.length > _maxLogLines) {
+      _logLines.removeRange(0, _logLines.length - _maxLogLines);
+    }
+  }
 
   @override
   void initState() {
@@ -76,10 +87,13 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
   void didUpdateWidget(covariant DirectoryBuildImagesTab oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.path != widget.path) {
+      _buildSequence++;
       _prefixController.text = _defaultPrefix(widget.path);
       _details = null;
       _error = null;
       _lastFailureLogPath = null;
+      _buildRunning = false;
+      _logVisible = false;
       _logState = BuildLogState.closed;
       _logLines.clear();
       if (widget.hasProjectConfig) {
@@ -201,51 +215,20 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
   }
 
   Future<void> _promptAndBuild(ProjectDetails details) async {
-    final controller = TextEditingController(text: _nextBuildName(details));
+    if (_buildRunning) return;
     final chosen = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('构建新版本'),
-        content: SizedBox(
-          width: 400,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                '将生成镜像 ${details.project}-<名称>:latest',
-                style: monoTextStyle(context),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: controller,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: '镜像名称后缀',
-                  hintText: '例如 go1',
-                ),
-                onSubmitted: (value) => Navigator.of(context).pop(value.trim()),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(controller.text.trim()),
-            child: const Text('开始构建'),
-          ),
-        ],
+      builder: (_) => _BuildImageNameDialog(
+        project: details.project,
+        initialName: _nextBuildName(details),
       ),
     );
-    controller.dispose();
-    if (!mounted || chosen == null || chosen.isEmpty) return;
+    if (!mounted || chosen == null || chosen.isEmpty || _buildRunning) return;
 
     final sequence = ++_buildSequence;
     setState(() {
+      _buildRunning = true;
+      _logVisible = true;
       _followLog = true;
       _logState = BuildLogState.running;
       _logTitle = '构建 ${details.project}-$chosen:latest';
@@ -257,12 +240,13 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
         name: chosen,
         onProgress: (line) {
           if (!mounted || sequence != _buildSequence) return;
-          setState(() => _logLines.add(line));
+          setState(() => _appendLogLine(line));
           _scrollLogToBottom();
         },
       );
       if (!mounted || sequence != _buildSequence) return;
       setState(() {
+        _buildRunning = false;
         _logState = result.exitCode == 0
             ? BuildLogState.success
             : BuildLogState.failed;
@@ -275,14 +259,16 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
     } on Object catch (error) {
       if (!mounted || sequence != _buildSequence) return;
       setState(() {
+        _buildRunning = false;
         _logState = BuildLogState.failed;
-        _logLines.add('$error');
+        _appendLogLine('$error');
       });
       _scrollLogToBottom();
     }
   }
 
   Future<void> _confirmAndPush(ProjectDetails details, String name) async {
+    if (_buildRunning) return;
     final target = '$localRegistryPrefix/${details.project}-$name:latest';
     final confirmed = await showDialog<bool>(
       context: context,
@@ -317,10 +303,12 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
         ],
       ),
     );
-    if (!mounted || confirmed != true) return;
+    if (!mounted || confirmed != true || _buildRunning) return;
 
     final sequence = ++_buildSequence;
     setState(() {
+      _buildRunning = true;
+      _logVisible = true;
       _followLog = true;
       _logState = BuildLogState.running;
       _logTitle = '推送 ${details.project}-$name:latest → $localRegistryPrefix';
@@ -332,25 +320,30 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
         name: name,
         onProgress: (line) {
           if (!mounted || sequence != _buildSequence) return;
-          setState(() => _logLines.add(line));
+          setState(() => _appendLogLine(line));
           _scrollLogToBottom();
         },
       );
       if (!mounted || sequence != _buildSequence) return;
-      setState(() => _logState = BuildLogState.success);
+      setState(() {
+        _buildRunning = false;
+        _logState = BuildLogState.success;
+      });
       widget.onChanged?.call();
       unawaited(_refresh());
     } on Object catch (error) {
       if (!mounted || sequence != _buildSequence) return;
       setState(() {
+        _buildRunning = false;
         _logState = BuildLogState.failed;
-        _logLines.add('$error');
+        _appendLogLine('$error');
       });
       _scrollLogToBottom();
     }
   }
 
   Future<void> _showLastFailureLog(ProjectDetails details) async {
+    if (_buildRunning) return;
     String content;
     final path = _lastFailureLogPath;
     if (path != null) {
@@ -382,14 +375,19 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
         }
       }
     }
-    if (!mounted) return;
+    if (!mounted || _buildRunning) return;
+    final lines = content.split('\n').where((line) => line.isNotEmpty).toList();
+    final tail = lines.length > _maxLogLines
+        ? lines.sublist(lines.length - _maxLogLines)
+        : lines;
     setState(() {
+      _logVisible = true;
       _followLog = true;
       _logState = BuildLogState.failed;
       _logTitle = '上次失败日志';
       _logLines
         ..clear()
-        ..addAll(content.split('\n').where((line) => line.isNotEmpty));
+        ..addAll(tail);
     });
     _scrollLogToBottom();
   }
@@ -541,7 +539,7 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
         (a, b) => (b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0))
             .compareTo(a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0)),
       );
-    final running = _logState == BuildLogState.running;
+    final running = _buildRunning;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -574,10 +572,16 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
                 ),
               TextButton.icon(
                 key: const Key('directory-failure-log-button'),
-                onPressed: () => _showLastFailureLog(details),
+                onPressed: running ? null : () => _showLastFailureLog(details),
                 icon: const Icon(Icons.article_outlined, size: 16),
                 label: const Text('查看上次失败日志'),
               ),
+              if (running && !_logVisible)
+                TextButton.icon(
+                  onPressed: () => setState(() => _logVisible = true),
+                  icon: const Icon(Icons.terminal, size: 16),
+                  label: const Text('查看构建日志'),
+                ),
               IconButton(
                 tooltip: '刷新项目镜像',
                 onPressed: _loading ? null : _refresh,
@@ -617,7 +621,8 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
             ],
           ),
         ),
-        if (_logState != BuildLogState.closed) _buildLogPanel(context),
+        if (_logVisible && _logState != BuildLogState.closed)
+          _buildLogPanel(context),
       ],
     );
   }
@@ -752,8 +757,7 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
                 IconButton(
                   tooltip: '关闭日志',
                   icon: const Icon(Icons.close, size: 16),
-                  onPressed: () =>
-                      setState(() => _logState = BuildLogState.closed),
+                  onPressed: () => setState(() => _logVisible = false),
                 ),
               ],
             ),
@@ -793,6 +797,71 @@ class _DirectoryBuildImagesTabState extends State<DirectoryBuildImagesTab> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _BuildImageNameDialog extends StatefulWidget {
+  const _BuildImageNameDialog({
+    required this.project,
+    required this.initialName,
+  });
+
+  final String project;
+  final String initialName;
+
+  @override
+  State<_BuildImageNameDialog> createState() => _BuildImageNameDialogState();
+}
+
+class _BuildImageNameDialogState extends State<_BuildImageNameDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initialName,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('构建新版本'),
+      content: SizedBox(
+        width: 400,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '将生成镜像 ${widget.project}-<名称>:latest',
+              style: monoTextStyle(context),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: '镜像名称后缀',
+                hintText: '例如 go1',
+              ),
+              onSubmitted: (value) => Navigator.of(context).pop(value.trim()),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_controller.text.trim()),
+          child: const Text('开始构建'),
+        ),
+      ],
     );
   }
 }

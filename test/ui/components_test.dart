@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:ghost_container_manager/ui/colors.dart';
 import 'package:ghost_container_manager/ui/components.dart';
+import 'package:ghost_container_manager/ui/desktop_layout.dart';
 import 'package:ghost_container_manager/ui/text.dart';
 
 Widget _wrap(Widget child) {
@@ -167,6 +168,46 @@ void main() {
       await tester.tap(find.byKey(const Key('masked-copy')));
       await tester.pump();
       expect(clipboard, 'secret-token');
+    });
+
+    testWidgets('value 变化后自动重新打码且保持 Key(masked-toggle)', (tester) async {
+      await tester.pumpWidget(_wrap(const MaskedValue(value: 'secret-one')));
+      await tester.tap(find.byKey(const Key('masked-toggle')));
+      await tester.pump();
+      expect(find.text('secret-one'), findsOneWidget);
+
+      await tester.pumpWidget(_wrap(const MaskedValue(value: 'secret-two')));
+      await tester.pump();
+      expect(find.text('secret-two'), findsNothing);
+      expect(find.byKey(const Key('masked-toggle')), findsOneWidget);
+      expect(find.textContaining('⦿'), findsOneWidget);
+    });
+  });
+
+  group('DesktopLayout', () {
+    test('reset() 仍向原生 channel 写入空偏好映射以清空 UserDefaults', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('gcm/desktop_layout_reset_test');
+      final saved = <Map<Object?, Object?>>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'save') {
+          saved.add(Map<Object?, Object?>.from(call.arguments as Map));
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final layout = DesktopLayout(channel: channel);
+      addTearDown(layout.dispose);
+      layout.setStoppedExpanded(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(saved.last, {'stoppedExpanded': true});
+
+      layout.reset();
+      await Future<void>.delayed(Duration.zero);
+      expect(saved.last, isEmpty);
     });
   });
 

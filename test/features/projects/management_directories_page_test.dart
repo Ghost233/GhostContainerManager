@@ -344,6 +344,49 @@ void main() {
     expect(workspace.existsSync(), isTrue);
     expect(marker.readAsStringSync(), 'do-not-delete');
   });
+
+  testWidgets('onRegisterDirectory 返回规范路径时自动选中该路径', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final data = Directory.systemTemp.createTempSync('gcm-dir-canonical-');
+    addTearDown(() => data.deleteSync(recursive: true));
+    final realDir = Directory('${data.path}/real-app')..createSync();
+    final aliasLink = Link('${data.path}/alias-app')..createSync(realDir.path);
+    final registry = DirectoryRegistry(File('${data.path}/directory.json'));
+    final bridge = FakeContainerBridge();
+    final containers = ContainerService(bridge: bridge);
+    final service = ProjectService(
+      cli: BridgeProjectCli(bridge),
+      containerService: containers,
+      imageService: ImageService(bridge: bridge),
+      directoryRegistry: registry,
+    );
+    final layout = DesktopLayout();
+    addTearDown(layout.dispose);
+    addTearDown(containers.dispose);
+
+    late String canonical;
+    await tester.runAsync(() async {
+      canonical = await registry.canonicalPath(realDir.path);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ManagementDirectoriesPage(
+              service: service,
+              layout: layout,
+              selectDirectory: () async => aliasLink.path,
+              onRegisterDirectory: (path) => service.registerDirectory(path),
+            ),
+          ),
+        ),
+      );
+      await _waitForVisible(tester, find.text('尚无已登记的管理目录'));
+      await tester.tap(find.byKey(const Key('register-directory-button')));
+      await _waitForVisible(tester, find.byKey(Key('copy-value-$canonical')));
+    });
+    await tester.pumpAndSettle();
+    expect(find.byKey(Key('copy-value-$canonical')), findsOneWidget);
+  });
 }
 
 // Call inside runAsync so registry I/O and Flutter frames can both settle.

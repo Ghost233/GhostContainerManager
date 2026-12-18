@@ -261,7 +261,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
     _mcp.dispose();
     _kubernetesService.dispose();
     _auditLifecycle?.dispose();
-    _imageService.deletionAudit?.stopMaintenance();
+    _imageService.deletionAudit?.dispose();
     _menuBar.dispose();
     _layout.dispose();
     // 先断开 MacLauncher（取消在飞日志、关闭 SDK），再停容器服务。
@@ -290,13 +290,69 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
         listenable: _readiness,
         builder: (context, _) {
           final readiness = _readiness.readiness;
-          if (readiness == null) {
+          if (readiness == null && !_skipToSettings) {
+            final lastError = _readiness.lastError;
+            if (lastError != null && !_readiness.busy) {
+              final theme = Theme.of(context);
+              return Scaffold(
+                body: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 480),
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text('无法完成启动检查', style: theme.textTheme.titleLarge),
+                          const SizedBox(height: 12),
+                          SelectableText(
+                            '${lastError.message}'
+                            '${lastError.hint == null ? '' : '\n${lastError.hint}'}',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: theme.colorScheme.error,
+                            ),
+                          ),
+                          if (lastError.cause case final cause?) ...[
+                            const SizedBox(height: 6),
+                            SelectableText(
+                              '$cause',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: GcmColors.textSecondary(context),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 16),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              FilledButton(
+                                onPressed: () =>
+                                    unawaited(_readiness.refresh()),
+                                child: const Text('重试检查'),
+                              ),
+                              OutlinedButton(
+                                onPressed: () =>
+                                    setState(() => _skipToSettings = true),
+                                child: const Text('跳过并仅查看设置'),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }
             return const Scaffold(
               body: Center(child: CircularProgressIndicator()),
             );
           }
           final blocking =
               !_skipToSettings &&
+              readiness != null &&
               switch (readiness.level) {
                 ReadinessLevel.notInstalled => true,
                 _ => false,
@@ -333,6 +389,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
                 registry: _registryService,
                 layout: _layout,
                 refreshSignal: _refreshSignal,
+                resourceEvents: _resourceEvents,
                 initialIndex: kSidebarItems.indexOf(startPage),
               );
             },

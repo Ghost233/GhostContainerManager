@@ -15,11 +15,13 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart' hide ImageInfo;
 
 import '../../app/placeholders.dart';
+import '../../app/refresh_scope.dart';
 import '../../app/section_widgets.dart';
 import '../../services/errors.dart';
 import '../../services/image_deletion_audit.dart';
 import '../../services/image_models.dart';
 import '../../services/image_service.dart';
+import '../../services/resource_events.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/motion.dart';
@@ -45,12 +47,15 @@ class _ActivePull extends ChangeNotifier {
   bool inBackground = false;
   bool _disposed = false;
 
+  bool get isDisposed => _disposed;
+
   void update() {
     if (!_disposed) notifyListeners();
   }
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
     super.dispose();
   }
@@ -109,9 +114,11 @@ class ImagesPage extends StatefulWidget {
   State<ImagesPage> createState() => _ImagesPageState();
 }
 
-class _ImagesPageState extends State<ImagesPage> {
+class _ImagesPageState extends State<ImagesPage>
+    with AppRefreshSubscriber<ImagesPage> {
   List<ImageInfo> _images = const [];
   bool _loading = true;
+  bool _wasReady = false;
   Object? _error;
   GcmException? _protectionError;
   Map<ResourceKey, ResourceProtection> _protection = const {};
@@ -129,6 +136,23 @@ class _ImagesPageState extends State<ImagesPage> {
   bool get _ready => widget.controller.readiness?.ready ?? false;
 
   @override
+  Set<ResourceDomain> get refreshDomains => const {
+    ResourceDomain.images,
+    ResourceDomain.projects,
+  };
+
+  @override
+  void onAppRefresh(Set<ResourceDomain> domains) {
+    if (!_ready || _refreshing) return;
+    unawaited(_refresh());
+  }
+
+  void _disposePullDeferred(_ActivePull? target) {
+    if (target == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) => target.dispose());
+  }
+
+  @override
   void initState() {
     super.initState();
     widget.controller.addListener(_syncWithReadiness);
@@ -138,14 +162,19 @@ class _ImagesPageState extends State<ImagesPage> {
   @override
   void dispose() {
     _disposed = true;
-    _activePull?.dispose();
+    final active = _activePull;
+    _activePull = null;
+    _disposePullDeferred(active);
     widget.controller.removeListener(_syncWithReadiness);
     super.dispose();
   }
 
   /// 就绪状态变化时接/断数据（D8：未就绪是全局态）。
   void _syncWithReadiness() {
-    if (_ready && _loading && _error == null) {
+    final ready = _ready;
+    final becameReady = ready && !_wasReady;
+    _wasReady = ready;
+    if (becameReady || (ready && _loading && _error == null)) {
       unawaited(_refresh());
     }
     if (mounted) setState(() {});
@@ -197,10 +226,15 @@ class _ImagesPageState extends State<ImagesPage> {
   }
 
   _ActivePull _startPull(String reference, String? platform) {
-    _activePull?.dispose();
+    final previous = _activePull;
     final pullId = widget.service.newPullId();
     final state = _ActivePull(pullId: pullId, reference: reference);
-    if (mounted) setState(() => _activePull = state);
+    if (mounted) {
+      setState(() => _activePull = state);
+    } else {
+      _activePull = state;
+    }
+    _disposePullDeferred(previous);
     unawaited(
       widget.service
           .pull(
@@ -228,7 +262,7 @@ class _ImagesPageState extends State<ImagesPage> {
                 }
                 if (identical(_activePull, state) && state.inBackground) {
                   setState(() => _activePull = null);
-                  state.dispose();
+                  _disposePullDeferred(state);
                 } else {
                   setState(() {});
                 }
@@ -263,7 +297,7 @@ class _ImagesPageState extends State<ImagesPage> {
       if (active != null && active.done) {
         if (!active.cancelled && active.error == null) {
           setState(() => _activePull = null);
-          active.dispose();
+          _disposePullDeferred(active);
           await _refresh();
           return;
         }
@@ -274,7 +308,7 @@ class _ImagesPageState extends State<ImagesPage> {
     final active = _activePull;
     if (active != null && !active.inBackground) {
       setState(() => _activePull = null);
-      active.dispose();
+      _disposePullDeferred(active);
     }
     if (result == 'completed') await _refresh();
   }
@@ -526,6 +560,7 @@ class _ImagesPageState extends State<ImagesPage> {
           FilledButton(
             style: FilledButton.styleFrom(
               backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
             ),
             onPressed: () => Navigator.of(context).pop(true),
             child: const Text('删除'),
@@ -609,12 +644,12 @@ class _ImagesPageState extends State<ImagesPage> {
             onRetry: () {
               final ref = pull.reference;
               setState(() => _activePull = null);
-              pull.dispose();
+              _disposePullDeferred(pull);
               unawaited(_openPullDialog(initialReference: ref));
             },
             onDismiss: () {
               setState(() => _activePull = null);
-              pull.dispose();
+              _disposePullDeferred(pull);
             },
           ),
         if (_taskBanner case final banner?)
@@ -1294,7 +1329,9 @@ class _PullDialogState extends State<_PullDialog> {
 
   @override
   void dispose() {
-    _pull?.removeListener(_onPullChanged);
+    if (_pull case final pull? when !pull.isDisposed) {
+      pull.removeListener(_onPullChanged);
+    }
     _referenceController.dispose();
     _platformController.dispose();
     super.dispose();
@@ -1327,7 +1364,9 @@ class _PullDialogState extends State<_PullDialog> {
       reference,
       platform.isEmpty ? null : platform,
     );
-    _pull?.removeListener(_onPullChanged);
+    if (_pull case final previous? when !previous.isDisposed) {
+      previous.removeListener(_onPullChanged);
+    }
     _pull = pull;
     pull.addListener(_onPullChanged);
     if (pull.done) {
@@ -1356,66 +1395,69 @@ class _PullDialogState extends State<_PullDialog> {
     final pull = _pull;
     final pulling = pull != null && !pull.done;
     final progress = pull?.progress;
-    return AlertDialog(
-      title: const Text('拉取镜像'),
-      content: SizedBox(
-        width: 480,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (!pulling) ...[
-              TextField(
-                controller: _referenceController,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: '镜像引用',
-                  hintText: 'name:tag（如 alpine:3.19，缺省 :latest）',
-                  border: OutlineInputBorder(),
+    return PopScope(
+      canPop: !pulling,
+      child: AlertDialog(
+        title: const Text('拉取镜像'),
+        content: SizedBox(
+          width: 480,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (!pulling) ...[
+                TextField(
+                  controller: _referenceController,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    labelText: '镜像引用',
+                    hintText: 'name:tag（如 alpine:3.19，缺省 :latest）',
+                    border: OutlineInputBorder(),
+                  ),
+                  onSubmitted: (_) => _start(),
                 ),
-                onSubmitted: (_) => _start(),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _platformController,
-                decoration: const InputDecoration(
-                  labelText: '平台（可选）',
-                  hintText: 'linux/arm64，缺省为本机架构',
-                  border: OutlineInputBorder(),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _platformController,
+                  decoration: const InputDecoration(
+                    labelText: '平台（可选）',
+                    hintText: 'linux/arm64，缺省为本机架构',
+                    border: OutlineInputBorder(),
+                  ),
                 ),
-              ),
-            ] else ...[
-              LinearProgressIndicator(value: progress?.fraction),
-              const SizedBox(height: 8),
-              Text(
-                _formatPullProgress(progress),
-                style: theme.textTheme.bodySmall,
-              ),
+              ] else ...[
+                LinearProgressIndicator(value: progress?.fraction),
+                const SizedBox(height: 8),
+                Text(
+                  _formatPullProgress(progress),
+                  style: theme.textTheme.bodySmall,
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _error!,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.error,
+                  ),
+                ),
+              ],
             ],
-            if (_error != null) ...[
-              const SizedBox(height: 12),
-              Text(
-                _error!,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.error,
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
-      actions: [
-        if (pulling) ...[
-          TextButton(onPressed: _moveToBackground, child: const Text('后台运行')),
-          TextButton(onPressed: _cancel, child: const Text('取消拉取')),
-        ] else ...[
-          TextButton(
-            onPressed: () => Navigator.of(context).pop('cancelled'),
-            child: const Text('取消'),
           ),
-          FilledButton(onPressed: _start, child: const Text('拉取')),
+        ),
+        actions: [
+          if (pulling) ...[
+            TextButton(onPressed: _moveToBackground, child: const Text('后台运行')),
+            TextButton(onPressed: _cancel, child: const Text('取消拉取')),
+          ] else ...[
+            TextButton(
+              onPressed: () => Navigator.of(context).pop('cancelled'),
+              child: const Text('取消'),
+            ),
+            FilledButton(onPressed: _start, child: const Text('拉取')),
+          ],
         ],
-      ],
+      ),
     );
   }
 }
