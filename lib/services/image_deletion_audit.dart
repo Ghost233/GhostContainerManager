@@ -176,39 +176,46 @@ class ImageDeletionAudit {
       }
       return _withDatabase((db) {
         db.execute('BEGIN');
-        final total =
-            db
-                    .select(
-                      'SELECT COUNT(*) AS total FROM image_deletion_audit$where',
-                      params,
-                    )
-                    .single['total']
-                as int;
-        final entries = db
-            .select(
-              'SELECT * FROM image_deletion_audit$where '
-              'ORDER BY time_us DESC, id DESC LIMIT ? OFFSET ?',
-              [...params, limit, offset],
-            )
-            .map(
-              (row) => <String, Object?>{
-                'time': DateTime.fromMicrosecondsSinceEpoch(
-                  row['time_us'] as int,
-                  isUtc: true,
-                ).toIso8601String(),
-                'source': row['source'],
-                'project': row['project'],
-                'reference': row['reference'],
-                'imageId': row['image_id'],
-                'reason': row['reason'],
-                'result': row['result'],
-                if (includeEngineId && row.keys.contains('engine_id'))
-                  'engineId': row['engine_id'],
-              },
-            )
-            .toList(growable: false);
-        db.execute('COMMIT');
-        return (entries: entries, total: total);
+        try {
+          final total =
+              db
+                      .select(
+                        'SELECT COUNT(*) AS total FROM image_deletion_audit$where',
+                        params,
+                      )
+                      .single['total']
+                  as int;
+          final entries = db
+              .select(
+                'SELECT * FROM image_deletion_audit$where '
+                'ORDER BY time_us DESC, id DESC LIMIT ? OFFSET ?',
+                [...params, limit, offset],
+              )
+              .map(
+                (row) => <String, Object?>{
+                  'time': DateTime.fromMicrosecondsSinceEpoch(
+                    row['time_us'] as int,
+                    isUtc: true,
+                  ).toIso8601String(),
+                  'source': row['source'],
+                  'project': row['project'],
+                  'reference': row['reference'],
+                  'imageId': row['image_id'],
+                  'reason': row['reason'],
+                  'result': row['result'],
+                  if (includeEngineId && row.keys.contains('engine_id'))
+                    'engineId': row['engine_id'],
+                },
+              )
+              .toList(growable: false);
+          db.execute('COMMIT');
+          return (entries: entries, total: total);
+        } on Object {
+          try {
+            db.execute('ROLLBACK');
+          } on Object catch (_) {}
+          rethrow;
+        }
       }, readOnly: true);
     } catch (error, stack) {
       _log('read', error, stack);
@@ -224,18 +231,25 @@ class ImageDeletionAudit {
       // Taking the write lock before reading the marker prevents a second
       // app instance or a restart from repeating that day's cleanup.
       db.execute('BEGIN IMMEDIATE');
-      db.execute(
-        'INSERT INTO image_deletion_audit_maintenance (id, day) VALUES (1, ?) '
-        'ON CONFLICT(id) DO UPDATE SET day = excluded.day WHERE day < excluded.day',
-        [day],
-      );
-      if (db.updatedRows != 0) {
+      try {
         db.execute(
-          'DELETE FROM image_deletion_audit WHERE time_us < ? AND result != ?',
-          [cutoff.microsecondsSinceEpoch, ImageDeletionResult.pending.name],
+          'INSERT INTO image_deletion_audit_maintenance (id, day) VALUES (1, ?) '
+          'ON CONFLICT(id) DO UPDATE SET day = excluded.day WHERE day < excluded.day',
+          [day],
         );
+        if (db.updatedRows != 0) {
+          db.execute(
+            'DELETE FROM image_deletion_audit WHERE time_us < ? AND result != ?',
+            [cutoff.microsecondsSinceEpoch, ImageDeletionResult.pending.name],
+          );
+        }
+        db.execute('COMMIT');
+      } on Object {
+        try {
+          db.execute('ROLLBACK');
+        } on Object catch (_) {}
+        rethrow;
       }
-      db.execute('COMMIT');
     });
   }
 
@@ -253,10 +267,10 @@ class ImageDeletionAudit {
         mode: readOnly ? OpenMode.readOnly : OpenMode.readWriteCreate,
       );
       try {
+        db.execute('PRAGMA busy_timeout = 5000');
         if (!readOnly) {
           db.execute('PRAGMA journal_mode = WAL');
         }
-        db.execute('PRAGMA busy_timeout = 5000');
         if (!readOnly && !_schemaInitialized) {
           _initializeSchema(db);
           _schemaInitialized = true;
@@ -296,7 +310,9 @@ class ImageDeletionAudit {
         }
         db.execute('COMMIT');
       } on Object {
-        db.execute('ROLLBACK');
+        try {
+          db.execute('ROLLBACK');
+        } on Object catch (_) {}
         rethrow;
       }
     }

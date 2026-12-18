@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:yaml/yaml.dart';
 
 import 'errors.dart';
@@ -17,6 +17,9 @@ class LocalKubernetes {
 
   static const _timeout = Duration(seconds: 12);
   static const _sessionTtl = Duration(seconds: 15);
+  static const _defaultMaxJsonBytes = 16 * 1024 * 1024;
+  static const _defaultMaxLogBytes = 2 * 1024 * 1024;
+  static const _maxErrorBodyBytes = 64 * 1024;
   static const _retryDelays = [
     Duration(milliseconds: 150),
     Duration(milliseconds: 400),
@@ -30,7 +33,7 @@ class LocalKubernetes {
 
   static final Map<String, _CachedSession> _cache = {};
 
-  @visibleForTesting
+  /// Visible for testing only.
   static void clearCache() => closeCachedSessions();
 
   static void closeCachedSessions() {
@@ -42,8 +45,8 @@ class LocalKubernetes {
   }
 
   Future<KubernetesReadSession> open() async {
-    final resolved = await _loadKubeconfig(kubeconfigPath);
     try {
+      final resolved = await _loadKubeconfig(kubeconfigPath);
       final now = DateTime.now();
       final cached = _cache[resolved.cacheKey];
       if (cached != null &&
@@ -53,9 +56,7 @@ class LocalKubernetes {
         return _LocalSession(cached);
       }
       if (cached != null) {
-        cached.invalidated = true;
-        cached.disposeIfIdle();
-        _cache.remove(resolved.cacheKey);
+        cached.invalidate();
       }
 
       final config = resolved.config;
@@ -169,6 +170,11 @@ class LocalKubernetes {
           bearerToken: bearerToken,
           expiresAt: DateTime.now().add(_sessionTtl),
         );
+        final previous = _cache[resolved.cacheKey];
+        if (previous != null && !identical(previous, entry)) {
+          previous.invalidated = true;
+          previous.disposeIfIdle();
+        }
         _cache[resolved.cacheKey] = entry;
         return _LocalSession(entry);
       } catch (_) {
@@ -202,7 +208,10 @@ class LocalKubernetes {
     for (final path in paths) {
       final file = File(path);
       final stat = await file.stat();
-      if (stat.type == FileSystemEntityType.notFound) continue;
+      if (stat.type == FileSystemEntityType.notFound ||
+          stat.type == FileSystemEntityType.directory) {
+        continue;
+      }
       existing.add(file);
       fingerprintParts.add(
         '$path:${stat.modified.microsecondsSinceEpoch}:${stat.size}',
@@ -266,6 +275,68 @@ class LocalKubernetes {
       }
     }
 
+    if (currentContext != null && currentContext.isNotEmpty) {
+      final activeContext = contexts[currentContext];
+      final clusterName = activeContext?['cluster'];
+      final userName = activeContext?['user'];
+      final activeCluster = clusterName is String
+          ? clusters[clusterName]
+          : null;
+      final activeUser = userName is String ? users[userName] : null;
+      final clusterDir = clusterName is String
+          ? clusterDirs[clusterName]
+          : null;
+      final userDir = userName is String ? userDirs[userName] : null;
+
+      Future<void> addAssetFingerprint(
+        Map<String, dynamic>? section,
+        String dataKey,
+        String fileKey,
+        String? baseDir,
+      ) async {
+        if (section == null) return;
+        final inline = section[dataKey];
+        if (inline is String && inline.trim().isNotEmpty) return;
+        final filePath = section[fileKey];
+        if (filePath is! String || filePath.isEmpty) return;
+        final resolved = _resolvePath(filePath, baseDir);
+        final stat = await File(resolved).stat();
+        final kind = switch (stat.type) {
+          FileSystemEntityType.file => 'file',
+          FileSystemEntityType.directory => 'dir',
+          FileSystemEntityType.link => 'link',
+          FileSystemEntityType.unixDomainSock => 'sock',
+          FileSystemEntityType.pipe => 'pipe',
+          FileSystemEntityType.notFound => 'missing',
+          _ => 'other',
+        };
+        fingerprintParts.add(
+          '$fileKey=$resolved:$kind:'
+          '${stat.modified.microsecondsSinceEpoch}:${stat.size}',
+        );
+      }
+
+      await addAssetFingerprint(
+        activeCluster,
+        'certificate-authority-data',
+        'certificate-authority',
+        clusterDir,
+      );
+      await addAssetFingerprint(
+        activeUser,
+        'client-certificate-data',
+        'client-certificate',
+        userDir,
+      );
+      await addAssetFingerprint(
+        activeUser,
+        'client-key-data',
+        'client-key',
+        userDir,
+      );
+      await addAssetFingerprint(activeUser, 'token', 'tokenFile', userDir);
+    }
+
     final merged = <String, dynamic>{
       'current-context': currentContext,
       'contexts': [
@@ -279,7 +350,7 @@ class LocalKubernetes {
       ],
     };
     return _ResolvedKubeconfig(
-      cacheKey: explicitPath ?? paths.join(':'),
+      cacheKey: paths.join(':'),
       fingerprint: fingerprintParts.join('|'),
       config: merged,
       clusterDirs: clusterDirs,
@@ -294,6 +365,7 @@ class LocalKubernetes {
           .split(':')
           .map((p) => p.trim())
           .where((p) => p.isNotEmpty)
+          .map((p) => _resolvePath(p, null))
           .toList();
     }
     final home = Platform.environment['HOME'];
@@ -341,7 +413,9 @@ class LocalKubernetes {
   }) async {
     final data = entry[dataKey];
     if (data is String && data.isNotEmpty) {
-      return base64Decode(data);
+      final normalized = data.replaceAll(RegExp(r'\s+'), '');
+      if (normalized.isEmpty) throw const FormatException();
+      return base64Decode(normalized);
     }
     final filePath = entry[fileKey];
     if (filePath is String && filePath.isNotEmpty) {
@@ -453,6 +527,7 @@ class LocalKubernetes {
     String method, {
     Map<String, dynamic>? body,
     bool plainText = false,
+    int? maxBytes,
     String? patchType,
     String? bearerToken,
     void Function()? onTransientFailure,
@@ -501,7 +576,11 @@ class LocalKubernetes {
                   response.statusCode == HttpStatus.accepted) &&
               (body == null || response.statusCode != HttpStatus.created)) {
             final status = response.statusCode;
-            final errorBody = await utf8.decoder.bind(response).take(16).join();
+            final errorBody = await _readBoundedBody(
+              response,
+              _maxErrorBodyBytes,
+              allowMalformed: true,
+            );
             if (method == 'GET' &&
                 (status == 502 || status == 503 || status == 504) &&
                 attempt + 1 < maxAttempts) {
@@ -514,7 +593,8 @@ class LocalKubernetes {
               409 => GcmErrorCode.conflict,
               _ => GcmErrorCode.runtimeUnavailable,
             };
-            if (code == GcmErrorCode.runtimeUnavailable) {
+            if (code == GcmErrorCode.runtimeUnavailable ||
+                code == GcmErrorCode.permissionDenied) {
               onTransientFailure?.call();
             }
             final action = switch (method) {
@@ -537,11 +617,13 @@ class LocalKubernetes {
               hint: hint,
             );
           }
-          return await (plainText
-                  ? const Utf8Decoder(allowMalformed: true)
-                  : utf8.decoder)
-              .bind(response)
-              .join();
+          return await _readBoundedBody(
+            response,
+            maxBytes ??
+                (plainText ? _defaultMaxLogBytes : _defaultMaxJsonBytes),
+            allowMalformed: plainText,
+            failOnOverflow: !plainText,
+          );
         })().timeout(_timeout);
       } on _RetryableHttpStatus {
         await Future<void>.delayed(_retryDelays[attempt]);
@@ -580,6 +662,35 @@ class LocalKubernetes {
       GcmErrorCode.runtimeUnavailable,
       '无法连接已核实的本机 Kubernetes API。',
     );
+  }
+
+  static Future<String> _readBoundedBody(
+    Stream<List<int>> stream,
+    int maxBytes, {
+    required bool allowMalformed,
+    bool failOnOverflow = false,
+  }) async {
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in stream) {
+      final remaining = maxBytes - builder.length;
+      if (chunk.length > remaining) {
+        if (failOnOverflow) {
+          throw const GcmException(
+            GcmErrorCode.runtimeUnavailable,
+            '本机 Kubernetes API 响应体超过大小限制。',
+          );
+        }
+        if (remaining > 0) {
+          builder.add(chunk.sublist(0, remaining));
+        }
+        break;
+      }
+      builder.add(chunk);
+    }
+    return (allowMalformed
+            ? const Utf8Decoder(allowMalformed: true)
+            : utf8.decoder)
+        .convert(builder.takeBytes());
   }
 
   static Map<String, dynamic> _jsonObject(String source) {
@@ -635,7 +746,9 @@ class _CachedSession {
 
   void invalidate() {
     invalidated = true;
-    LocalKubernetes._cache.remove(cacheKey);
+    if (identical(LocalKubernetes._cache[cacheKey], this)) {
+      LocalKubernetes._cache.remove(cacheKey);
+    }
     disposeIfIdle();
   }
 
@@ -650,7 +763,8 @@ class _CachedSession {
 }
 
 /// Constructs the constrained native request without performing any I/O.
-@visibleForTesting
+///
+/// Visible for testing only.
 Map<String, dynamic> kubernetesReleaseDeleteOptions(
   String path,
   String uid,
@@ -709,6 +823,7 @@ class _LocalSession
     path,
     'GET',
     plainText: true,
+    maxBytes: LocalKubernetes._defaultMaxLogBytes,
     bearerToken: _entry.bearerToken,
     onTransientFailure: _entry.invalidate,
   );
