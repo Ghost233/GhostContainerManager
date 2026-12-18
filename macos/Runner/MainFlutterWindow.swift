@@ -4,7 +4,7 @@ import FlutterMacOS
 class MainFlutterWindow: NSWindow {
   private var menuBarController: RunnerMenuBarController?
   private var layoutChannel: FlutterMethodChannel?
-  private var observers: [NSObjectProtocol] = []
+  private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
   private var appearanceObservation: NSKeyValueObservation?
 
   var isMenuBarVisible: Bool { menuBarController?.hasVisibleStatusItem == true }
@@ -48,7 +48,7 @@ class MainFlutterWindow: NSWindow {
   deinit {
     appearanceObservation?.invalidate()
     for observer in observers {
-      NotificationCenter.default.removeObserver(observer)
+      observer.center.removeObserver(observer.token)
     }
   }
 
@@ -75,57 +75,66 @@ class MainFlutterWindow: NSWindow {
       }
     }
 
-    let center = NotificationCenter.default
-    let workspaceCenter = NSWorkspace.shared.notificationCenter
-    let pushUpdate: () -> Void = { [weak self] in
-      guard let self else { return }
-      self.layoutChannel?.invokeMethod("accentChanged", arguments: self.accentValue())
-      self.layoutChannel?.invokeMethod("appearanceChanged", arguments: self.appearancePayload())
-    }
-
-    observers.append(
-      center.addObserver(forName: NSColor.systemColorsDidChangeNotification, object: nil, queue: .main) { _ in
-        pushUpdate()
-      }
-    )
-    observers.append(
-      workspaceCenter.addObserver(
-        forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
-        object: nil,
-        queue: .main
-      ) { _ in
-        pushUpdate()
-      }
-    )
+    addNotificationObserver(NSColor.systemColorsDidChangeNotification) { $0.pushUpdate() }
+    addNotificationObserver(
+      NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+      center: NSWorkspace.shared.notificationCenter
+    ) { $0.pushUpdate() }
     for name in [
       NSWindow.didBecomeKeyNotification,
       NSWindow.didResignKeyNotification,
       NSWindow.didMiniaturizeNotification,
       NSWindow.didDeminiaturizeNotification,
-      NSWindow.willCloseNotification,
     ] {
-      observers.append(
-        center.addObserver(forName: name, object: self, queue: .main) { _ in
-          pushUpdate()
-        }
-      )
+      addNotificationObserver(name, object: self) { $0.pushUpdate() }
     }
-    appearanceObservation = observe(\.effectiveAppearance, options: [.new]) { _, _ in
+    // NSWindow.willCloseNotification runs synchronously while isVisible is still true.
+    addNotificationObserver(NSWindow.willCloseNotification, object: self) {
+      $0.pushUpdate(visible: false, key: false)
+    }
+    addNotificationObserver(NSApplication.didHideNotification, object: NSApp) {
+      $0.pushUpdate(visible: false, key: false)
+    }
+    addNotificationObserver(NSApplication.didUnhideNotification, object: NSApp) {
+      $0.pushUpdate()
+    }
+    appearanceObservation = observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
       DispatchQueue.main.async {
-        pushUpdate()
+        self?.pushUpdate()
       }
     }
   }
 
-  private func appearancePayload() -> [String: Any] {
+  private func addNotificationObserver(
+    _ name: Notification.Name,
+    center: NotificationCenter = .default,
+    object: Any? = nil,
+    handler: @escaping (MainFlutterWindow) -> Void
+  ) {
+    let token = center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+      guard let self else { return }
+      handler(self)
+    }
+    observers.append((center: center, token: token))
+  }
+
+  private func pushUpdate(visible: Bool? = nil, key: Bool? = nil) {
+    layoutChannel?.invokeMethod("accentChanged", arguments: accentValue())
+    layoutChannel?.invokeMethod(
+      "appearanceChanged",
+      arguments: appearancePayload(visible: visible, key: key)
+    )
+  }
+
+  private func appearancePayload(visible: Bool? = nil, key: Bool? = nil) -> [String: Any] {
     let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
     return [
       "accent": accentValue(),
       "appearance": isDark ? "dark" : "light",
       "highContrast": NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
       "reduceTransparency": NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
-      "windowKey": isKeyWindow,
-      "windowVisible": isVisible && !isMiniaturized,
+      "windowKey": key ?? isKeyWindow,
+      "windowVisible": visible ?? (isVisible && !isMiniaturized && NSApp?.isHidden != true),
     ]
   }
 

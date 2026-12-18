@@ -165,14 +165,31 @@ class HttpChannel extends Channel {
     }
     if (mime == 'text/event-stream') {
       // Notifications (for example progress) have no request ID.
-      for (final line in const LineSplitter().convert(body)) {
-        if (!line.startsWith('data:')) continue;
-        final event = _decodeObject(line.substring(5));
+      // SSE events are delimited by blank lines; ignore empty priming `data:`.
+      final dataLines = <String>[];
+      Map<String, dynamic>? flushEvent() {
+        if (dataLines.isEmpty) return null;
+        final payload = dataLines.join('\n');
+        dataLines.clear();
+        if (payload.trim().isEmpty) return null;
+        final event = _decodeObject(payload);
         if (event.containsKey('id') && event['id'] == message['id']) {
           return event;
         }
+        return null;
       }
-      return null;
+
+      for (final line in const LineSplitter().convert(body)) {
+        if (line.isEmpty) {
+          final matched = flushEvent();
+          if (matched != null) return matched;
+        } else if (line.startsWith('data:')) {
+          var value = line.substring(5);
+          if (value.startsWith(' ')) value = value.substring(1);
+          dataLines.add(value);
+        }
+      }
+      return flushEvent();
     }
     return body.trim().isEmpty ? null : _decodeObject(body);
   }
@@ -224,7 +241,31 @@ class StdioChannel extends Channel {
         .transform(const LineSplitter())
         .listen((line) {
           if (line.trim().isEmpty) return;
-          final decoded = jsonDecode(line) as Map<String, dynamic>;
+          final Map<String, dynamic> decoded;
+          try {
+            final parsed = jsonDecode(line);
+            if (parsed is! Map<String, dynamic>) {
+              throw const FormatException('Expected a JSON object');
+            }
+            decoded = parsed;
+          } on Object catch (error) {
+            if (_rawPending.isEmpty) {
+              stderr.writeln('stdio proxy emitted invalid JSON: $error');
+            } else {
+              final pending = _rawPending.values.toList();
+              _rawPending.clear();
+              for (final completer in pending) {
+                if (!completer.isCompleted) {
+                  completer.completeError(
+                    McpProtocolException(
+                      'Invalid JSON from stdio proxy: $error',
+                    ),
+                  );
+                }
+              }
+            }
+            return;
+          }
           final id = decoded['id'];
           final completer = id is int ? _rawPending.remove(id) : null;
           completer?.complete(decoded);
@@ -232,7 +273,9 @@ class StdioChannel extends Channel {
     unawaited(process.stderr.drain<void>());
     unawaited(
       process.exitCode.then((code) {
-        for (final completer in _rawPending.values) {
+        final pending = _rawPending.values.toList();
+        _rawPending.clear();
+        for (final completer in pending) {
           if (!completer.isCompleted) {
             completer.completeError(StateError('stdio proxy exited ($code)'));
           }
@@ -255,24 +298,48 @@ class StdioChannel extends Channel {
       process.stdin.writeln(jsonEncode(message));
       await process.stdin.flush();
     });
-    await _writeChain;
+    try {
+      await _writeChain;
+    } on Object {
+      if (id is int) _rawPending.remove(id);
+      rethrow;
+    }
     if (completer == null) return null; // notification
     return completer.future.timeout(
       const Duration(seconds: 30),
-      onTimeout: () => throw TimeoutException('stdio response timeout'),
+      onTimeout: () {
+        _rawPending.remove(id);
+        throw TimeoutException('stdio response timeout');
+      },
     );
   }
 
   Future<void> close() async {
     final process = _process;
     _process = null;
-    await _lines?.cancel();
     if (process != null) {
-      process.kill();
-      await process.exitCode.timeout(
-        const Duration(seconds: 5),
-        onTimeout: () => -1,
-      );
+      try {
+        await _writeChain.timeout(const Duration(seconds: 2));
+      } on Object {
+        // Ignore prior write failures while closing stdin.
+      }
+      try {
+        await process.stdin.close().timeout(const Duration(seconds: 2));
+      } on Object {
+        // Proceed to wait/kill if stdin cannot be closed cleanly.
+      }
+      final exited = await process.exitCode
+          .then((_) => true)
+          .timeout(const Duration(seconds: 3), onTimeout: () => false);
+      if (!exited) {
+        process.kill();
+        await process.exitCode.timeout(
+          const Duration(seconds: 2),
+          onTimeout: () => -1,
+        );
+      }
     }
+    await _lines?.cancel();
+    _lines = null;
   }
 }

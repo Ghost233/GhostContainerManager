@@ -198,6 +198,17 @@ ${APP_NAME} ${VERSION}
 将 ${APP_NAME}.app 拖入本窗口中的 Applications 文件夹
 （或拖入访达中的「应用程序」），即完成安装。
 
+升级注意
+--------
+- 若本机正在运行旧版 GCM（含常驻菜单栏），请先通过 ⌘Q 或菜单栏
+  退出旧版，再打开新版本（单实例锁会唤醒旧进程并退出新进程）。
+- 从 v1.1.9 或更早版本升级前，建议先备份以下文件（新版本首次写入后
+  旧版将无法读取）：
+    ~/Library/Application Support/com.ghost233.ghostcontainermanager/directory-registry.json
+    ~/Library/Application Support/com.ghost233.ghostcontainermanager/image-deletion-audit.sqlite3
+- v1.1.9 遗留目录若显示「身份未核实」，可在「管理目录」点击
+  「移除登记」后重新登记。
+
 首次打开
 --------
 本应用未使用 Apple 开发者证书签名，也未经过公证。

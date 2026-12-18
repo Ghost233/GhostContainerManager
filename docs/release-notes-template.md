@@ -4,39 +4,41 @@
 
 ## 更新内容
 
-### 稳定性、安全与本机 Kubernetes
+本版本围绕 `v1.2.1` 发布后审计结果进行稳定性、安全与生命周期加固：
 
-- MCP HTTP 服务默认拒绝携带任意 `Origin` 头的请求，返回 `403`。
-- 修复 A3 回收边界与普通容器 `docker stop` 边界，无 rollout URL 标签的普通容器不再按发布实例处理。
-- 修复多处死锁与性能问题，并引入 `ResourceChangeBus` 同步跨页面资源状态。
-- 本机 Kubernetes 支持所有已核实身份的回环集群（`127.0.0.1`、`localhost`、`::1`），不再局限于 OrbStack，同时支持多文件 `KUBECONFIG` 与 Bearer token。
+### 稳定性与安全加固
 
-### MCP 能力扩展
+- 修复 Docker 轮询退化为 `0ms` 的忙轮询问题。
+- 加固 `container_create` 参数注入防护。
+- 修复 SQLite 事务失败后的 `ROLLBACK` 回滚处理。
+- 启动首检报错现支持直接重试，避免卡在初始失败状态。
+- 补齐普通 `local` 卷删除支持，并完善多项 `prune` 保护，避免受保护或保留资源被误清理。
+- 补齐 GUI 启动环境 `PATH` 中的 `~/.orbstack/bin` 与 `Docker.app` 路径，并修复 `buildx prune` 输出解析。
 
-- 新增只读入口 `gcm_query`，服务端强制校验 `readOnlyHint == true`；既有 `gcm_call` 保持兼容。
-- 业务工具增至 124 个，覆盖 Docker、Compose、System、Directory 与 Kubernetes 共 9 个域。
-- 读取 Kubernetes `Secret` 时默认脱敏，隐藏 `data` 与 `stringData` 明文（需显式开启才返回）。
-- 补全 `system_df` 分项统计，以及 `container_create` 的端口映射与挂载 schema。
-- 正式发布包内嵌独立 `gcm-mcp-proxy` 二进制（`Contents/MacOS/gcm-mcp-proxy`，arm64），供 stdio 客户端直接调用。
+### Kubernetes 与资源回收
 
-### 桌面界面与功能
+- 补齐 Kubernetes 8 种新增资源的登记跟踪，修复失联命名空间清理损坏问题。
+- 支持在桌面 UI 中直接批准 Kubernetes 工作区释放候选。
 
-- 将 `ProjectsPage` 收口至「管理目录」，支持目录登记与仅删除元数据的移除登记。
-- 拆分清理预览弹窗，新增跨目录 A 级批量回收；C 级持久卷仍需逐卷确认。
-- 补齐容器、镜像、卷、网络、Compose 与 Kubernetes 的详情标签页及写操作。
-- 新增 `Cmd+K` 快速跳转面板，增强「运行时」与「设置」页面，并调整贴近 OrbStack 的界面细节。
+### MCP 服务与代理
 
-### 工程与文档
+- 加固 MCP HTTP 异常处理与后端鉴权校验。
+- `gcm_query` 拒绝 `kubernetes_resource_get(includeSecretData: true)` 读取明文 `Secret`，读取明文须改用 `gcm_call`。
+- `gcm-mcp-proxy` 在遇到 `404` 会话失效或应用重启时自动恢复会话。
 
-- 新增 CI 门禁与发布前测试门禁，检查格式、静态分析、完整测试（含 `verify_flutter_test_result.py` 校验）、Shell 语法与发布脚本测试。
-- 更新 macOS 26 Gatekeeper 首次打开说明，替换已失效的右键打开步骤。
-- 同步文档并新增 MCP 目录一致性测试，保证文档与注册表一致。
-- 统一命令参数解析（argv）实现，消除多处重复解析逻辑。
+### 桌面界面与 macOS 集成
+
+- 修复跨页面刷新同步与 `Cmd+R` 刷新问题。
+- 修复关闭主窗口后轮询未停止的问题，并同步处理应用隐藏/显示状态与通知观察者释放。
+- 恢复经由 `MacLauncherBridge` 或单实例锁唤醒主窗口时的可靠前台激活。
+- 应用通过 `⌘Q` 退出时按 `pid` 校验并清理 `mcp-endpoint.json`，防止残留过期端点文件。
+- 修复多项 UI 生命周期问题。
 
 ## 安装与升级
 
 - **全新安装**：下载 `GhostContainerManager-{{VERSION}}.dmg`，打开后将 `Ghost Container Manager.app` 拖入 `Applications`。
-- **从旧版升级**：退出正在运行的旧版应用，按上述步骤将新版拖入 `Applications` 覆盖原应用。如计划回退到不支持当前 Kubernetes 登记格式的旧版，升级前请先备份本地登记数据。
+- **从旧版升级**：若本机正在运行旧版 GCM（含常驻菜单栏），请先通过 `⌘Q` 或菜单栏退出旧版，再将新版拖入 `Applications` 覆盖原应用并打开（单实例锁会唤醒旧进程并退出新进程）。
+- **从 `v1.1.9` 或更早版本升级**：升级前建议先备份 `~/Library/Application Support/com.ghost233.ghostcontainermanager/directory-registry.json` 与 `image-deletion-audit.sqlite3`（新版本首次写入后旧版将无法读取）。`v1.1.9` 遗留目录若显示「身份未核实」，可在「管理目录」点击「移除登记」后重新登记。
 
 运行环境要求 macOS 26 或更新版本（Apple Silicon），以及已安装的 Docker 兼容端点。
 
