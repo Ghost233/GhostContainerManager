@@ -190,7 +190,7 @@ void main() {
       expect(changes, 3);
 
       await service.deleteNetwork('app-net');
-      expect(bridge.deletedNetworks, ['app-net']);
+      expect(bridge.deletedNetworks, [created.nativeId]);
       expect(changes, 4);
 
       await service.createNetwork(name: 'temp-net');
@@ -313,6 +313,58 @@ void main() {
       );
       final okPrune = await guarded.pruneNetworks();
       expect(okPrune.deletedNetworks, ['user-net']);
+    });
+
+    test('deleteNetwork passes resolved nativeId for names and short IDs, falling back to validId when absent', () async {
+      final namedId = 'a1b2c3d4e5f6${'0' * 52}';
+      final shortId = 'deadbeef1234${'0' * 52}';
+      final bridge = FakeContainerBridge()
+        ..networkListResult = BridgeCommandResult(
+          exitCode: 0,
+          stdout:
+              '[{"Name":"named-net","Id":"$namedId","Scope":"local","Driver":"bridge","Labels":{},"IPAM":{"Config":[]}},'
+              '{"Name":"short-net","Id":"$shortId","Scope":"local","Driver":"bridge","Labels":{},"IPAM":{"Config":[]}},'
+              '{"Name":"null-id-net","Scope":"local","Driver":"bridge","Labels":{},"IPAM":{"Config":[]}},'
+              '{"Name":"empty-id-net","Id":"","Scope":"local","Driver":"bridge","Labels":{},"IPAM":{"Config":[]}}]',
+          stderr: '',
+        );
+      final service = NetworkService(
+        bridge: bridge,
+        containerService: ContainerService(bridge: bridge),
+      );
+
+      await service.deleteNetwork('named-net');
+      await service.deleteNetwork(shortId.substring(0, 12));
+      await service.deleteNetwork('null-id-net');
+      await service.deleteNetwork('empty-id-net');
+
+      expect(bridge.deletedNetworks, [
+        namedId,
+        shortId,
+        'null-id-net',
+        'empty-id-net',
+      ]);
+
+      // Error message retains caller-supplied validId when delete returns not found.
+      bridge.networkListResult = BridgeCommandResult(
+        exitCode: 0,
+        stdout:
+            '[{"Name":"gone-net","Id":"$namedId","Scope":"local","Driver":"bridge","Labels":{},"IPAM":{"Config":[]}}]',
+        stderr: '',
+      );
+      bridge.networkDeleteFailures[namedId] = 'Error: network not found';
+      await expectLater(
+        service.deleteNetwork('gone-net'),
+        throwsA(
+          isA<GcmException>()
+              .having((e) => e.code, 'code', GcmErrorCode.notFound)
+              .having(
+                (e) => e.message,
+                'message',
+                'Network "gone-net" was not found.',
+              ),
+        ),
+      );
     });
   });
 }

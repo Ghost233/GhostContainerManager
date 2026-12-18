@@ -118,9 +118,15 @@ extension ProjectDirectoryRegistration on ProjectService {
 
   /// Removes [path]'s metadata registration from [directoryRegistry].
   /// Never deletes files on disk or Docker/Kubernetes objects.
-  Future<bool> unregisterDirectory(String path) async {
+  Future<bool> unregisterDirectory(
+    String path, {
+    bool forceUnverifiedLegacy = false,
+  }) async {
     try {
-      final removed = await directoryRegistry.unregisterDirectory(path);
+      final removed = await directoryRegistry.unregisterDirectory(
+        path,
+        forceUnverifiedLegacy: forceUnverifiedLegacy,
+      );
       if (removed) _onChanged?.call();
       return removed;
     } on ArgumentError catch (error) {
@@ -1301,7 +1307,9 @@ class ProjectService {
       directoryRegistry,
       canonical,
       mode,
-      readKubernetesImages: kubernetes?.readImageReferences,
+      readKubernetesImages: kubernetes == null
+          ? null
+          : () => kubernetes.readImageReferences(registry: directoryRegistry),
       directoryIdentity: identity,
       directoryMissing: !available,
       retained: retained,
@@ -1316,7 +1324,9 @@ class ProjectService {
         retained,
         confirmationRequired,
         unavailable,
-        readKubernetesImages: kubernetes?.readImageReferences,
+        readKubernetesImages: kubernetes == null
+            ? null
+            : () => kubernetes.readImageReferences(registry: directoryRegistry),
       );
     }
     if (kubernetes == null) {

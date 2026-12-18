@@ -12,7 +12,8 @@ import 'image_service.dart' show ImageDeletionBlocked;
 import 'kubernetes_joint_test.dart';
 import 'kubernetes_project_config.dart';
 import 'kubernetes_test_run.dart';
-import 'local_kubernetes.dart' show LocalKubernetes;
+import 'local_kubernetes.dart'
+    show LocalKubernetes, LocalKubernetesUnconfiguredException;
 import 'project_cleanup.dart'
     show CleanupPreviewMode, ReadImageHistoryReplacement, WorkspacePowerAction;
 import 'project_service.dart';

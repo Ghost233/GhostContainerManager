@@ -350,9 +350,11 @@ class _RegistryData {
     this.retainedCleanup, {
     Map<String, ComposeProjectInput>? composeSources,
     List<KubernetesServiceOwnership>? kubernetesServices,
+    Map<String, Map<String, String>>? kubernetesNamespaceNames,
     this.imageHistoryRevision = 0,
   }) : composeSources = composeSources ?? {},
-       kubernetesServices = kubernetesServices ?? [];
+       kubernetesServices = kubernetesServices ?? [],
+       kubernetesNamespaceNames = kubernetesNamespaceNames ?? {};
   final Map<String, List<String>> entries;
   final Map<String, CreationIntent> intents;
   final Map<String, RetainedContainer> retained;
@@ -366,6 +368,7 @@ class _RegistryData {
   final Map<String, RetainedCleanupRecord> retainedCleanup;
   final Map<String, ComposeProjectInput> composeSources;
   final List<KubernetesServiceOwnership> kubernetesServices;
+  final Map<String, Map<String, String>> kubernetesNamespaceNames;
   int imageHistoryRevision;
 
   _RegistryData clone() => _RegistryData(
@@ -389,6 +392,10 @@ class _RegistryData {
     kubernetesServices: List<KubernetesServiceOwnership>.from(
       kubernetesServices,
     ),
+    kubernetesNamespaceNames: {
+      for (final e in kubernetesNamespaceNames.entries)
+        e.key: Map<String, String>.from(e.value),
+    },
     imageHistoryRevision: imageHistoryRevision,
   );
 
@@ -410,6 +417,8 @@ class _RegistryData {
         'kubernetesServices': kubernetesServices
             .map((v) => v.toJson())
             .toList(),
+      if (kubernetesNamespaceNames.isNotEmpty)
+        'kubernetesNamespaceNames': kubernetesNamespaceNames,
       if (version >= 2)
         'retained': retained.map((key, value) => MapEntry(key, value.toJson())),
       if (version >= 3) 'kubernetes': kubernetes,
@@ -652,8 +661,35 @@ class DirectoryRegistry {
       final retainedCleanup = <String, RetainedCleanupRecord>{};
       final composeSources = <String, ComposeProjectInput>{};
       final kubernetesServices = <KubernetesServiceOwnership>[];
+      final kubernetesNamespaceNames = <String, Map<String, String>>{};
       var imageHistoryRevision = 0;
       if (data.containsKey('version')) {
+        if (data.containsKey('kubernetesNamespaceNames')) {
+          final raw = data.remove('kubernetesNamespaceNames');
+          if (raw is! Map<String, dynamic>) {
+            throw const FormatException('Invalid Kubernetes namespace names');
+          }
+          kubernetesNamespaceNames.addAll(
+            raw.map((targetId, namespaces) {
+              if (targetId.isEmpty || namespaces is! Map<String, dynamic>) {
+                throw const FormatException(
+                  'Invalid Kubernetes namespace names',
+                );
+              }
+              return MapEntry(
+                targetId,
+                namespaces.map((uid, name) {
+                  if (uid.isEmpty || name is! String || name.isEmpty) {
+                    throw const FormatException(
+                      'Invalid Kubernetes namespace name',
+                    );
+                  }
+                  return MapEntry(uid, name);
+                }),
+              );
+            }),
+          );
+        }
         if (data.containsKey('kubernetesServices')) {
           final raw = data.remove('kubernetesServices');
           if (raw is! List) {
@@ -880,6 +916,7 @@ class DirectoryRegistry {
         retainedCleanup,
         composeSources: composeSources,
         kubernetesServices: kubernetesServices,
+        kubernetesNamespaceNames: kubernetesNamespaceNames,
         imageHistoryRevision: imageHistoryRevision,
       );
       if (stat != null && stat.type != FileSystemEntityType.notFound) {
@@ -899,6 +936,28 @@ class DirectoryRegistry {
 
   Future<String> _lockKey(String suffix) async =>
       '${await storage.parent.resolveSymbolicLinks()}/${storage.uri.pathSegments.last}$suffix';
+
+  /// Non-blocking probe for in-process or cross-process/isolate lock ownership.
+  /// Safe to call while holding `.lock` because it never waits on the target.
+  Future<bool> _isLockBusy(String suffix) async {
+    if (!await storage.parent.exists()) return false;
+    final key = await _lockKey(suffix);
+    if (_locks.containsKey(key)) return true;
+    if (!Platform.isMacOS) return false;
+    if (await FileSystemEntity.type(key, followLinks: false) !=
+        FileSystemEntityType.file) {
+      return false;
+    }
+    try {
+      final fd = _MacFileLock.tryAcquire(key);
+      if (fd < 0) return true;
+      _MacFileLock.release(fd, key);
+      return false;
+    } on FileSystemException catch (error) {
+      if (error.osError?.errorCode == 2) return false;
+      rethrow;
+    }
+  }
 
   Future<T> _locked<T>(
     String suffix,
@@ -1109,6 +1168,13 @@ class DirectoryRegistry {
           if (namespace.value == canonicalDirectory) namespace.key,
       ],
   };
+
+  /// Returns whether any workspace or public Kubernetes namespace is recorded.
+  Future<bool> hasRegisteredKubernetesNamespaces() async {
+    final data = await _read();
+    return data.kubernetes.values.any((ns) => ns.isNotEmpty) ||
+        data.publicNamespaces.values.any((ns) => ns.isNotEmpty);
+  }
 
   /// Recorded ownership, including historical paths, indexed by full Docker ID.
   Future<Map<String, String>> containerOwners() async => {
@@ -1402,10 +1468,16 @@ class DirectoryRegistry {
       final emptyTargets = <String>[];
       for (final (nsTargetId, uid) in removedNamespaces) {
         final namespaces = data.kubernetes[nsTargetId];
-        if (namespaces == null) continue;
-        namespaces.remove(uid);
+        if (namespaces != null) {
+          namespaces.remove(uid);
+          if (namespaces.isEmpty) emptyTargets.add(nsTargetId);
+        }
+        final names = data.kubernetesNamespaceNames[nsTargetId];
+        if (names != null) {
+          names.remove(uid);
+          if (names.isEmpty) data.kubernetesNamespaceNames.remove(nsTargetId);
+        }
         data.directoryIdentities.remove(_namespaceKey(nsTargetId, uid));
-        if (namespaces.isEmpty) emptyTargets.add(nsTargetId);
       }
       for (final emptyTarget in emptyTargets) {
         data.kubernetes.remove(emptyTarget);
@@ -1450,6 +1522,12 @@ class DirectoryRegistry {
           '管理目录正在执行回收操作，请等待完成后再移除登记。',
         );
       }
+      if (await _isLockBusy(_kubernetesWorkspaceLockSuffix(target))) {
+        throw const GcmException(
+          GcmErrorCode.conflict,
+          '管理目录仍有 Kubernetes 工作区操作在执行，请等待完成后再移除登记。',
+        );
+      }
       final data = await _read();
       final incompleteIntents = data.intents.values
           .where(
@@ -1487,15 +1565,70 @@ class DirectoryRegistry {
                 )),
           )
           .toList(growable: false);
+      final matchingCleanup = data.retainedCleanup.entries
+          .where((entry) => entry.value.path == target)
+          .toList(growable: false);
+      final namespaceLocks = <(String, String)>{
+        for (final (nsTargetId, uid) in removedNamespaces) ...[
+          (nsTargetId, uid),
+          if (data.kubernetesNamespaceNames[nsTargetId]?[uid] case final name?)
+            (nsTargetId, name),
+        ],
+        for (final entry in matchingRuns)
+          (entry.value.targetId, entry.value.namespace),
+        for (final group in data.jointTests.values)
+          for (final member in group.members)
+            if (member.directory == target ||
+                (member.namespaceUid != null &&
+                    removedNamespaces.contains((
+                      group.targetId,
+                      member.namespaceUid!,
+                    ))))
+              (group.targetId, member.namespace),
+        for (final entry in matchingCleanup)
+          if (entry.value.kubernetesTarget
+              case {
+                'targetId': final String nsTargetId,
+                'namespace': final String namespace,
+              }
+              when nsTargetId.isNotEmpty && namespace.isNotEmpty)
+            (nsTargetId, namespace),
+      };
+      for (final (nsTargetId, namespace) in namespaceLocks) {
+        if (await _isLockBusy(_kubernetesLockSuffix(nsTargetId, namespace))) {
+          throw const GcmException(
+            GcmErrorCode.conflict,
+            '管理目录仍有 Kubernetes 命名空间操作在执行，请等待完成后再移除登记。',
+          );
+        }
+      }
+      final composeProjects = <String>{
+        for (final resource in data.entries[target] ?? const <String>[])
+          if (_composeSourceId(resource) case final sourceId?)
+            if (data.composeSources[sourceId]?.projectName case final project?
+                when project.isNotEmpty)
+              project,
+        for (final entry in matchingCleanup)
+          for (final volume
+              in entry.value.workspaceVolumes ?? const <Map<String, Object?>>[])
+            if (volume['composeProject'] case final String project
+                when project.isNotEmpty)
+              project,
+      };
+      for (final project in composeProjects) {
+        if (await _isLockBusy(_composeLockSuffix(project))) {
+          throw const GcmException(
+            GcmErrorCode.conflict,
+            '管理目录仍有 Compose 项目操作在执行，请等待完成后再移除登记。',
+          );
+        }
+      }
       if (matchingRuns.any((entry) => entry.value.isActive)) {
         throw const GcmException(
           GcmErrorCode.conflict,
           '管理目录仍有活跃的 Kubernetes 测试轮次，请先完成、取消或放弃后再移除登记。',
         );
       }
-      final matchingCleanup = data.retainedCleanup.entries
-          .where((entry) => entry.value.path == target)
-          .toList(growable: false);
       if (matchingCleanup.any(
         (entry) => entry.value.outcome.status.needsReadback,
       )) {
@@ -1538,11 +1671,17 @@ class DirectoryRegistry {
       final emptyTargets = <String>[];
       for (final (nsTargetId, uid) in removedNamespaces) {
         final namespaces = data.kubernetes[nsTargetId];
-        if (namespaces == null) continue;
-        namespaces.remove(uid);
+        if (namespaces != null) {
+          namespaces.remove(uid);
+          removed = true;
+          if (namespaces.isEmpty) emptyTargets.add(nsTargetId);
+        }
+        final names = data.kubernetesNamespaceNames[nsTargetId];
+        if (names != null) {
+          names.remove(uid);
+          if (names.isEmpty) data.kubernetesNamespaceNames.remove(nsTargetId);
+        }
         data.directoryIdentities.remove(_namespaceKey(nsTargetId, uid));
-        removed = true;
-        if (namespaces.isEmpty) emptyTargets.add(nsTargetId);
       }
       for (final emptyTarget in emptyTargets) {
         data.kubernetes.remove(emptyTarget);
@@ -1585,13 +1724,13 @@ class DirectoryRegistry {
     });
   }
 
+  static String _kubernetesWorkspaceLockSuffix(String workspace) =>
+      '.kubernetes-test-${sha256.convert(utf8.encode(workspace))}.lock';
+
   Future<T> withKubernetesWorkspaceLock<T>(
     String workspace,
     Future<T> Function() action,
-  ) => _locked(
-    '.kubernetes-test-${sha256.convert(utf8.encode(workspace))}.lock',
-    action,
-  );
+  ) => _locked(_kubernetesWorkspaceLockSuffix(workspace), action);
 
   Future<List<KubernetesTestRun>> kubernetesTestRuns(
     String workspace, {
@@ -1746,6 +1885,16 @@ class DirectoryRegistry {
       data.directoryIdentities[key] = current;
       var changed = existing == null;
       if (name != null) {
+        if (name.isNotEmpty) {
+          final names = data.kubernetesNamespaceNames.putIfAbsent(
+            targetId,
+            () => {},
+          );
+          if (names[uid] != name) {
+            names[uid] = name;
+            changed = true;
+          }
+        }
         // Pin pending memberships in the same transaction as ownership.
         // Status queries cannot adopt namespaces by name.
         for (final entry in data.jointTests.entries) {

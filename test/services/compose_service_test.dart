@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -9,6 +10,7 @@ import 'package:ghost_container_manager/services/compose_service.dart';
 import 'package:ghost_container_manager/services/compose_project_input.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/docker_volume_identity.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
@@ -876,6 +878,345 @@ void main() {
       expect(
         await svc2.readStaticVolumeReferences(wsDir.path, 'shop', 'data', 'v'),
         isNull,
+      );
+    });
+
+    test('downProject(path:, removeVolumes: true) skips its own Compose lock but still blocks other guards', () async {
+      const engineId = 'engine-compose';
+      Future<
+        ({
+          String base,
+          String dirId,
+          DirectoryRegistry registry,
+          _ComposeGuardBridge downBridge,
+          ProjectService projects,
+          ComposeService svc,
+          ComposeProjectInput input,
+          String shopVolId,
+          Future<String> Function(String project, String name, String member)
+          registerReleasedVolume,
+        })
+      >
+      createEnv(String suffix) async {
+        final root = await Directory.systemTemp.createTemp(
+          'gcm-compose-lock-$suffix-',
+        );
+        addTearDown(() => root.delete(recursive: true));
+        final base = await root.resolveSymbolicLinks();
+        final composeFile = File('$base/compose.yaml')
+          ..writeAsStringSync(
+            'name: shop\nservices:\n  web:\n    image: shop:v1\n',
+          );
+        final registry = DirectoryRegistry(File('$base/registry.json'));
+        final downBridge = _ComposeGuardBridge();
+        final containers = ContainerService(bridge: downBridge);
+        addTearDown(containers.dispose);
+        final images = ImageService(bridge: downBridge);
+        final projects = ProjectService(
+          cli: BridgeProjectCli(downBridge),
+          containerService: containers,
+          imageService: images,
+          directoryRegistry: registry,
+          resourceDirectory: '$base/resources',
+          readComposeVolumeReferences: (_, _, _, _) async => const <String>[],
+        );
+        final svc = ComposeService(
+          bridge: downBridge,
+          containerService: containers,
+          directoryRegistry: registry,
+          projectService: projects,
+        );
+        final dirId = (await registry.directoryIdentity(base))!;
+        Future<String> registerReleasedVolume(
+          String project,
+          String name,
+          String member,
+        ) async {
+          final row = <String, Object?>{
+            'Name': name,
+            'Driver': 'local',
+            'Scope': 'local',
+            'Mountpoint': '/var/lib/docker/volumes/$name/_data',
+            'CreatedAt': '2026-11-01T00:00:00Z',
+            'Labels': <String, String>{
+              'com.docker.compose.project': project,
+              'com.docker.compose.volume': 'data',
+            },
+            'Options': null,
+          };
+          downBridge.volumes[name] = row;
+          final fingerprint = dockerVolumeIdentity(row, engineId)!;
+          await registry.registerContainers(
+            base,
+            [member],
+            volumes: {fingerprint: name},
+          );
+          await registry.reclaimRetainedContainer(
+            base,
+            member,
+            planId: 'b-release-$project',
+            reference: '$project-web-1',
+            source: RetainedCleanupSource.manual,
+            time: DateTime.utc(2026, 11, 2),
+            expectedDirectoryIdentity: dirId,
+            workspaceKind: 'container',
+            reclaim: (_, _, beforeDelete) async {
+              await beforeDelete(
+                engineId: engineId,
+                workspaceVolumes: [
+                  <String, Object?>{
+                    'reference': name,
+                    'identity': fingerprint,
+                    'composeProject': project,
+                    'composeVolumeRole': 'data',
+                  },
+                ],
+              );
+              return (
+                status: RetainedCleanupStatus.deleted,
+                reason: 'absenceVerified',
+              );
+            },
+          );
+          return fingerprint;
+        }
+
+        final shopVolId = await registerReleasedVolume(
+          'shop',
+          'shop_data',
+          '1' * 64,
+        );
+        final input = ComposeProjectInput(
+          files: [composeFile.path],
+          projectName: 'shop',
+        );
+        return (
+          base: base,
+          dirId: dirId,
+          registry: registry,
+          downBridge: downBridge,
+          projects: projects,
+          svc: svc,
+          input: input,
+          shopVolId: shopVolId,
+          registerReleasedVolume: registerReleasedVolume,
+        );
+      }
+
+      const nameConfig = BridgeCommandResult(
+        exitCode: 0,
+        stdout: '{"name":"shop"}',
+        stderr: '',
+      );
+
+      // (a) Managed downProject succeeds without self-blocking on its own lock.
+      final okEnv = await createEnv('ok');
+      okEnv.downBridge.composeRunScript = const [nameConfig];
+      final result = await okEnv.svc.downProject(
+        okEnv.input,
+        path: okEnv.base,
+        removeVolumes: true,
+      );
+      expect(result.exitCode, 0);
+      expect(
+        okEnv.downBridge.calls.any(
+          (call) =>
+              call.startsWith('composeRun ') && call.contains('down --volumes'),
+        ),
+        isTrue,
+      );
+
+      // (b1) Unmanaged downProject (path == null) does NOT skip an active shop lock.
+      final lockEnv = await createEnv('unmanaged');
+      final lockAcquired = Completer<void>();
+      final releaseLock = Completer<void>();
+      final holder = lockEnv.registry.withComposeProjectLock('shop', () async {
+        lockAcquired.complete();
+        await releaseLock.future;
+      });
+      await lockAcquired.future;
+      try {
+        await expectLater(
+          lockEnv.svc.downProject(lockEnv.input, removeVolumes: true),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.conflict,
+            ),
+          ),
+        );
+      } finally {
+        releaseLock.complete();
+        await holder;
+      }
+
+      // (b2) A different Compose project's busy lock still blocks.
+      final otherEnv = await createEnv('other-lock');
+      await otherEnv.registerReleasedVolume('other', 'other_data', '2' * 64);
+      final otherAcquired = Completer<void>();
+      final releaseOther = Completer<void>();
+      final otherHolder = otherEnv.registry.withComposeProjectLock(
+        'other',
+        () async {
+          otherAcquired.complete();
+          await releaseOther.future;
+        },
+      );
+      await otherAcquired.future;
+      try {
+        otherEnv.downBridge.composeRunScript = const [nameConfig];
+        await expectLater(
+          otherEnv.svc.downProject(
+            otherEnv.input,
+            path: otherEnv.base,
+            removeVolumes: true,
+          ),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.conflict,
+            ),
+          ),
+        );
+      } finally {
+        releaseOther.complete();
+        await otherHolder;
+      }
+
+      // (b3) Real pendingIntent still blocks.
+      final intentEnv = await createEnv('intent');
+      await intentEnv.registry.createIntent(
+        operationId: 'op-pending-1',
+        directory: intentEnv.base,
+        businessName: 'web',
+        runtimeName: 'shop-web-1',
+      );
+      intentEnv.downBridge.composeRunScript = const [nameConfig];
+      await expectLater(
+        intentEnv.svc.downProject(
+          intentEnv.input,
+          path: intentEnv.base,
+          removeVolumes: true,
+        ),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+
+      // (b4) longTermRetention still blocks.
+      final retainEnv = await createEnv('retain');
+      await retainEnv.registry.setCleanupPolicy(
+        retainEnv.base,
+        expectedIdentity: retainEnv.dirId,
+        longTermRetention: true,
+      );
+      retainEnv.downBridge.composeRunScript = const [nameConfig];
+      await expectLater(
+        retainEnv.svc.downProject(
+          retainEnv.input,
+          path: retainEnv.base,
+          removeVolumes: true,
+        ),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+
+      // (b5) deletePending volume record still blocks.
+      final deleteEnv = await createEnv('delete-pending');
+      await deleteEnv.registry.reclaimRetainedContainer(
+        deleteEnv.base,
+        'docker:${deleteEnv.shopVolId}',
+        planId: 'vol-delete-1',
+        reference: 'shop_data',
+        source: RetainedCleanupSource.manual,
+        time: DateTime.utc(2026, 11, 3),
+        expectedDirectoryIdentity: deleteEnv.dirId,
+        workspaceKind: 'volume',
+        volumeTarget: <String, Object?>{
+          'id': 'docker:${deleteEnv.shopVolId}',
+          'identity': deleteEnv.shopVolId,
+          'kind': 'volume',
+          'engine': 'docker',
+          'reference': 'shop_data',
+        },
+        reclaim: (_, _, beforeDelete) async {
+          await beforeDelete(engineId: engineId);
+          return (
+            status: RetainedCleanupStatus.pending,
+            reason: 'stillPresent',
+          );
+        },
+      );
+      deleteEnv.downBridge.composeRunScript = const [nameConfig];
+      await expectLater(
+        deleteEnv.svc.downProject(
+          deleteEnv.input,
+          path: deleteEnv.base,
+          removeVolumes: true,
+        ),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+
+      // (b6) keep image still blocks when removeImages is also requested.
+      final keepEnv = await createEnv('keep');
+      final keptId = 'sha256:${'f' * 64}';
+      keepEnv.downBridge.images = [
+        <String, Object?>{
+          'reference': 'shop:v1',
+          'digest': keptId,
+          'repoDigests': <String>[],
+        },
+      ];
+      keepEnv.downBridge.imageInspectResponses['shop:v1'] = <String, Object?>{
+        ...keepEnv.downBridge.images.single,
+        'config': const <String, Object?>{
+          'labels': <String, String>{'com.ghost233.project': 'shop'},
+        },
+      };
+      await keepEnv.projects.recordProjectResource(
+        project: 'shop',
+        kind: 'image',
+        reference: 'shop:v1',
+        purpose: 'keep runtime',
+        keep: true,
+      );
+      keepEnv.downBridge.composeRunScript = <BridgeCommandResult>[
+        nameConfig,
+        const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '{"name":"shop","services":{"web":{"image":"shop:v1"}}}',
+          stderr: '',
+        ),
+      ];
+      await expectLater(
+        keepEnv.svc.downProject(
+          keepEnv.input,
+          path: keepEnv.base,
+          removeVolumes: true,
+          removeImages: 'all',
+        ),
+        throwsA(
+          isA<GcmException>()
+              .having((e) => e.code, 'code', GcmErrorCode.conflict)
+              .having((e) => e.message, 'message', contains('images')),
+        ),
       );
     });
   });

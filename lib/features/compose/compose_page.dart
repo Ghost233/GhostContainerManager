@@ -22,6 +22,7 @@ import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/desktop_layout.dart';
 import '../../ui/text.dart' hide formatBytes;
+import '../keyboard_shortcuts.dart';
 import '../projects/directory_cleanup_preview_dialog.dart';
 import '../resource_browser.dart';
 import '../system/readiness_controller.dart';
@@ -821,15 +822,14 @@ class _ComposePageState extends State<ComposePage>
             if (mounted) _searchFocus.requestFocus();
           });
         },
-        const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_isNarrow && !_showList && selected != null) {
-            _backToList();
-          }
-        },
       },
       child: Focus(
         focusNode: _browserFocus,
         autofocus: true,
+        onKeyEvent: (_, event) => handleEscapeKeyEvent(
+          event,
+          _isNarrow && !_showList && selected != null ? _backToList : null,
+        ),
         child: ListenableBuilder(
           listenable: _layout,
           builder: (context, _) => LayoutBuilder(

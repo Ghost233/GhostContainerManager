@@ -431,7 +431,11 @@ class NetworkService {
         );
       }
     }
-    final result = await _bridge.networkDelete(validId);
+    final nativeId = match.nativeId?.trim();
+    final deleteTarget = nativeId != null && nativeId.isNotEmpty
+        ? nativeId
+        : validId;
+    final result = await _bridge.networkDelete(deleteTarget);
     _ensureMutationOk(result, 'network delete', id: validId);
     onChanged?.call();
   }

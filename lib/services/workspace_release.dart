@@ -62,7 +62,9 @@ extension WorkspaceRelease on ProjectCleanup {
         : await _assessWorkspace(
             registry,
             path,
-            readKubernetesImages: kubernetes?.readImageReferences,
+            readKubernetesImages: kubernetes == null
+                ? null
+                : () => kubernetes.readImageReferences(registry: registry),
             containersOnly: workspaceAction != null,
             workspaceAction: workspaceAction,
             preauthorized: preauthorized,
@@ -785,9 +787,15 @@ extension WorkspaceRelease on ProjectCleanup {
   }
 
   int _phase(_Resource row) => switch (row.kind) {
-    'container' || 'Deployment' || 'StatefulSet' => 0,
-    'network' || 'Service' || 'NetworkPolicy' || 'ConfigMap' => 1,
-    _ => 2,
+    'HorizontalPodAutoscaler' || 'Ingress' => 0,
+    'container' ||
+    'Deployment' ||
+    'StatefulSet' ||
+    'DaemonSet' ||
+    'CronJob' => 1,
+    'network' || 'Service' || 'NetworkPolicy' => 2,
+    'ConfigMap' || 'Secret' => 3,
+    _ => 4,
   };
 }
 

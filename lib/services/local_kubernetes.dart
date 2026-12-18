@@ -8,12 +8,24 @@ import 'package:yaml/yaml.dart';
 import 'errors.dart';
 import 'kubernetes_service.dart';
 
+/// Thrown when no local kubeconfig is configured (neither an explicit path,
+/// `KUBECONFIG`, nor any default kubeconfig entry exists).
+class LocalKubernetesUnconfiguredException extends GcmException {
+  const LocalKubernetesUnconfiguredException()
+    : super(
+        GcmErrorCode.runtimeUnavailable,
+        '未找到可用的本机 kubeconfig 文件。',
+        hint: '请检查 KUBECONFIG 或 ~/.kube/config。',
+      );
+}
+
 /// Reads the active kubeconfig locally and opens a direct, verified connection.
 /// Only loopback endpoints with valid TLS trust and supported local auth are eligible.
 class LocalKubernetes {
-  const LocalKubernetes({this.kubeconfigPath});
+  const LocalKubernetes({this.kubeconfigPath, this.environment});
 
   final String? kubeconfigPath;
+  final Map<String, String>? environment;
 
   static const _timeout = Duration(seconds: 12);
   static const _sessionTtl = Duration(seconds: 15);
@@ -46,7 +58,8 @@ class LocalKubernetes {
 
   Future<KubernetesReadSession> open() async {
     try {
-      final resolved = await _loadKubeconfig(kubeconfigPath);
+      final env = environment ?? Platform.environment;
+      final resolved = await _loadKubeconfig(kubeconfigPath, env);
       final now = DateTime.now();
       final cached = _cache[resolved.cacheKey];
       if (cached != null &&
@@ -108,6 +121,7 @@ class LocalKubernetes {
         dataKey: 'certificate-authority-data',
         fileKey: 'certificate-authority',
         baseDir: resolved.clusterDirs[clusterName],
+        env: env,
       );
       if (caBytes == null) throw _unverified;
 
@@ -116,12 +130,14 @@ class LocalKubernetes {
         dataKey: 'client-certificate-data',
         fileKey: 'client-certificate',
         baseDir: resolved.userDirs[userName],
+        env: env,
       );
       final keyBytes = await _loadBytesOrFile(
         user,
         dataKey: 'client-key-data',
         fileKey: 'client-key',
         baseDir: resolved.userDirs[userName],
+        env: env,
       );
       final hasClientCert = certBytes != null && keyBytes != null;
       if ((certBytes != null) != (keyBytes != null)) {
@@ -130,6 +146,7 @@ class LocalKubernetes {
       final bearerToken = await _loadToken(
         user,
         baseDir: resolved.userDirs[userName],
+        env: env,
       );
       if (!hasClientCert && bearerToken == null) {
         throw _unverified;
@@ -194,8 +211,12 @@ class LocalKubernetes {
 
   static Future<_ResolvedKubeconfig> _loadKubeconfig(
     String? explicitPath,
+    Map<String, String> env,
   ) async {
-    final paths = _candidateKubeconfigPaths(explicitPath);
+    final rawExplicit = explicitPath ?? env['KUBECONFIG'];
+    final hasExplicit =
+        explicitPath != null || (rawExplicit != null && rawExplicit.isNotEmpty);
+    final paths = _candidateKubeconfigPaths(explicitPath, env);
     if (paths.isEmpty) {
       throw const GcmException(
         GcmErrorCode.runtimeUnavailable,
@@ -205,8 +226,28 @@ class LocalKubernetes {
     }
     final existing = <File>[];
     final fingerprintParts = <String>[];
+    var defaultEntryPresent = false;
     for (final path in paths) {
       final file = File(path);
+      if (!hasExplicit) {
+        if (await FileSystemEntity.type(path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          defaultEntryPresent = true;
+        } else {
+          try {
+            final handle = await file.open(mode: FileMode.read);
+            await handle.close();
+            defaultEntryPresent = true;
+          } on FileSystemException catch (error) {
+            final code = error.osError?.errorCode;
+            // Only ENOENT (2) and ENOTDIR (20) prove genuine absence; EACCES,
+            // ELOOP, etc. stay fail-closed.
+            if (code != 2 && code != 20) {
+              defaultEntryPresent = true;
+            }
+          }
+        }
+      }
       final stat = await file.stat();
       if (stat.type == FileSystemEntityType.notFound ||
           stat.type == FileSystemEntityType.directory) {
@@ -218,6 +259,9 @@ class LocalKubernetes {
       );
     }
     if (existing.isEmpty) {
+      if (!hasExplicit && !defaultEntryPresent) {
+        throw const LocalKubernetesUnconfiguredException();
+      }
       throw const GcmException(
         GcmErrorCode.runtimeUnavailable,
         '未找到可用的本机 kubeconfig 文件。',
@@ -299,7 +343,7 @@ class LocalKubernetes {
         if (inline is String && inline.trim().isNotEmpty) return;
         final filePath = section[fileKey];
         if (filePath is! String || filePath.isEmpty) return;
-        final resolved = _resolvePath(filePath, baseDir);
+        final resolved = _resolvePath(filePath, baseDir, env);
         final stat = await File(resolved).stat();
         final kind = switch (stat.type) {
           FileSystemEntityType.file => 'file',
@@ -358,17 +402,20 @@ class LocalKubernetes {
     );
   }
 
-  static List<String> _candidateKubeconfigPaths(String? explicitPath) {
-    final raw = explicitPath ?? Platform.environment['KUBECONFIG'];
-    if (raw != null && raw.trim().isNotEmpty) {
+  static List<String> _candidateKubeconfigPaths(
+    String? explicitPath,
+    Map<String, String> env,
+  ) {
+    final raw = explicitPath ?? env['KUBECONFIG'];
+    if (raw != null && (explicitPath != null || raw.isNotEmpty)) {
       return raw
           .split(':')
           .map((p) => p.trim())
           .where((p) => p.isNotEmpty)
-          .map((p) => _resolvePath(p, null))
+          .map((p) => _resolvePath(p, null, env))
           .toList();
     }
-    final home = Platform.environment['HOME'];
+    final home = env['HOME'];
     if (home == null || !home.startsWith('/')) return const [];
     final defaultConfig = '$home/.kube/config';
     final orbStackConfig = '$home/.orbstack/k8s/config.yml';
@@ -410,6 +457,7 @@ class LocalKubernetes {
     required String dataKey,
     required String fileKey,
     String? baseDir,
+    required Map<String, String> env,
   }) async {
     final data = entry[dataKey];
     if (data is String && data.isNotEmpty) {
@@ -419,7 +467,7 @@ class LocalKubernetes {
     }
     final filePath = entry[fileKey];
     if (filePath is String && filePath.isNotEmpty) {
-      final resolved = _resolvePath(filePath, baseDir);
+      final resolved = _resolvePath(filePath, baseDir, env);
       final bytes = await File(resolved).readAsBytes();
       if (bytes.isEmpty) throw const FormatException();
       return bytes;
@@ -430,6 +478,7 @@ class LocalKubernetes {
   static Future<String?> _loadToken(
     Map<String, dynamic> user, {
     String? baseDir,
+    required Map<String, String> env,
   }) async {
     final token = user['token'];
     if (token is String && token.trim().isNotEmpty) {
@@ -437,7 +486,7 @@ class LocalKubernetes {
     }
     final tokenFile = user['tokenFile'];
     if (tokenFile is String && tokenFile.isNotEmpty) {
-      final resolved = _resolvePath(tokenFile, baseDir);
+      final resolved = _resolvePath(tokenFile, baseDir, env);
       final contents = (await File(resolved).readAsString()).trim();
       if (contents.isEmpty) throw const FormatException();
       return contents;
@@ -445,10 +494,14 @@ class LocalKubernetes {
     return null;
   }
 
-  static String _resolvePath(String filePath, String? baseDir) {
+  static String _resolvePath(
+    String filePath,
+    String? baseDir,
+    Map<String, String> env,
+  ) {
     if (filePath.startsWith('/')) return filePath;
     if (filePath.startsWith('~/')) {
-      final home = Platform.environment['HOME'];
+      final home = env['HOME'];
       if (home != null && home.startsWith('/')) {
         return '$home/${filePath.substring(2)}';
       }
@@ -770,8 +823,16 @@ Map<String, dynamic> kubernetesReleaseDeleteOptions(
   String uid,
   String resourceVersion,
 ) {
+  const ns = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+  const name = r'[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?';
   final validPath = RegExp(
-    r'^/(?:apis/apps/v1/namespaces/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/deployments|api/v1/namespaces/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/(?:services|persistentvolumeclaims))/[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$',
+    '^/(?:'
+    'api/v1/namespaces/$ns/(?:services|configmaps|secrets|persistentvolumeclaims)'
+    '|apis/apps/v1/namespaces/$ns/(?:deployments|statefulsets|daemonsets)'
+    '|apis/batch/v1/namespaces/$ns/cronjobs'
+    '|apis/networking\\.k8s\\.io/v1/namespaces/$ns/ingresses'
+    '|apis/autoscaling/v2/namespaces/$ns/horizontalpodautoscalers'
+    ')/$name\$',
   ).hasMatch(path);
   if (!validPath || uid.isEmpty || resourceVersion.isEmpty) {
     throw const GcmException(

@@ -407,6 +407,7 @@ class _KubernetesCleanupPreview {
       groups,
       directoryProtection ??
           (unavailable.length == failures ? null : 'inventoryIncomplete'),
+      reportFailure: report,
     );
   }
 
@@ -646,8 +647,49 @@ Map<String, Object?> _kubeRow(
 Map<String, dynamic> _optionalObject(Object? value) =>
     value == null ? const {} : _object(value);
 
+Map<String, dynamic> _sanitizeCleanupObject(
+  String kind,
+  Map<String, dynamic> raw,
+) {
+  if (kind != 'Secret') return raw;
+  final rawMeta = raw['metadata'];
+  final rawAnnotations = rawMeta is Map ? rawMeta['annotations'] : null;
+  final hasLastApplied =
+      rawAnnotations is Map &&
+      rawAnnotations.containsKey(
+        'kubectl.kubernetes.io/last-applied-configuration',
+      );
+  if (!raw.containsKey('data') &&
+      !raw.containsKey('stringData') &&
+      !hasLastApplied) {
+    return raw;
+  }
+  return <String, dynamic>{
+    for (final entry in raw.entries)
+      if (entry.key == 'metadata' && hasLastApplied)
+        'metadata': <String, dynamic>{
+          for (final metaEntry in rawMeta.entries)
+            if (metaEntry.key == 'annotations')
+              'annotations': <String, dynamic>{
+                for (final ann in rawAnnotations.entries)
+                  if (ann.key !=
+                          'kubectl.kubernetes.io/last-applied-configuration' &&
+                      ann.key is String)
+                    ann.key as String: ann.value,
+              }
+            else if (metaEntry.key is String)
+              metaEntry.key as String: metaEntry.value,
+        }
+      else if (entry.key != 'data' && entry.key != 'stringData')
+        entry.key: entry.value,
+  };
+}
+
 class _CleanupKubeObject {
-  _CleanupKubeObject(this.kind, this.raw)
+  factory _CleanupKubeObject(String kind, Map<String, dynamic> raw) =>
+      _CleanupKubeObject._(kind, _sanitizeCleanupObject(kind, raw));
+
+  _CleanupKubeObject._(this.kind, this.raw)
     : metadata = _object(raw['metadata']),
       name = _text(_object(raw['metadata'])['name']),
       uid = _text(_object(raw['metadata'])['uid']);
@@ -801,6 +843,23 @@ class _CleanupKubeObject {
         for (final path in _array(http['paths'] ?? const []).map(_object)) {
           backend(path['backend']);
         }
+      }
+      for (final tls in _array(spec['tls'] ?? const []).map(_object)) {
+        add('Secret', tls['secretName']);
+      }
+    }
+    if (kind == 'HorizontalPodAutoscaler') {
+      final target = _optionalObject(spec['scaleTargetRef']);
+      if (target['kind'] case final String targetKind) {
+        add(targetKind, target['name']);
+      }
+    }
+    if (kind == 'ServiceAccount') {
+      for (final secret in _array(raw['secrets'] ?? const [])) {
+        source('Secret', secret, 'name');
+      }
+      for (final secret in _array(raw['imagePullSecrets'] ?? const [])) {
+        source('Secret', secret, 'name');
       }
     }
     return refs;

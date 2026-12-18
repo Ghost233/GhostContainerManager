@@ -861,13 +861,19 @@ final List<ToolCatalogEntry> projectCatalog = <ToolCatalogEntry>[
     description:
         '取消登记指定管理目录（允许目录已在磁盘上缺失）。'
         '纯元数据操作：仅从 GCM 目录登记表移除记录，绝不删除磁盘文件或任何 Docker/Kubernetes 对象；'
-        '若存在进行中的回收或未完成意图将被阻止。目录本未登记时返回 removed=false。',
+        '若存在进行中的回收、Compose/Kubernetes 忙锁、活跃测试轮次或未完成意图将被阻止。目录本未登记时返回 removed=false。',
     inputSchema: const JsonObject(
       properties: <String, JsonSchema>{
         'path': JsonString(
           description: '要取消登记的绝对管理目录路径',
           minLength: 1,
           pattern: r'^/',
+        ),
+        'forceUnverifiedLegacy': JsonBoolean(
+          defaultValue: false,
+          description:
+              '仅用于清除缺少 directoryIdentities 的旧版 v1.1.9 未完成创建意图；'
+              '不会清除已核实目录身份的未完成意图，也绝不删除磁盘文件或任何 Docker/Kubernetes 运行时对象。',
         ),
       },
       required: ['path'],

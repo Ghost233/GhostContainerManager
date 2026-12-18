@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -1296,5 +1297,133 @@ void main() {
         jsonDecode(await storage.readAsString()) as Map<String, dynamic>;
     expect(persisted.containsKey('composeSources'), isFalse);
     expect(persisted.containsKey('retainedCleanup'), isFalse);
+  });
+
+  test('unregisterDirectory blocks while K8s namespace, K8s workspace, or Compose locks are held and succeeds after release', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-unreg-locks-');
+    addTearDown(() => root.delete(recursive: true));
+    final work = await Directory('${root.path}/work').create();
+    final workPath = await work.resolveSymbolicLinks();
+    final storage = File('${root.path}/registry.json');
+    final registry = DirectoryRegistry(storage);
+
+    final cid = '1' * 64;
+    await registry.registerContainers(
+      workPath,
+      [cid],
+      composeSources: {
+        cid: ComposeProjectInput(
+          projectName: 'busy-proj',
+          files: ['$workPath/compose.yaml'],
+          envFiles: const [],
+        ),
+      },
+    );
+    await registry.registerKubernetesNamespace(
+      workPath,
+      'cluster-1',
+      'ns-uid-1',
+      name: 'busy-ns',
+    );
+    // Reload to ensure persisted kubernetesNamespaceNames survives restart.
+    final reloaded = DirectoryRegistry(storage);
+
+    Future<void> expectConflict() => expectLater(
+      reloaded.unregisterDirectory(workPath),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+
+    // 1. Kubernetes namespace lock (by name).
+    final nsEntered = Completer<void>();
+    final nsRelease = Completer<void>();
+    final nsFuture = reloaded.withKubernetesNamespaceLock(
+      'cluster-1',
+      'busy-ns',
+      () async {
+        nsEntered.complete();
+        await nsRelease.future;
+      },
+    );
+    await nsEntered.future;
+    await expectConflict();
+    nsRelease.complete();
+    await nsFuture;
+
+    // 2. Kubernetes workspace lock.
+    final wsEntered = Completer<void>();
+    final wsRelease = Completer<void>();
+    final wsFuture = reloaded.withKubernetesWorkspaceLock(workPath, () async {
+      wsEntered.complete();
+      await wsRelease.future;
+    });
+    await wsEntered.future;
+    await expectConflict();
+    wsRelease.complete();
+    await wsFuture;
+
+    // 3. Compose project lock.
+    final composeEntered = Completer<void>();
+    final composeRelease = Completer<void>();
+    final composeFuture = reloaded.withComposeProjectLock(
+      'busy-proj',
+      () async {
+        composeEntered.complete();
+        await composeRelease.future;
+      },
+    );
+    await composeEntered.future;
+    await expectConflict();
+    composeRelease.complete();
+    await composeFuture;
+
+    // 4. Cross-isolate flock on the Compose lock also blocks without deadlock.
+    final ready = ReceivePort();
+    final stop = ReceivePort();
+    final iso = await Isolate.spawn(_holdComposeLock, (
+      storage.path,
+      'busy-proj',
+      ready.sendPort,
+    ));
+    addTearDown(iso.kill);
+    final stopSend = await ready.first as SendPort;
+    ready.close();
+    await expectConflict();
+    stopSend.send(stop.sendPort);
+    await stop.first;
+    stop.close();
+
+    // 5. Unrelated locks do not block, and unregisterDirectory succeeds once target locks are free.
+    final otherEntered = Completer<void>();
+    final otherRelease = Completer<void>();
+    final otherFuture = reloaded.withComposeProjectLock('other-proj', () async {
+      otherEntered.complete();
+      await otherRelease.future;
+    });
+    await otherEntered.future;
+    expect(await reloaded.unregisterDirectory(workPath), isTrue);
+    otherRelease.complete();
+    await otherFuture;
+
+    final persisted =
+        jsonDecode(await storage.readAsString()) as Map<String, dynamic>;
+    expect(persisted.containsKey('kubernetesNamespaceNames'), isFalse);
+  });
+}
+
+Future<void> _holdComposeLock((String, String, SendPort) message) async {
+  final (storagePath, project, ready) = message;
+  final registry = DirectoryRegistry(File(storagePath));
+  final release = ReceivePort();
+  await registry.withComposeProjectLock(project, () async {
+    ready.send(release.sendPort);
+    final ack = await release.first as SendPort;
+    release.close();
+    ack.send(true);
   });
 }

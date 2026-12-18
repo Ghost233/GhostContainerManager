@@ -8,6 +8,7 @@ import 'package:ghost_container_manager/bridge/project_cli_adapter.dart';
 import 'package:ghost_container_manager/features/projects/management_directories_page.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/image_deletion_audit.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
@@ -147,7 +148,7 @@ void main() {
     final layout = DesktopLayout();
     addTearDown(layout.dispose);
     addTearDown(containers.dispose);
-    final unregistered = <String>[];
+    final unregistered = <(String, bool)>[];
 
     await tester.runAsync(() async {
       final canonical = await registry.canonicalPath(workspace.path);
@@ -168,7 +169,10 @@ void main() {
               containerService: containers,
               imageService: images,
               selectDirectory: () async => workspace.path,
-              onUnregisterDirectory: (path) async => unregistered.add(path),
+              onUnregisterDirectory: (
+                path, {
+                bool forceUnverifiedLegacy = false,
+              }) async => unregistered.add((path, forceUnverifiedLegacy)),
             ),
           ),
         ),
@@ -244,6 +248,8 @@ void main() {
       await _waitForVisible(tester, find.text('已登记 · 1'));
     });
     expect(unregistered, hasLength(1));
+    expect(unregistered.single.$2, isFalse);
+    expect(find.text('强制清除遗留意图并移除'), findsNothing);
   });
 
   testWidgets('取消目录选择不登记；未提供注销回调时按钮禁用；移除登记仅清元数据且不删磁盘文件', (tester) async {
@@ -314,9 +320,13 @@ void main() {
               key: const ValueKey('with-unregister'),
               service: service,
               layout: layout,
-              onUnregisterDirectory: (path) async {
-                await registry.unregisterDirectory(path);
-              },
+              onUnregisterDirectory:
+                  (path, {bool forceUnverifiedLegacy = false}) async {
+                    await registry.unregisterDirectory(
+                      path,
+                      forceUnverifiedLegacy: forceUnverifiedLegacy,
+                    );
+                  },
             ),
           ),
         ),
@@ -386,6 +396,197 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(find.byKey(Key('copy-value-$canonical')), findsOneWidget);
+  });
+
+  testWidgets('移除登记遇到旧版未核实创建意图冲突时弹二次确认，取消不重试、确认才传 forceUnverifiedLegacy', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final data = Directory.systemTemp.createTempSync('gcm-dir-legacy-force-');
+    addTearDown(() => data.deleteSync(recursive: true));
+    final workspace = Directory('${data.path}/legacy-app')..createSync();
+    final registry = DirectoryRegistry(File('${data.path}/directory.json'));
+    final bridge = FakeContainerBridge();
+    final containers = ContainerService(bridge: bridge);
+    final service = ProjectService(
+      cli: BridgeProjectCli(bridge),
+      containerService: containers,
+      imageService: ImageService(bridge: bridge),
+      directoryRegistry: registry,
+    );
+    final layout = DesktopLayout();
+    addTearDown(layout.dispose);
+    addTearDown(containers.dispose);
+
+    final calls = <(String, bool)>[];
+    Object? nextError = const GcmException(
+      GcmErrorCode.conflict,
+      '管理目录仍有未完成的创建意图，请等待完成或恢复后再移除登记。',
+      hint: '未完成意图缺少目录身份记录，若确认来自旧版迁移，可传 forceUnverifiedLegacy: true 清除。',
+    );
+
+    await tester.runAsync(() async {
+      final canonical = await registry.canonicalPath(workspace.path);
+      final identity = (await registry.directoryIdentity(canonical))!;
+      await registry.registerImageHistoryDirectory(canonical, identity);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ManagementDirectoriesPage(
+              service: service,
+              layout: layout,
+              onUnregisterDirectory:
+                  (path, {bool forceUnverifiedLegacy = false}) async {
+                    calls.add((path, forceUnverifiedLegacy));
+                    if (!forceUnverifiedLegacy && nextError != null) {
+                      throw nextError;
+                    }
+                    await registry.unregisterDirectory(
+                      path,
+                      forceUnverifiedLegacy: forceUnverifiedLegacy,
+                    );
+                  },
+            ),
+          ),
+        ),
+      );
+      await _waitForVisible(tester, find.text('已登记 · 1'));
+      await tester.tap(find.text('legacy-app'));
+      await _waitForVisible(
+        tester,
+        find.byKey(const Key('unregister-directory-button')),
+      );
+    });
+    await tester.pumpAndSettle();
+
+    Future<void> triggerUnregister() async {
+      final btn = find.byKey(const Key('unregister-directory-button'));
+      await tester.ensureVisible(btn);
+      await tester.tap(btn);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '移除登记'));
+      await tester.pumpAndSettle();
+    }
+
+    // Legacy conflict shows secondary explicit dialog; cancelling does not retry.
+    await triggerUnregister();
+    expect(calls, hasLength(1));
+    expect(calls.single.$2, isFalse);
+    expect(find.text('强制清除旧版遗留意图'), findsOneWidget);
+    expect(find.textContaining('v1.1.9'), findsOneWidget);
+    expect(find.textContaining('不会删除磁盘文件'), findsOneWidget);
+    expect(find.textContaining('已核实的未完成意图仍会被阻止'), findsOneWidget);
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(TextButton, '取消'));
+    await tester.pumpAndSettle();
+    expect(calls, hasLength(1));
+
+    // Ordinary conflict (without forceUnverifiedLegacy hint) does not offer force-clear.
+    nextError = const GcmException(
+      GcmErrorCode.conflict,
+      '管理目录仍有未完成的创建意图，请等待完成或恢复后再移除登记。',
+    );
+    await triggerUnregister();
+    expect(calls, hasLength(2));
+    expect(calls.last.$2, isFalse);
+    expect(find.text('强制清除旧版遗留意图'), findsNothing);
+    expect(find.textContaining('移除登记失败'), findsOneWidget);
+
+    // Confirming legacy conflict retries with forceUnverifiedLegacy: true.
+    nextError = const GcmException(
+      GcmErrorCode.conflict,
+      '管理目录仍有未完成的创建意图，请等待完成或恢复后再移除登记。',
+      hint: '未完成意图缺少目录身份记录，若确认来自旧版迁移，可传 forceUnverifiedLegacy: true 清除。',
+    );
+    await triggerUnregister();
+    expect(find.text('强制清除旧版遗留意图'), findsOneWidget);
+    await tester.runAsync(() async {
+      await tester.tap(find.widgetWithText(FilledButton, '强制清除遗留意图并移除'));
+      await _waitForVisible(tester, find.text('尚无已登记的管理目录'));
+    });
+    expect(calls, hasLength(4));
+    expect(calls[2].$2, isFalse);
+    expect(calls[3].$2, isTrue);
+  });
+
+  testWidgets('旧版项目视图在 IME 组合输入时按 Escape 透传且不返回目录列表', (tester) async {
+    final data = Directory.systemTemp.createTempSync('gcm-dir-ime-');
+    addTearDown(() => data.deleteSync(recursive: true));
+    final registry = DirectoryRegistry(File('${data.path}/directory.json'));
+    final bridge = FakeContainerBridge();
+    final containers = ContainerService(bridge: bridge);
+    final layout = DesktopLayout();
+    final legacyController = TextEditingController();
+    addTearDown(legacyController.dispose);
+    addTearDown(layout.dispose);
+    addTearDown(containers.dispose);
+    var parentSawEscapeDown = 0;
+
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Focus(
+            onKeyEvent: (_, event) {
+              if (event is KeyDownEvent &&
+                  event.logicalKey == LogicalKeyboardKey.escape) {
+                parentSawEscapeDown++;
+              }
+              return KeyEventResult.ignored;
+            },
+            child: Scaffold(
+              body: ManagementDirectoriesPage(
+                service: ProjectService(
+                  cli: BridgeProjectCli(bridge),
+                  containerService: containers,
+                  imageService: ImageService(bridge: bridge),
+                  directoryRegistry: registry,
+                ),
+                layout: layout,
+                legacyProjects: TextField(
+                  controller: legacyController,
+                  autofocus: true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await _waitForVisible(tester, find.text('尚无已登记的管理目录'));
+    });
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('按项目名称管理…'));
+    await tester.pumpAndSettle();
+    expect(find.text('返回管理目录'), findsOneWidget);
+    await tester.tap(find.byType(TextField));
+    await tester.pump();
+
+    legacyController.value = const TextEditingValue(
+      text: 'ni',
+      selection: TextSelection.collapsed(offset: 2),
+      composing: TextRange(start: 0, end: 2),
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(parentSawEscapeDown, 1);
+    expect(find.text('返回管理目录'), findsOneWidget);
+
+    legacyController.value = const TextEditingValue(
+      text: '你',
+      selection: TextSelection.collapsed(offset: 1),
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(parentSawEscapeDown, 1);
+    expect(find.text('返回管理目录'), findsNothing);
   });
 }
 

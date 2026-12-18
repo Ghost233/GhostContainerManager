@@ -11,32 +11,32 @@ void main() {
       'propagationPolicy': 'Foreground',
       'preconditions': {'uid': 'object-uid', 'resourceVersion': '17'},
     });
-    expect(
-      kubernetesReleaseDeleteOptions(
-        '/api/v1/namespaces/work/services/app',
-        'uid',
-        '1',
-      )['propagationPolicy'],
-      'Foreground',
-    );
-    expect(
-      kubernetesReleaseDeleteOptions(
-        '/api/v1/namespaces/work/persistentvolumeclaims/data',
-        'claim-uid',
-        '18',
-      ),
-      {
+    for (final path in const [
+      '/api/v1/namespaces/work/services/app',
+      '/api/v1/namespaces/work/configmaps/cfg',
+      '/api/v1/namespaces/work/secrets/sec',
+      '/api/v1/namespaces/work/persistentvolumeclaims/data',
+      '/apis/apps/v1/namespaces/work/deployments/app',
+      '/apis/apps/v1/namespaces/work/statefulsets/db',
+      '/apis/apps/v1/namespaces/work/daemonsets/agent',
+      '/apis/batch/v1/namespaces/work/cronjobs/nightly',
+      '/apis/networking.k8s.io/v1/namespaces/work/ingresses/edge',
+      '/apis/autoscaling/v2/namespaces/work/horizontalpodautoscalers/app-hpa',
+    ]) {
+      expect(kubernetesReleaseDeleteOptions(path, 'uid', '1'), {
         'apiVersion': 'v1',
         'kind': 'DeleteOptions',
         'propagationPolicy': 'Foreground',
-        'preconditions': {'uid': 'claim-uid', 'resourceVersion': '18'},
-      },
-    );
+        'preconditions': {'uid': 'uid', 'resourceVersion': '1'},
+      });
+    }
     for (final path in [
       '/api/v1/namespaces/work',
       '/api/v1/persistentvolumes/backing',
       '/api/v1/namespaces/work/persistentvolumeclaims',
-      '/apis/apps/v1/namespaces/work/statefulsets/app',
+      '/api/v1/namespaces/work/pods/app',
+      '/apis/batch/v1/namespaces/work/jobs/run',
+      '/apis/rbac.authorization.k8s.io/v1/namespaces/work/roles/admin',
       '/api/v1/namespaces/work/services/app?dryRun=All',
     ]) {
       expect(

@@ -366,7 +366,8 @@ extension _ComposeRollout on ComposeService {
             return null;
           }
         },
-        readKubernetesImages: kube.readImageReferences,
+        readKubernetesImages: () =>
+            kube.readImageReferences(registry: _registry),
       );
       return _runResult(result, 'up', imageHistory: history);
     } finally {

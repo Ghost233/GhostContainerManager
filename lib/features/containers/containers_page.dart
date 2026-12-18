@@ -24,6 +24,7 @@ import '../../ui/components.dart';
 import '../../ui/desktop_layout.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart' hide formatBytes;
+import '../keyboard_shortcuts.dart';
 import '../resource_browser.dart';
 import '../system/readiness_controller.dart';
 import 'container_detail.dart';
@@ -747,11 +748,8 @@ class _ContainersPageState extends State<ContainersPage>
         builder: (context, constraints) {
           final narrow = constraints.maxWidth < kWideDetailBreakpoint;
           final selected = _selected;
-          final list = CallbackShortcuts(
-            bindings: {
-              if (_searchVisible)
-                const SingleActivator(LogicalKeyboardKey.escape): _hideSearch,
-            },
+          final list = EscapeShortcut(
+            onEscape: _searchVisible ? _hideSearch : null,
             child: Column(
               key: const Key('containers-list-pane'),
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -839,9 +837,7 @@ class _ContainersPageState extends State<ContainersPage>
   }
 
   void _hideSearch() {
-    if (!_searchVisible) return;
-    final composing = _search.value.composing;
-    if (composing.isValid && !composing.isCollapsed) return;
+    if (!_searchVisible || isTextInputComposing(_search)) return;
     _search.clear();
     setState(() {
       _searchVisible = false;

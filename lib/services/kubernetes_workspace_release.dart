@@ -94,10 +94,29 @@ extension KubernetesWorkspaceRelease on KubernetesService {
       for (final row in inspection.rows)
         if (row['reason'] == 'eligible') row['id'],
     };
+    if (unavailable.isNotEmpty) {
+      possible.clear();
+    } else {
+      var changed = true;
+      while (changed) {
+        changed = false;
+        for (final row in inspection.rows) {
+          final id = row['id'];
+          if (!possible.contains(id)) continue;
+          final dependsOn = (row['dependsOn'] as List).cast<String>();
+          final requiredTargets = inspection.coRetainTargets[id];
+          if (!dependsOn.every(possible.contains) ||
+              (requiredTargets != null &&
+                  !requiredTargets.every(possible.contains))) {
+            possible.remove(id);
+            changed = true;
+          }
+        }
+      }
+    }
     for (final row in inspection.rows) {
       if (row['reason'] == 'eligible') {
-        final dependsOn = (row['dependsOn'] as List).cast<String>();
-        if (dependsOn.every(possible.contains) && unavailable.isEmpty) {
+        if (possible.contains(row['id'])) {
           candidates.add(row);
           continue;
         }
@@ -368,8 +387,20 @@ String _releaseObjectPath(String namespace, String kind, String name) {
     'Deployment' => ('/apis/apps/v1', 'deployments'),
     'ReplicaSet' => ('/apis/apps/v1', 'replicasets'),
     'StatefulSet' => ('/apis/apps/v1', 'statefulsets'),
+    'DaemonSet' => ('/apis/apps/v1', 'daemonsets'),
+    'ControllerRevision' => ('/apis/apps/v1', 'controllerrevisions'),
+    'CronJob' => ('/apis/batch/v1', 'cronjobs'),
+    'Job' => ('/apis/batch/v1', 'jobs'),
     'Pod' => ('/api/v1', 'pods'),
     'Service' => ('/api/v1', 'services'),
+    'ConfigMap' => ('/api/v1', 'configmaps'),
+    'Secret' => ('/api/v1', 'secrets'),
+    'PersistentVolumeClaim' => ('/api/v1', 'persistentvolumeclaims'),
+    'Ingress' => ('/apis/networking.k8s.io/v1', 'ingresses'),
+    'HorizontalPodAutoscaler' => (
+      '/apis/autoscaling/v2',
+      'horizontalpodautoscalers',
+    ),
     'EndpointSlice' => ('/apis/discovery.k8s.io/v1', 'endpointslices'),
     'Endpoints' => ('/api/v1', 'endpoints'),
     _ => throw const FormatException(),
@@ -401,6 +432,7 @@ class _KubernetesReleaseInspection {
   final WorkspacePowerAction? workspaceAction;
   final bool preauthorized;
   final rows = <Map<String, Object?>>[];
+  final coRetainTargets = <String, Set<String>>{};
 
   Future<void> considerNamespace(
     KubernetesReadSession session,
@@ -408,16 +440,70 @@ class _KubernetesReleaseInspection {
     List<_CleanupKubeObject> objects,
     List<KubernetesTestRun> runs,
     List<JointTestGroup> groups,
-    String? directoryProtection,
-  ) async {
+    String? directoryProtection, {
+    required void Function(String kind, String reason) reportFailure,
+  }) async {
     final target = session.target.id;
     final registrations = {
       for (final record in ownerships)
         if (record.targetId == target &&
             record.namespaceUid == namespace.uid &&
-            (record.kind == 'Deployment' || record.kind == 'Service'))
+            KubernetesServiceOwnership.supportedKinds.contains(record.kind))
           (record.kind, record.name, record.uid): record,
     };
+    if (registrations.isEmpty) return;
+    final combined = List<_CleanupKubeObject>.from(objects);
+    final seenUids = {for (final item in combined) item.uid};
+    var extraReadFailed = false;
+    void addObserved(_CleanupKubeObject item) {
+      if (item.metadata['namespace'] != namespace.name) {
+        throw const FormatException();
+      }
+      if (seenUids.add(item.uid)) combined.add(item);
+    }
+
+    // Fetch registered ConfigMaps and Secrets individually so release never
+    // enumerates unrelated Secrets or pulls system ConfigMaps like kube-root-ca.crt.
+    final seenSingle = <(String, String)>{};
+    for (final record in registrations.values) {
+      if (record.kind != 'ConfigMap' && record.kind != 'Secret') continue;
+      if (!seenSingle.add((record.kind, record.name))) continue;
+      try {
+        final raw = await KubernetesService._getIfPresent(
+          session,
+          _releaseObjectPath(namespace.name, record.kind, record.name),
+        );
+        if (raw != null) addObserved(_CleanupKubeObject(record.kind, raw));
+      } on Object {
+        extraReadFailed = true;
+        reportFailure(record.kind, 'inventoryIncomplete');
+      }
+    }
+    final hasRegisteredHpa = registrations.values.any(
+      (record) => record.kind == 'HorizontalPodAutoscaler',
+    );
+    final hasScalableRegistration = registrations.values.any(
+      (record) => record.kind == 'Deployment' || record.kind == 'StatefulSet',
+    );
+    if (hasRegisteredHpa || hasScalableRegistration) {
+      try {
+        for (final raw in await KubernetesService._list(
+          session,
+          '/apis/autoscaling/v2/namespaces/${namespace.name}/horizontalpodautoscalers',
+        )) {
+          addObserved(_CleanupKubeObject('HorizontalPodAutoscaler', raw));
+        }
+      } on GcmException catch (error) {
+        if (hasRegisteredHpa || error.code != GcmErrorCode.notFound) {
+          extraReadFailed = true;
+          reportFailure('HorizontalPodAutoscaler', 'inventoryIncomplete');
+        }
+      } on Object {
+        extraReadFailed = true;
+        reportFailure('HorizontalPodAutoscaler', 'inventoryIncomplete');
+      }
+    }
+    objects = combined;
     final registered = objects
         .where(
           (item) => registrations.containsKey((item.kind, item.name, item.uid)),
@@ -457,6 +543,7 @@ class _KubernetesReleaseInspection {
         'longTermRetention',
       if (operationPending) 'operationPending',
       if (namespaceInUse) 'workspaceInUse',
+      if (extraReadFailed) 'inventoryIncomplete',
       if (namespace.metadata['deletionTimestamp'] != null ||
           namespace.status['phase'] == 'Terminating')
         'namespaceTerminating',
@@ -494,8 +581,12 @@ class _KubernetesReleaseInspection {
         protections.add('inventoryIncomplete');
       }
     }
+    const pausableKinds = {'Deployment', 'StatefulSet', 'CronJob'};
+    const scalableKinds = {'Deployment', 'StatefulSet'};
     for (final item in registered) {
-      if (workspaceAction != null && item.kind != 'Deployment') continue;
+      if (workspaceAction != null && !pausableKinds.contains(item.kind)) {
+        continue;
+      }
       final id = 'kubernetes:${item.uid}';
       final reasons = [...protections];
       final children = <_CleanupKubeObject>[];
@@ -509,23 +600,39 @@ class _KubernetesReleaseInspection {
           reasons.add('terminating');
         }
         if (item.owners.isNotEmpty) reasons.add('externalController');
-        if (item.kind == 'Deployment' &&
+        if (scalableKinds.contains(item.kind) &&
             item.spec['replicas'] == 0 &&
             workspaceAction != WorkspacePowerAction.resume) {
           reasons.add('scaledZero');
         }
+        if (item.kind == 'CronJob' &&
+            workspaceAction == WorkspacePowerAction.pause &&
+            item.spec['suspend'] == true) {
+          reasons.add('scaledZero');
+        }
         if (workspaceAction case final action?) {
-          final replicas = item.spec['replicas'];
           final generation = item.metadata['generation'];
-          if (replicas is! int ||
-              generation is! int ||
-              generation < 1 ||
-              (action == WorkspacePowerAction.resume
-                  ? replicas != 0
-                  : replicas <= 0) ||
-              item.spec['paused'] == true ||
-              !_deploymentScaleObserved(item, generation, replicas)) {
-            reasons.add('replicasUnverified');
+          if (item.kind == 'CronJob') {
+            final suspended = item.spec['suspend'] == true;
+            if (generation is! int ||
+                generation < 1 ||
+                (action == WorkspacePowerAction.resume
+                    ? !suspended
+                    : suspended)) {
+              reasons.add('replicasUnverified');
+            }
+          } else {
+            final replicas = item.spec['replicas'];
+            if (replicas is! int ||
+                generation is! int ||
+                generation < 1 ||
+                (action == WorkspacePowerAction.resume
+                    ? replicas != 0
+                    : replicas <= 0) ||
+                (item.kind == 'Deployment' && item.spec['paused'] == true) ||
+                !_deploymentScaleObserved(item, generation, replicas)) {
+              reasons.add('replicasUnverified');
+            }
           }
         }
         if (item.kind == 'Service' &&
@@ -540,14 +647,17 @@ class _KubernetesReleaseInspection {
             (row) => row.owners.any((owner) => owner['uid'] == parent.uid),
           )) {
             final owner = child.owners.singleOrNull;
-            final expectedKind = switch (parent.kind) {
-              'Deployment' => 'ReplicaSet',
-              'ReplicaSet' => 'Pod',
-              'Service' => 'EndpointSlice',
-              _ => null,
+            final (expectedKinds, expectedApi) = switch (parent.kind) {
+              'Deployment' => (const {'ReplicaSet'}, 'apps/v1'),
+              'ReplicaSet' => (const {'Pod'}, 'apps/v1'),
+              'StatefulSet' => (const {'Pod', 'ControllerRevision'}, 'apps/v1'),
+              'DaemonSet' => (const {'Pod', 'ControllerRevision'}, 'apps/v1'),
+              'CronJob' => (const {'Job'}, 'batch/v1'),
+              'Job' => (const {'Pod'}, 'batch/v1'),
+              'Service' => (const {'EndpointSlice'}, 'v1'),
+              _ => (const <String>{}, ''),
             };
-            final expectedApi = parent.kind == 'Service' ? 'v1' : 'apps/v1';
-            if (child.kind != expectedKind ||
+            if (!expectedKinds.contains(child.kind) ||
                 owner == null ||
                 owner['name'] != parent.name ||
                 owner['kind'] != parent.kind ||
@@ -566,18 +676,58 @@ class _KubernetesReleaseInspection {
             children.add(child);
           }
         }
-        if ([item, ...children].any(_releaseHasUnsafeStorage)) {
-          reasons.add('storageCascadeUnverified');
+        if (item.kind == 'CronJob') {
+          if (_array(item.status['active'] ?? const []).isNotEmpty ||
+              children.any(
+                (child) => child.kind == 'Job' && _isActiveJob(child),
+              )) {
+            reasons.add('workspaceInUse');
+          }
+          for (final child in children.where((row) => row.kind == 'Job')) {
+            if (runs.any(
+              (run) =>
+                  run.targetId == target &&
+                  run.namespaceUid == namespace.uid &&
+                  run.jobUid == child.uid &&
+                  run.keep,
+            )) {
+              reasons.add('keep');
+            }
+          }
+        }
+        if (item.kind == 'PersistentVolumeClaim') {
+          // PVCs stay retained in B-level workspace release; deletion requires
+          // C-level deep cleanup with per-volume confirmation.
+          reasons.add('persistentData');
+          if (item.owners.isNotEmpty) {
+            reasons.add('statefulStorageCascadeUnverified');
+          }
+          if (item.spec['dataSource'] != null ||
+              item.spec['dataSourceRef'] != null ||
+              !_verifiedBackingVolume(item, objects, namespace.name) ||
+              (_optionalText(item.spec['volumeName']) != null &&
+                  _claimReclaimPolicy(item, objects) != 'Retain')) {
+            reasons.add('storageCascadeUnverified');
+          }
+        } else if ([item, ...children].any(_releaseHasUnsafeStorage)) {
+          reasons.add(
+            item.kind == 'StatefulSet'
+                ? 'statefulStorageCascadeUnverified'
+                : 'storageCascadeUnverified',
+          );
         }
         if (workspaceAction == WorkspacePowerAction.resume &&
+            item.kind != 'CronJob' &&
             children.any((child) => child.kind == 'Pod')) {
           reasons.add('podExitUnverified');
         }
-        final claims = {
-          for (final participant in [item, ...children])
-            for (final (kind, name) in participant.references)
-              if (kind == 'PersistentVolumeClaim') name,
-        };
+        final claims = item.kind == 'PersistentVolumeClaim'
+            ? const <String>{}
+            : {
+                for (final participant in [item, ...children])
+                  for (final (kind, name) in participant.references)
+                    if (kind == 'PersistentVolumeClaim') name,
+              };
         for (final claim in claims) {
           final pvc = objects
               .where(
@@ -592,74 +742,164 @@ class _KubernetesReleaseInspection {
             reasons.add('storageCascadeUnverified');
           }
         }
-        if (item.kind == 'Service') {
-          for (final consumer in objects) {
-            if (consumer.references.contains(('Service', item.name))) {
-              reasons.add('serviceReferenced');
+        switch (item.kind) {
+          case 'Service':
+            var hasSelectedWorkload = false;
+            for (final consumer in objects) {
+              if (consumer == item || children.contains(consumer)) continue;
+              if (consumer.references.contains(('Service', item.name))) {
+                final root = _registeredRoot(consumer, objects, registered);
+                if (root != null &&
+                    const {
+                      'Ingress',
+                      'Deployment',
+                      'StatefulSet',
+                      'DaemonSet',
+                      'CronJob',
+                    }.contains(root.kind)) {
+                  dependsOn.add('kubernetes:${root.uid}');
+                } else {
+                  reasons.add('serviceReferenced');
+                }
+              }
+              if (!_selects(item, consumer)) continue;
+              final root = _workloadOwner(consumer, objects);
+              if (root == null || !registered.contains(root)) {
+                reasons.add('sharedService');
+              } else {
+                hasSelectedWorkload = true;
+                dependsOn.add('kubernetes:${root.uid}');
+              }
             }
-            if (!_selects(item, consumer)) continue;
-            final root = _deploymentOwner(consumer, objects);
-            if (root == null || !registered.contains(root)) {
+            final slices = objects.where(
+              (row) =>
+                  row.kind == 'EndpointSlice' &&
+                  _optionalObject(
+                        row.metadata['labels'],
+                      )['kubernetes.io/service-name'] ==
+                      item.name,
+            );
+            if (slices.any((slice) => !children.contains(slice))) {
               reasons.add('sharedService');
+            }
+            if (!hasSelectedWorkload &&
+                (slices.any(
+                      (slice) =>
+                          _array(slice.raw['endpoints'] ?? const []).isNotEmpty,
+                    ) ||
+                    objects.any(
+                      (row) =>
+                          row.kind == 'Endpoints' &&
+                          row.name == item.name &&
+                          _array(row.raw['subsets'] ?? const []).isNotEmpty,
+                    ))) {
+              reasons.add('dependentEndpoints');
+            }
+          case 'ConfigMap' || 'Secret' || 'PersistentVolumeClaim':
+            for (final consumer in objects) {
+              if (consumer == item || children.contains(consumer)) continue;
+              if (!consumer.references.contains((item.kind, item.name))) {
+                continue;
+              }
+              final root = _registeredRoot(consumer, objects, registered);
+              if (root == null) {
+                reasons.add('referencedByWorkload');
+              } else {
+                dependsOn.add('kubernetes:${root.uid}');
+              }
+            }
+          case 'Ingress':
+            for (final (refKind, refName) in item.references) {
+              if (refKind != 'Service') continue;
+              final service = objects
+                  .where((row) => row.kind == 'Service' && row.name == refName)
+                  .singleOrNull;
+              if (service != null) {
+                if (!registered.contains(service)) {
+                  reasons.add('sharedService');
+                } else if (workspaceAction == null) {
+                  coRetainTargets
+                      .putIfAbsent('kubernetes:${item.uid}', () => <String>{})
+                      .add('kubernetes:${service.uid}');
+                }
+              }
+            }
+          case 'HorizontalPodAutoscaler':
+            final ref = _optionalObject(item.spec['scaleTargetRef']);
+            final targetKind = _optionalText(ref['kind']);
+            final targetName = _optionalText(ref['name']);
+            if (targetKind == null || targetName == null) {
+              reasons.add('exclusiveUseUnknown');
             } else {
-              dependsOn.add('kubernetes:${root.uid}');
+              final targetObject = objects
+                  .where(
+                    (row) => row.kind == targetKind && row.name == targetName,
+                  )
+                  .singleOrNull;
+              if (targetObject != null) {
+                final targetRoot = _registeredRoot(
+                  targetObject,
+                  objects,
+                  registered,
+                );
+                if (targetRoot == null) {
+                  reasons.add('externalController');
+                } else if (workspaceAction == null) {
+                  coRetainTargets
+                      .putIfAbsent('kubernetes:${item.uid}', () => <String>{})
+                      .add('kubernetes:${targetRoot.uid}');
+                }
+              }
             }
-          }
-          final slices = objects.where(
-            (row) =>
-                row.kind == 'EndpointSlice' &&
-                _optionalObject(
-                      row.metadata['labels'],
-                    )['kubernetes.io/service-name'] ==
-                    item.name,
-          );
-          if (slices.any((slice) => !children.contains(slice))) {
-            reasons.add('sharedService');
-          }
-          if (dependsOn.isEmpty &&
-              (slices.any(
-                    (slice) =>
-                        _array(slice.raw['endpoints'] ?? const []).isNotEmpty,
-                  ) ||
-                  objects.any(
-                    (row) =>
-                        row.kind == 'Endpoints' &&
-                        row.name == item.name &&
-                        _array(row.raw['subsets'] ?? const []).isNotEmpty,
-                  ))) {
-            reasons.add('dependentEndpoints');
-          }
-        } else {
-          for (final service in objects.where((row) => row.kind == 'Service')) {
-            if (![
-              item,
-              ...children,
-            ].any((workload) => _selects(service, workload))) {
-              continue;
+          default:
+            for (final service in objects.where(
+              (row) => row.kind == 'Service',
+            )) {
+              final selected = [
+                item,
+                ...children,
+              ].any((workload) => _selects(service, workload));
+              final headlessTarget =
+                  item.kind == 'StatefulSet' &&
+                  item.spec['serviceName'] == service.name;
+              if (!selected && !headlessTarget) continue;
+              if (!registered.contains(service)) {
+                reasons.add('sharedService');
+                continue;
+              }
+              for (final reference in objects) {
+                if (reference.references.contains(('Service', service.name))) {
+                  if (reference == item || children.contains(reference)) {
+                    continue;
+                  }
+                  if (reference.kind == 'Ingress' &&
+                      workspaceAction == null &&
+                      registered.contains(reference)) {
+                    dependsOn.add('kubernetes:${reference.uid}');
+                    continue;
+                  }
+                  reasons.add('sharedService');
+                }
+                if (_selects(service, reference) &&
+                    _workloadOwner(reference, objects) != item) {
+                  reasons.add('sharedService');
+                }
+              }
             }
-            if (!registered.contains(service) ||
-                objects.any(
-                  (reference) =>
-                      reference.references.contains((
-                        'Service',
-                        service.name,
-                      )) ||
-                      (_selects(service, reference) &&
-                          _deploymentOwner(reference, objects) != item),
-                )) {
-              reasons.add('sharedService');
+            for (final hpa in objects.where(
+              (row) =>
+                  row.kind == 'HorizontalPodAutoscaler' &&
+                  _optionalObject(row.spec['scaleTargetRef'])['kind'] ==
+                      item.kind &&
+                  _optionalObject(row.spec['scaleTargetRef'])['name'] ==
+                      item.name,
+            )) {
+              if (workspaceAction == null && registered.contains(hpa)) {
+                dependsOn.add('kubernetes:${hpa.uid}');
+              } else {
+                reasons.add('externalController');
+              }
             }
-          }
-          if (objects.any(
-            (row) =>
-                row.kind == 'HorizontalPodAutoscaler' &&
-                _optionalObject(row.spec['scaleTargetRef'])['kind'] ==
-                    item.kind &&
-                _optionalObject(row.spec['scaleTargetRef'])['name'] ==
-                    item.name,
-          )) {
-            reasons.add('externalController');
-          }
         }
         final registration = registrations[(item.kind, item.name, item.uid)]!;
         final source = await _releaseSource(
@@ -716,23 +956,43 @@ class _KubernetesReleaseInspection {
             references: [
               for (final (kind, name) in item.references) '$kind/$name',
             ],
-            cascade: children.map((child) => child.display).toList(),
+            cascade: [
+              ...children.map((child) => child.display),
+              if (item.kind == 'StatefulSet' &&
+                  _array(item.spec['volumeClaimTemplates'] ?? const [])
+                      .isNotEmpty)
+                'persistentVolumeClaims',
+              if (item.kind == 'PersistentVolumeClaim')
+                'boundPersistentVolumeAndBackingData',
+            ],
           )..addAll({
             'id': id,
             'dependsOn': dependsOn.toList()..sort(),
             'action': reasons.isEmpty
                 ? switch (workspaceAction) {
-                    WorkspacePowerAction.pause => 'scaleDeploymentToZero',
-                    WorkspacePowerAction.resume => 'restoreDeploymentReplicas',
+                    WorkspacePowerAction.pause =>
+                      item.kind == 'CronJob'
+                          ? 'suspendCronJob'
+                          : 'scaleDeploymentToZero',
+                    WorkspacePowerAction.resume =>
+                      item.kind == 'CronJob'
+                          ? 'resumeCronJob'
+                          : 'restoreDeploymentReplicas',
                     null => 'drainAndDeleteKubernetesObject',
                   }
                 : 'retain',
-            if (workspaceAction != null) ..._deploymentPowerState(item),
+            if (item.kind == 'PersistentVolumeClaim')
+              'reclaimPolicy': _claimReclaimPolicy(item, objects),
+            if (workspaceAction != null) ..._workloadPowerState(item),
             'sourceDigest': ?sourceDigest,
             if (workspaceVolumes.isNotEmpty)
               'workspaceVolumes': workspaceVolumes,
-            if (workspaceAction == WorkspacePowerAction.pause)
+            if (workspaceAction == WorkspacePowerAction.pause &&
+                item.kind != 'CronJob')
               'originalReplicas': item.spec['replicas'],
+            if (workspaceAction == WorkspacePowerAction.pause &&
+                item.kind == 'CronJob')
+              'originalSuspend': item.spec['suspend'] == true,
             'children': [
               for (final child
                   in children..sort((a, b) => a.uid.compareTo(b.uid)))
@@ -799,13 +1059,17 @@ Future<({Uri? route, String? digest, Set<String> claims})?> _releaseSource(
     }
     final route = sourceUrl == null ? null : workspaceDrainUri(sourceUrl);
     if (sourceUrl != null && route == null) return null;
+    final spec = _optionalObject(item.body['spec']);
+    final template = item.kind == KubernetesKind.cronJob
+        ? _optionalObject(
+            _optionalObject(
+              _optionalObject(spec['jobTemplate'])['spec'],
+            )['template'],
+          )
+        : _optionalObject(spec['template']);
     return (
       route: route,
-      claims: _podClaimNames(
-        _optionalObject(
-          _optionalObject(_object(item.body['spec'])['template'])['spec'],
-        ),
-      ),
+      claims: _podClaimNames(_optionalObject(template['spec'])),
       digest: captureDigest
           ? sha256
                 .convert(
@@ -831,10 +1095,50 @@ Set<String> _podClaimNames(Map<String, dynamic> podSpec) => {
 };
 
 bool _releaseHasUnsafeStorage(_CleanupKubeObject item) {
+  if (item.kind == 'PersistentVolumeClaim') return true;
+  if (item.kind == 'StatefulSet') {
+    if (_array(item.spec['volumeClaimTemplates'] ?? const []).isNotEmpty) {
+      return true;
+    }
+    final retention = _optionalObject(
+      item.spec['persistentVolumeClaimRetentionPolicy'],
+    );
+    if (retention['whenDeleted'] == 'Delete' ||
+        retention['whenScaled'] == 'Delete') {
+      return true;
+    }
+  }
   final spec = _optionalObject(item.podTemplate['spec']);
   return _array(spec['volumes'] ?? const [])
       .map(_object)
       .any((volume) => volume.containsKey('ephemeral'));
+}
+
+String? _claimReclaimPolicy(
+  _CleanupKubeObject pvc,
+  List<_CleanupKubeObject> objects,
+) {
+  final name = _optionalText(pvc.spec['volumeName']);
+  if (name == null) return null;
+  final volume = objects
+      .where((row) => row.kind == 'PersistentVolume' && row.name == name)
+      .singleOrNull;
+  return volume == null
+      ? null
+      : _optionalText(volume.spec['persistentVolumeReclaimPolicy']);
+}
+
+bool _isActiveJob(_CleanupKubeObject job) {
+  if (job.metadata['deletionTimestamp'] != null) return true;
+  final active = job.status['active'];
+  if (active is int && active > 0) return true;
+  final conditions = _array(job.status['conditions'] ?? const []).map(_object);
+  final finished = conditions.any(
+    (condition) =>
+        (condition['type'] == 'Complete' || condition['type'] == 'Failed') &&
+        condition['status'] == 'True',
+  );
+  return !finished && _optionalText(job.status['completionTime']) == null;
 }
 
 bool _verifiedBackingVolume(
@@ -874,16 +1178,20 @@ bool _selects(_CleanupKubeObject service, _CleanupKubeObject workload) {
       );
 }
 
-_CleanupKubeObject? _deploymentOwner(
+_CleanupKubeObject? _workloadOwner(
   _CleanupKubeObject item,
   List<_CleanupKubeObject> objects,
 ) {
-  _CleanupKubeObject? owner(_CleanupKubeObject child, String kind) {
+  _CleanupKubeObject? owner(
+    _CleanupKubeObject child,
+    String kind,
+    String apiVersion,
+  ) {
     final reference = child.owners.singleOrNull;
     if (reference == null ||
         reference['controller'] != true ||
         reference['kind'] != kind ||
-        reference['apiVersion'] != 'apps/v1') {
+        reference['apiVersion'] != apiVersion) {
       return null;
     }
     return objects
@@ -897,19 +1205,31 @@ _CleanupKubeObject? _deploymentOwner(
   }
 
   return switch (item.kind) {
-    'Deployment' => item,
-    'ReplicaSet' => owner(item, 'Deployment'),
-    'Pod' => _podDeployment(item, owner),
+    'Deployment' || 'StatefulSet' || 'DaemonSet' || 'CronJob' => item,
+    'ReplicaSet' => owner(item, 'Deployment', 'apps/v1'),
+    'Job' => owner(item, 'CronJob', 'batch/v1'),
+    'Pod' =>
+      owner(item, 'StatefulSet', 'apps/v1') ??
+          owner(item, 'DaemonSet', 'apps/v1') ??
+          switch (owner(item, 'ReplicaSet', 'apps/v1')) {
+            final replicaSet? => owner(replicaSet, 'Deployment', 'apps/v1'),
+            null => switch (owner(item, 'Job', 'batch/v1')) {
+              final job? => owner(job, 'CronJob', 'batch/v1'),
+              null => null,
+            },
+          },
     _ => null,
   };
 }
 
-_CleanupKubeObject? _podDeployment(
-  _CleanupKubeObject pod,
-  _CleanupKubeObject? Function(_CleanupKubeObject, String) owner,
+_CleanupKubeObject? _registeredRoot(
+  _CleanupKubeObject consumer,
+  List<_CleanupKubeObject> objects,
+  List<_CleanupKubeObject> registered,
 ) {
-  final replicaSet = owner(pod, 'ReplicaSet');
-  return replicaSet == null ? null : owner(replicaSet, 'Deployment');
+  if (registered.contains(consumer)) return consumer;
+  final root = _workloadOwner(consumer, objects);
+  return root != null && registered.contains(root) ? root : null;
 }
 
 Future<List<_CleanupKubeObject>> _additionalObjects(
