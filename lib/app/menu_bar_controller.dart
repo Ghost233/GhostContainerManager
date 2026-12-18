@@ -181,6 +181,8 @@ class MenuBarController extends ChangeNotifier {
   final MenuBarChannel _channel;
   final StreamController<String> _navigation =
       StreamController<String>.broadcast();
+  final StreamController<String> _containerNavigation =
+      StreamController<String>.broadcast();
   final StreamController<String> _actionErrors =
       StreamController<String>.broadcast();
 
@@ -201,6 +203,7 @@ class MenuBarController extends ChangeNotifier {
   String get defaultStartPage => _defaultStartPage;
   String? get lastError => _lastError;
   Stream<String> get navigationRequests => _navigation.stream;
+  Stream<String> get containerNavigationRequests => _containerNavigation.stream;
   Stream<String> get actionErrors => _actionErrors.stream;
 
   Future<void> initialize() async {
@@ -351,6 +354,10 @@ class MenuBarController extends ChangeNotifier {
         if (!_navigation.isClosed) _navigation.add('设置');
       case MenuBarActionType.showContainers:
         if (!_navigation.isClosed) _navigation.add('容器');
+        final id = action.containerId;
+        if (id != null && id.isNotEmpty && !_containerNavigation.isClosed) {
+          _containerNavigation.add(id);
+        }
       case MenuBarActionType.stopContainer:
         final id = action.containerId;
         if (id != null) unawaited(stopContainer(id));
@@ -365,6 +372,7 @@ class MenuBarController extends ChangeNotifier {
     unawaited(_actionSubscription?.cancel());
     _channel.dispose();
     unawaited(_navigation.close());
+    unawaited(_containerNavigation.close());
     unawaited(_actionErrors.close());
     super.dispose();
   }

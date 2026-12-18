@@ -816,6 +816,15 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
 
     await tester.tap(find.byKey(const Key('container-detail-toggle')));
+    await tester.pumpAndSettle();
+    expect(find.text('停止容器'), findsOneWidget);
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '停止'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
 
@@ -1306,4 +1315,212 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('新建容器'), findsOneWidget);
   });
+
+  testWidgets('新建容器在高级折叠状态下遇到非法引号显示内联错误而非抛异常', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final fake = FakeContainerBridge()
+      ..images = [imagePayload('docker.io/library/nginx:latest')];
+    await _pumpPage(tester, fake);
+
+    await tester.tap(find.byTooltip('新建容器').first);
+    await tester.pumpAndSettle();
+    await _selectLocalImage(tester, 'docker.io/library/nginx:latest');
+    await tester.enterText(find.byKey(const Key('create-name-field')), 'bad-q');
+
+    // Expand 高级, enter malformed command, collapse 高级 again, then submit.
+    await tester.tap(find.text('高级'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('create-command-field')),
+      'echo "unterminated',
+    );
+    await tester.tap(find.text('高级'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(FilledButton, '创建'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('新建容器'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('引号'), findsOneWidget);
+  });
+
+  testWidgets('ContainerLogTab 按 active 取消/重启日志流、容忍流错误并安全高亮 \\u0130', (
+    tester,
+  ) async {
+    final controllers = <StreamController<BridgeLogEvent>>[];
+    var cancelledCount = 0;
+    final bridge = _StreamLogBridge(() {
+      final controller = StreamController<BridgeLogEvent>(
+        onCancel: () => cancelledCount++,
+      );
+      controllers.add(controller);
+      return controller.stream;
+    });
+    final service = ContainerService(bridge: bridge);
+    addTearDown(service.dispose);
+    addTearDown(() async {
+      for (final controller in controllers) {
+        if (!controller.isClosed) await controller.close();
+      }
+    });
+
+    Widget buildTab(bool active) => MaterialApp(
+      theme: GcmColors.desktopTheme(Brightness.light, null),
+      home: Scaffold(
+        body: ContainerLogTab(
+          service: service,
+          containerId: 'web-1',
+          active: active,
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(buildTab(true));
+    await tester.pump();
+    expect(controllers, hasLength(1));
+
+    // Turkish dotted capital I changes UTF-16 length when lowercased.
+    controllers[0].add(
+      BridgeLogEvent.data(
+        source: 'stdout',
+        bytes: utf8.encode('\u0130\u0130\u0130needle\n'),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.enterText(
+      find.byWidgetPredicate(
+        (w) => w is TextField && w.decoration?.hintText == '搜索日志',
+      ),
+      'needle',
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+
+    // Stream error is surfaced gracefully without uncaught exception.
+    controllers[0].addError(StateError('log stream failed'));
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+
+    // Switching inactive cancels stream; switching active starts a new one.
+    await tester.pumpWidget(buildTab(false));
+    await tester.pump();
+    expect(cancelledCount, 1);
+
+    await tester.pumpWidget(buildTab(true));
+    await tester.pump();
+    expect(controllers, hasLength(2));
+  });
+
+  testWidgets('ContainerDetailView 仅在统计标签激活时设置 statsTarget，切走即清理', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final bridge = _twoContainers();
+    final service = _TrackingStatsContainerService(bridge: bridge);
+    addTearDown(service.dispose);
+    final readiness = ReadinessController(
+      systemService: SystemService(bridge: bridge),
+      bridge: bridge,
+    );
+    await readiness.refresh();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ContainersPage(
+            service: service,
+            controller: readiness,
+            onOpenRuntime: () {},
+            managePolling: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('web-frontend'));
+    await tester.pumpAndSettle();
+    expect(service.setTargets.whereType<String>(), isEmpty);
+
+    await tester.tap(find.text('统计'));
+    await tester.pump();
+    expect(service.setTargets, contains('web-frontend'));
+
+    await tester.tap(find.text('概览'));
+    await tester.pump();
+    expect(service.clearedTargets, contains('web-frontend'));
+  });
+
+  testWidgets('批量选择跳过折叠隐藏的已停止容器，搜索变化时裁剪已选项', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final fake = FakeContainerBridge()
+      ..images = [imagePayload('docker.io/library/nginx:latest')]
+      ..containers = [
+        snapshotPayload(id: 'alpha-run'),
+        snapshotPayload(id: 'beta-run'),
+        snapshotPayload(id: 'gamma-stop', status: 'stopped', startedAt: null),
+      ];
+    await _pumpPage(tester, fake);
+
+    await tester.tap(find.byKey(const Key('containers-toolbar-more')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('批量选择'));
+    await tester.pumpAndSettle();
+
+    // Stopped section is collapsed by default: only 2 running containers selected.
+    await tester.tap(find.text('全选可选'));
+    await tester.pump();
+    expect(find.text('已选 2 项'), findsOneWidget);
+
+    // Filtering narrows selection to matching visible rows only.
+    await tester.tap(find.byTooltip('搜索容器'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byWidgetPredicate(
+        (w) => w is TextField && w.decoration?.hintText == '名称、镜像或目录',
+      ),
+      'alpha',
+    );
+    await tester.pump();
+    expect(find.text('已选 1 项'), findsOneWidget);
+  });
+}
+
+class _StreamLogBridge extends FakeContainerBridge {
+  _StreamLogBridge(this._factory);
+  final Stream<BridgeLogEvent> Function() _factory;
+
+  @override
+  Stream<BridgeLogEvent> containerLogs(String id, {int? tail = 500}) =>
+      _factory();
+}
+
+class _TrackingStatsContainerService extends ContainerService {
+  _TrackingStatsContainerService({required super.bridge});
+  final List<String?> setTargets = <String?>[];
+  final List<String> clearedTargets = <String>[];
+
+  @override
+  void setStatsTarget(String? id) {
+    setTargets.add(id);
+    super.setStatsTarget(id);
+  }
+
+  @override
+  void clearStatsTarget(String id) {
+    clearedTargets.add(id);
+    super.clearStatsTarget(id);
+  }
 }

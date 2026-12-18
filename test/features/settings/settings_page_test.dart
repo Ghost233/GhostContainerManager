@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ghost_container_manager/services/app_constants.dart';
 import 'package:ghost_container_manager/app/menu_bar_controller.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/features/settings/mcp_settings_controller.dart';
@@ -28,6 +31,8 @@ class _FakeProjects implements ProjectService {
   Object? writeError;
   Completer<void>? pendingWrite;
   int writeCalls = 0;
+  final List<String> probedPaths = <String>[];
+  Set<String> failingPaths = const {};
 
   @override
   Future<List<String>> registeredCleanupDirectories() async {
@@ -37,6 +42,10 @@ class _FakeProjects implements ProjectService {
 
   @override
   Future<DirectoryCleanupPolicy> readDirectoryCleanupPolicy(String path) async {
+    probedPaths.add(path);
+    if (failingPaths.contains(path)) {
+      throw const GcmException(GcmErrorCode.notFound, '目录不存在');
+    }
     if (readError case final error?) throw error;
     return DirectoryCleanupPolicy(
       path: path,
@@ -57,6 +66,21 @@ class _FakeProjects implements ProjectService {
     if (writeError case final error?) throw error;
     if (enabled != revision.isEven) revision++;
   }
+}
+
+class _RunningMcpController extends McpSettingsController {
+  _RunningMcpController({
+    required super.systemService,
+    required super.containerService,
+  }) : super() {
+    enabled = true;
+  }
+
+  @override
+  bool get running => true;
+
+  @override
+  String get endpoint => 'http://127.0.0.1:35731/mcp';
 }
 
 McpSettingsController _controller() {
@@ -568,5 +592,76 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<SwitchListTile>(toggleFinder).value, isFalse);
     expect(find.textContaining('拒绝写入'), findsOneWidget);
+  });
+
+  testWidgets('全局策略探针在已登记目录全部失败时回退 HOME；MCP 提供分拆 Claude/Codex 复制与路径展示', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    String? copied;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied = (call.arguments as Map)['text'] as String?;
+          }
+          return null;
+        });
+
+    final fallbackHome = Platform.environment['HOME'] ?? '/';
+    final projects = _FakeProjects()
+      ..directories = const ['/missing/one', '/missing/two']
+      ..failingPaths = const {'/missing/one', '/missing/two'}
+      ..revision = 2;
+    final bridge = FakeContainerBridge();
+    final mcp = _RunningMcpController(
+      systemService: SystemService(bridge: bridge),
+      containerService: ContainerService(bridge: bridge),
+    );
+    addTearDown(mcp.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SettingsPage(mcp: mcp, menuBar: _menuBar(), projects: projects),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(projects.probedPaths, [
+      '/missing/one',
+      '/missing/two',
+      fallbackHome,
+    ]);
+    final toggle = tester.widget<SwitchListTile>(
+      find.byKey(const Key('settings-global-auto-reclaim')),
+    );
+    expect(toggle.value, isTrue);
+    expect(toggle.onChanged, isNotNull);
+
+    await tester.tap(find.byKey(const Key('mcp-copy-config')));
+    await tester.pump();
+    final decoded = jsonDecode(copied!) as Map<String, Object?>;
+    final servers = decoded['mcpServers']! as Map<String, Object?>;
+    final server = servers['ghost-container-manager']! as Map<String, Object?>;
+    expect(server['url'], 'http://127.0.0.1:35731/mcp');
+
+    await tester.tap(find.byKey(const Key('mcp-copy-codex-config')));
+    await tester.pump();
+    expect(
+      copied,
+      '[mcp_servers.ghost-container-manager]\nurl = "http://127.0.0.1:35731/mcp"',
+    );
+
+    const proxyPath =
+        '/Applications/Ghost Container Manager.app/Contents/MacOS/gcm-mcp-proxy';
+    final endpointPath =
+        '${(Platform.environment['HOME'] ?? '').isEmpty ? '~' : Platform.environment['HOME']}/Library/Application Support/$applicationBundleId/mcp-endpoint.json';
+    expect(find.byKey(const Key('copy-value-$proxyPath')), findsOneWidget);
+    expect(find.byKey(Key('copy-value-$endpointPath')), findsOneWidget);
   });
 }

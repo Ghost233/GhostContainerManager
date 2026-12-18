@@ -88,9 +88,11 @@ class _ContainersPageState extends State<ContainersPage> {
   int _detailRequest = 0;
   bool _rawView = false;
   Map<String, String> _owners = const {};
+  late bool _ownersLoaded = widget.directoryRegistry == null;
   bool _ownershipError = false;
   bool _multiSelect = false;
   bool _batchBusy = false;
+  bool _pruning = false;
   final Set<String> _selectedBatchIds = <String>{};
   String? _pendingSelectContainerId;
   String? _pendingRunImage;
@@ -130,6 +132,15 @@ class _ContainersPageState extends State<ContainersPage> {
       );
       widget.selectContainerId?.addListener(_handleSelectContainerRequest);
       _handleSelectContainerRequest();
+    }
+    if (oldWidget.directoryRegistry != widget.directoryRegistry) {
+      _owners = const {};
+      _ownershipError = false;
+      _ownersLoaded = widget.directoryRegistry == null;
+      _pruneBatchSelection();
+      if (_ready && widget.directoryRegistry != null) {
+        unawaited(_loadOwners());
+      }
     }
     if (oldWidget.runImageRequest != widget.runImageRequest) {
       oldWidget.runImageRequest?.removeListener(_handleRunImageRequest);
@@ -194,6 +205,7 @@ class _ContainersPageState extends State<ContainersPage> {
             _searchVisible = false;
           }
           _selectedIdentity = _identity(row);
+          _pruneBatchSelection();
         });
         return;
       }
@@ -282,6 +294,7 @@ class _ContainersPageState extends State<ContainersPage> {
       if (!mounted) return;
       setState(() {
         _owners = owners;
+        _ownersLoaded = true;
         _ownershipError = false;
         _pruneBatchSelection();
       });
@@ -289,6 +302,7 @@ class _ContainersPageState extends State<ContainersPage> {
       if (!mounted) return;
       setState(() {
         _owners = const {};
+        _ownersLoaded = true;
         _ownershipError = true;
         _pruneBatchSelection();
       });
@@ -439,8 +453,10 @@ class _ContainersPageState extends State<ContainersPage> {
   }
 
   Future<void> _pruneStopped() async {
+    if (_pruning) return;
     final choice = await showContainerPruneDialog(context);
-    if (!mounted || choice == null) return;
+    if (!mounted || choice == null || _pruning) return;
+    setState(() => _pruning = true);
     try {
       final result = await widget.service.pruneStopped(
         labelFilter: choice.labelFilter,
@@ -459,7 +475,19 @@ class _ContainersPageState extends State<ContainersPage> {
       unawaited(_refresh());
     } catch (error) {
       _showActionError(error);
+    } finally {
+      if (mounted) setState(() => _pruning = false);
     }
+  }
+
+  bool _isRowVisible(ContainerSnapshotInfo row) {
+    if (!_matches(row)) return false;
+    if (_rawView || row.state != ContainerState.stopped) return true;
+    if (_query.isNotEmpty || _layout.stoppedExpanded) return true;
+    return _abnormal(row) ||
+        _activities.containsKey(row.id) ||
+        _identity(row) == _createdIdentity ||
+        _identity(row) == _selectedIdentity;
   }
 
   bool _isBatchEligible(ContainerSnapshotInfo row) {
@@ -468,7 +496,10 @@ class _ContainersPageState extends State<ContainersPage> {
     if (row.labels['com.ghost233.resource.role']?.isNotEmpty == true) {
       return false;
     }
-    if (widget.directoryRegistry != null && _ownershipError) return false;
+    if (widget.directoryRegistry != null &&
+        (!_ownersLoaded || _ownershipError)) {
+      return false;
+    }
     if (row.dockerId != null && _owners.containsKey(row.dockerId)) return false;
     if (_activities.containsKey(row.id) ||
         row.state == ContainerState.stopping) {
@@ -481,7 +512,7 @@ class _ContainersPageState extends State<ContainersPage> {
     if (_selectedBatchIds.isEmpty) return;
     final eligible = {
       for (final row in _snapshot)
-        if (_isBatchEligible(row)) _identity(row),
+        if (_isRowVisible(row) && _isBatchEligible(row)) _identity(row),
     };
     _selectedBatchIds.retainAll(eligible);
   }
@@ -687,13 +718,19 @@ class _ContainersPageState extends State<ContainersPage> {
         builder: (context, constraints) {
           final narrow = constraints.maxWidth < kWideDetailBreakpoint;
           final selected = _selected;
-          final list = Column(
-            key: const Key('containers-list-pane'),
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _buildToolbar(context),
-              Expanded(child: _buildBody(context)),
-            ],
+          final list = CallbackShortcuts(
+            bindings: {
+              if (_searchVisible)
+                const SingleActivator(LogicalKeyboardKey.escape): _hideSearch,
+            },
+            child: Column(
+              key: const Key('containers-list-pane'),
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _buildToolbar(context),
+                Expanded(child: _buildBody(context)),
+              ],
+            ),
           );
           final detail = selected == null
               ? const _DetailEmptyState()
@@ -721,8 +758,6 @@ class _ContainersPageState extends State<ContainersPage> {
           );
           return CallbackShortcuts(
             bindings: {
-              if (_searchVisible)
-                const SingleActivator(LogicalKeyboardKey.escape): _hideSearch,
               const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
                   _focusSearch,
               const SingleActivator(LogicalKeyboardKey.keyF, control: true):
@@ -776,8 +811,13 @@ class _ContainersPageState extends State<ContainersPage> {
 
   void _hideSearch() {
     if (!_searchVisible) return;
+    final composing = _search.value.composing;
+    if (composing.isValid && !composing.isCollapsed) return;
     _search.clear();
-    setState(() => _searchVisible = false);
+    setState(() {
+      _searchVisible = false;
+      _pruneBatchSelection();
+    });
     _searchButtonFocus.requestFocus();
   }
 
@@ -817,7 +857,10 @@ class _ContainersPageState extends State<ContainersPage> {
                   tooltip: '容器视图',
                   padding: EdgeInsets.zero,
                   icon: const Icon(Icons.filter_list, size: 17),
-                  onSelected: (value) => setState(() => _rawView = value),
+                  onSelected: (value) => setState(() {
+                    _rawView = value;
+                    _pruneBatchSelection();
+                  }),
                   itemBuilder: (_) => [
                     CheckedPopupMenuItem(
                       value: false,
@@ -849,9 +892,14 @@ class _ContainersPageState extends State<ContainersPage> {
                   itemBuilder: (_) => [
                     PopupMenuItem(
                       value: 'toggle-multi',
+                      enabled: _multiSelect || _ownersLoaded,
                       child: Text(_multiSelect ? '退出批量选择' : '批量选择'),
                     ),
-                    const PopupMenuItem(value: 'prune', child: Text('清理已停止容器')),
+                    PopupMenuItem(
+                      value: 'prune',
+                      enabled: !_pruning,
+                      child: Text(_pruning ? '正在清理已停止容器…' : '清理已停止容器'),
+                    ),
                   ],
                 ),
               ),
@@ -897,7 +945,7 @@ class _ContainersPageState extends State<ContainersPage> {
     final theme = Theme.of(context);
     final hasSelection = _selectedBatchIds.isNotEmpty;
     final eligibleVisible = _snapshot
-        .where((row) => _matches(row) && _isBatchEligible(row))
+        .where((row) => _isRowVisible(row) && _isBatchEligible(row))
         .toList(growable: false);
     return Material(
       color: theme.colorScheme.surfaceContainerLow,
@@ -974,6 +1022,7 @@ class _ContainersPageState extends State<ContainersPage> {
 
   void _searchChanged() => setState(() {
     if (_selected == null) _selectedIdentity = null;
+    _pruneBatchSelection();
   });
 
   Widget _buildBody(BuildContext context) {
@@ -1018,6 +1067,9 @@ class _ContainersPageState extends State<ContainersPage> {
                 ? () {
                     _createdIdentity = null;
                     _layout.setStoppedExpanded(!shownStopped);
+                    if (shownStopped) {
+                      setState(_pruneBatchSelection);
+                    }
                   }
                 : null,
           ),

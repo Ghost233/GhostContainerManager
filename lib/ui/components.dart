@@ -157,6 +157,14 @@ class MaskedValue extends StatefulWidget {
 class _MaskedValueState extends State<MaskedValue> {
   bool _shown = false;
 
+  @override
+  void didUpdateWidget(covariant MaskedValue oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.value != widget.value && _shown) {
+      _shown = false;
+    }
+  }
+
   Future<void> _copy(BuildContext context) async {
     await Clipboard.setData(ClipboardData(text: widget.value));
     if (context.mounted) {

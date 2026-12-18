@@ -391,12 +391,14 @@ class InlineHistoryBatchSection extends StatefulWidget {
     required this.paths,
     required this.onClose,
     this.onChanged,
+    this.onBusyChanged,
   });
 
   final ProjectService service;
   final List<String> paths;
   final VoidCallback onClose;
   final VoidCallback? onChanged;
+  final ValueChanged<bool>? onBusyChanged;
 
   @override
   State<InlineHistoryBatchSection> createState() =>
@@ -410,9 +412,28 @@ class _InlineHistoryBatchSectionState extends State<InlineHistoryBatchSection> {
   bool _busy = false;
   String? _error;
 
+  void _setBusy(bool value) {
+    if (_busy == value) return;
+    _busy = value;
+    widget.onBusyChanged?.call(value);
+  }
+
+  @override
+  void dispose() {
+    if (_busy) {
+      final notify = widget.onBusyChanged;
+      _busy = false;
+      if (notify != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => notify(false));
+      }
+    }
+    super.dispose();
+  }
+
   Future<void> _preview() async {
+    if (_busy) return;
     setState(() {
-      _busy = true;
+      _setBusy(true);
       _error = null;
       _results = null;
       _plannedGroups = null;
@@ -427,17 +448,17 @@ class _InlineHistoryBatchSectionState extends State<InlineHistoryBatchSection> {
         setState(() => _error = '无法生成跨目录历史预览：$error');
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _setBusy(false));
     }
   }
 
   Future<void> _execute(Map<int, Set<String>> selectedByGroup) async {
     final groups = _plannedGroups;
-    if (groups == null) return;
+    if (_busy || groups == null) return;
     final selection = resolveBatchApprovals(groups, selectedByGroup);
     if (selection.isEmpty) return;
     setState(() {
-      _busy = true;
+      _setBusy(true);
       _error = null;
     });
     try {
@@ -457,7 +478,7 @@ class _InlineHistoryBatchSectionState extends State<InlineHistoryBatchSection> {
         setState(() => _error = '无法完成历史回收，请核对回收记录并重新预览：$error');
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _setBusy(false));
     }
   }
 

@@ -9,10 +9,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../app/menu_bar_controller.dart';
+import '../../app/refresh_scope.dart';
 import '../../mcp/tool_audit.dart';
 import '../../services/app_constants.dart';
 import '../../services/errors.dart';
 import '../../services/project_service.dart';
+import '../../services/resource_events.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/desktop_layout.dart';
@@ -287,12 +289,22 @@ class _ReclamationPolicySection extends StatefulWidget {
       _ReclamationPolicySectionState();
 }
 
-class _ReclamationPolicySectionState extends State<_ReclamationPolicySection> {
+class _ReclamationPolicySectionState extends State<_ReclamationPolicySection>
+    with AppRefreshSubscriber<_ReclamationPolicySection> {
   int _generation = 0;
   bool _loading = true;
   bool _busy = false;
   bool? _enabled;
   String? _error;
+
+  @override
+  Set<ResourceDomain> get refreshDomains => const {ResourceDomain.projects};
+
+  @override
+  void onAppRefresh(Set<ResourceDomain> domains) {
+    if (_loading || _busy) return;
+    unawaited(_loadPolicy());
+  }
 
   @override
   void initState() {
@@ -323,9 +335,10 @@ class _ReclamationPolicySectionState extends State<_ReclamationPolicySection> {
     try {
       final paths = await widget.projects.registeredCleanupDirectories();
       if (!mounted || generation != _generation) return;
+      final fallbackHome = Platform.environment['HOME'] ?? '/';
       final probes = <String>[
         ...paths,
-        if (paths.isEmpty) Platform.environment['HOME'] ?? '/',
+        if (!paths.contains(fallbackHome)) fallbackHome,
       ];
       Object? lastError;
       for (final probe in probes) {
@@ -462,7 +475,16 @@ class _McpSection extends StatelessWidget {
 
   final McpSettingsController mcp;
 
-  static String _mcpConfigSnippet(String endpoint) {
+  static const String _stdioProxyPath =
+      '/Applications/Ghost Container Manager.app/Contents/MacOS/gcm-mcp-proxy';
+
+  static String get _endpointFilePath {
+    final home = Platform.environment['HOME'] ?? '';
+    return '${home.isEmpty ? '~' : home}/Library/Application Support/'
+        '$applicationBundleId/mcp-endpoint.json';
+  }
+
+  static String _claudeConfigSnippet(String endpoint) {
     return const JsonEncoder.withIndent('  ').convert(<String, Object?>{
       'mcpServers': <String, Object?>{
         'ghost-container-manager': <String, Object?>{
@@ -471,6 +493,11 @@ class _McpSection extends StatelessWidget {
         },
       },
     });
+  }
+
+  static String _codexConfigSnippet(String endpoint) {
+    return '[mcp_servers.ghost-container-manager]\n'
+        'url = ${jsonEncode(endpoint)}';
   }
 
   Future<void> _copyText(BuildContext context, String text) async {
@@ -538,14 +565,49 @@ class _McpSection extends StatelessWidget {
                       ),
                       OutlinedButton.icon(
                         key: const Key('mcp-copy-config'),
-                        onPressed: () =>
-                            _copyText(context, _mcpConfigSnippet(mcp.endpoint)),
+                        onPressed: () => _copyText(
+                          context,
+                          _claudeConfigSnippet(mcp.endpoint),
+                        ),
                         icon: const Icon(Icons.code, size: 14),
-                        label: const Text('复制 Claude/Codex 配置'),
+                        label: const Text('复制 Claude JSON'),
+                      ),
+                      OutlinedButton.icon(
+                        key: const Key('mcp-copy-codex-config'),
+                        onPressed: () => _copyText(
+                          context,
+                          _codexConfigSnippet(mcp.endpoint),
+                        ),
+                        icon: const Icon(Icons.code, size: 14),
+                        label: const Text('复制 Codex TOML'),
                       ),
                     ],
                   ),
                 ],
+                const SizedBox(height: 12),
+                Text(
+                  'stdio 瘦代理 (gcm-mcp-proxy)',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: GcmColors.textSecondary(context),
+                  ),
+                ),
+                const SizedBox(height: 2),
+                const Tooltip(
+                  message: _stdioProxyPath,
+                  child: CopyValue(value: _stdioProxyPath),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '端点发现文件 (mcp-endpoint.json)',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: GcmColors.textSecondary(context),
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Tooltip(
+                  message: _endpointFilePath,
+                  child: CopyValue(value: _endpointFilePath),
+                ),
                 if (mcp.busy) const Text('正在应用 MCP 设置…'),
                 if (mcp.lastError case final message?) ...[
                   const SizedBox(height: 8),

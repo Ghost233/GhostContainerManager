@@ -580,30 +580,38 @@ class _ComposeUpOptionsDialogState extends State<ComposeUpOptionsDialog> {
       _busy = true;
       _error = null;
     });
-    final failure = await widget.onSubmit(
-      ComposeUpRequest(
-        input: input,
-        path: _dryRun && directory.isEmpty ? null : directory,
-        services: services,
-        noDeps: _noDeps,
-        wait: _wait,
-        build: _build,
-        noBuild: _noBuild,
-        dryRun: _dryRun,
-        forceRecreate: _forceRecreate,
-        pull: _protectRollout ? 'never' : _pull,
-        protectRollout: _protectRollout,
-      ),
-    );
-    if (!mounted) return;
-    if (failure != null) {
-      setState(() {
-        _busy = false;
-        _error = composeErrorText(failure);
-      });
-      return;
+    var succeeded = false;
+    try {
+      final failure = await widget.onSubmit(
+        ComposeUpRequest(
+          input: input,
+          path: _dryRun && directory.isEmpty ? null : directory,
+          services: services,
+          noDeps: _noDeps,
+          wait: _wait,
+          build: _build,
+          noBuild: _noBuild,
+          dryRun: _dryRun,
+          forceRecreate: _forceRecreate,
+          pull: _protectRollout ? 'never' : _pull,
+          protectRollout: _protectRollout,
+        ),
+      );
+      if (!mounted) return;
+      if (failure != null) {
+        setState(() => _error = composeErrorText(failure));
+      } else {
+        succeeded = true;
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _error = composeErrorText(error));
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
-    Navigator.of(context).pop(true);
+    if (mounted && succeeded) {
+      Navigator.of(context).pop(true);
+    }
   }
 
   @override
@@ -739,6 +747,7 @@ class _ComposeUpOptionsDialogState extends State<ComposeUpOptionsDialog> {
               ),
               const SizedBox(height: 8),
               DropdownButtonFormField<String?>(
+                key: ValueKey('pull-$_protectRollout'),
                 initialValue: _protectRollout ? 'never' : _pull,
                 decoration: const InputDecoration(labelText: '镜像拉取策略 (--pull)'),
                 items: const [
@@ -932,7 +941,7 @@ class _ComposeExecDialogState extends State<ComposeExecDialog> {
       setState(() => _error = '命令中存在未闭合的引号或转义符。');
       return;
     }
-    if (args.isEmpty) {
+    if (args.isEmpty || args.first.isEmpty) {
       setState(() => _error = '请输入要执行的命令。');
       return;
     }
@@ -981,107 +990,111 @@ class _ComposeExecDialogState extends State<ComposeExecDialog> {
             if (result.stdout.isNotEmpty) result.stdout,
             if (result.stderr.isNotEmpty) result.stderr,
           ].join('\n');
-    return AlertDialog(
-      constraints: const BoxConstraints(maxWidth: 520),
-      insetPadding: const EdgeInsets.all(24),
-      scrollable: true,
-      title: Text('执行命令 · ${widget.serviceName}'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          TextField(
-            controller: _command,
-            enabled: !_running,
-            autofocus: true,
-            style: monoTextStyle(context),
-            decoration: const InputDecoration(
-              labelText: '命令参数',
-              hintText: 'env 或 sh -c "echo ok"',
-              helperText: '非 TTY argv 直接执行，支持单双引号',
+    return PopScope(
+      canPop: !_running,
+      child: AlertDialog(
+        constraints: const BoxConstraints(maxWidth: 520),
+        insetPadding: const EdgeInsets.all(24),
+        scrollable: true,
+        title: Text('执行命令 · ${widget.serviceName}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _command,
+              enabled: !_running,
+              autofocus: true,
+              style: monoTextStyle(context),
+              decoration: const InputDecoration(
+                labelText: '命令参数',
+                hintText: 'env 或 sh -c "echo ok"',
+                helperText: '非 TTY argv 直接执行，支持单双引号',
+              ),
+              onSubmitted: (_) => _execute(),
             ),
-            onSubmitted: (_) => _execute(),
-          ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _index,
-            enabled: !_running,
-            keyboardType: TextInputType.number,
-            style: monoTextStyle(context),
-            decoration: const InputDecoration(
-              labelText: '副本序号 --index（可选）',
-              hintText: '1',
-            ),
-          ),
-          if (_running) ...[
             const SizedBox(height: 8),
-            const LinearProgressIndicator(),
-          ],
-          if (_error case final error?) ...[
-            const SizedBox(height: 8),
-            SelectableText(
-              error,
-              style: TextStyle(color: theme.colorScheme.error),
+            TextField(
+              controller: _index,
+              enabled: !_running,
+              keyboardType: TextInputType.number,
+              style: monoTextStyle(context),
+              decoration: const InputDecoration(
+                labelText: '副本序号 --index（可选）',
+                hintText: '1',
+              ),
             ),
-          ],
-          if (result != null) ...[
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Text(
-                  'exit ${result.exitCode}',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: result.exitCode == 0
-                        ? GcmColors.stateColorOf(context, 'running')
-                        : GcmColors.stateFailed(context),
-                  ),
-                ),
-                if (result.stdoutTruncated || result.stderrTruncated) ...[
-                  const SizedBox(width: 8),
+            if (_running) ...[
+              const SizedBox(height: 8),
+              const LinearProgressIndicator(),
+            ],
+            if (_error case final error?) ...[
+              const SizedBox(height: 8),
+              SelectableText(
+                error,
+                style: TextStyle(color: theme.colorScheme.error),
+              ),
+            ],
+            if (result != null) ...[
+              const SizedBox(height: 12),
+              Row(
+                children: [
                   Text(
-                    '（输出已截断）',
+                    'exit ${result.exitCode}',
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.error,
+                      color: result.exitCode == 0
+                          ? GcmColors.stateColorOf(context, 'running')
+                          : GcmColors.stateFailed(context),
                     ),
                   ),
+                  if (result.stdoutTruncated || result.stderrTruncated) ...[
+                    const SizedBox(width: 8),
+                    Text(
+                      '（输出已截断）',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.error,
+                      ),
+                    ),
+                  ],
+                  const Spacer(),
+                  IconButton(
+                    tooltip: '复制输出',
+                    onPressed: combined.isEmpty
+                        ? null
+                        : () =>
+                              Clipboard.setData(ClipboardData(text: combined)),
+                    icon: const Icon(Icons.copy, size: 16),
+                  ),
                 ],
-                const Spacer(),
-                IconButton(
-                  tooltip: '复制输出',
-                  onPressed: combined.isEmpty
-                      ? null
-                      : () => Clipboard.setData(ClipboardData(text: combined)),
-                  icon: const Icon(Icons.copy, size: 16),
-                ),
-              ],
-            ),
-            Container(
-              constraints: const BoxConstraints(maxHeight: 240),
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainerLow,
-                borderRadius: BorderRadius.circular(6),
               ),
-              child: SingleChildScrollView(
-                child: SelectableText(
-                  combined.isEmpty ? '（无输出）' : combined,
-                  style: monoTextStyle(context),
+              Container(
+                constraints: const BoxConstraints(maxHeight: 240),
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: SingleChildScrollView(
+                  child: SelectableText(
+                    combined.isEmpty ? '（无输出）' : combined,
+                    style: monoTextStyle(context),
+                  ),
                 ),
               ),
-            ),
+            ],
           ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: _running ? null : () => Navigator.of(context).pop(),
+            child: const Text('关闭'),
+          ),
+          FilledButton(
+            onPressed: _running ? null : _execute,
+            child: const Text('执行'),
+          ),
         ],
       ),
-      actions: [
-        TextButton(
-          onPressed: _running ? null : () => Navigator.of(context).pop(),
-          child: const Text('关闭'),
-        ),
-        FilledButton(
-          onPressed: _running ? null : _execute,
-          child: const Text('执行'),
-        ),
-      ],
     );
   }
 }

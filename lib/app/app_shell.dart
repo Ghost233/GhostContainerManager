@@ -27,12 +27,14 @@ import '../services/mount_service.dart';
 import '../services/network_service.dart';
 import '../services/project_service.dart';
 import '../services/registry_service.dart';
+import '../services/resource_events.dart';
 import '../services/system_service.dart';
 import '../ui/colors.dart';
 import '../ui/components.dart';
 import '../ui/desktop_layout.dart';
 import 'menu_bar_controller.dart';
 import 'quick_jump_palette.dart';
+import 'refresh_scope.dart';
 
 /// 内部路由枚举，替代易漂移的中文字符串硬编码。
 enum GcmRoute {
@@ -93,6 +95,7 @@ class AppShell extends StatefulWidget {
     this.initialIndex = 0,
     this.layout,
     this.refreshSignal,
+    this.resourceEvents,
     this.system,
     this.registry,
   });
@@ -122,8 +125,11 @@ class AppShell extends StatefulWidget {
   final int initialIndex;
   final DesktopLayout? layout;
 
-  /// 可选外部刷新信号（如 ResourceChangeBus）。
+  /// 可选外部刷新信号（未传入 [resourceEvents] 时作为通用刷新回退）。
   final Listenable? refreshSignal;
+
+  /// 可选按资源域细化的变更事件总线。
+  final ResourceChangeBus? resourceEvents;
 
   /// 可选运行时诊断与本地镜像仓库服务（传入后在「运行时」页展示扩展卡片）。
   final SystemService? system;
@@ -134,16 +140,29 @@ class AppShell extends StatefulWidget {
 }
 
 class _AppShellState extends State<AppShell> {
+  static const Duration _pollErrorReadinessCooldown = Duration(seconds: 15);
+
   late int _selected = _clampIndex(widget.initialIndex);
   late final DesktopLayout _layout = widget.layout ?? DesktopLayout();
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   late final StreamSubscription<String> _navigationSubscription;
+  late final StreamSubscription<String> _containerNavigationSubscription;
   late final StreamSubscription<String> _errorSubscription;
-  final ValueNotifier<int> _refreshTick = ValueNotifier<int>(0);
+  final ResourceRefreshBus _refreshBus = ResourceRefreshBus();
+  StreamSubscription<Set<ResourceDomain>>? _resourceEventsSubscription;
+  bool _listeningRefreshSignal = false;
+  bool _containerRefreshInFlight = false;
+  DateTime? _lastPollErrorRefresh;
   final ValueNotifier<String?> _selectContainerId = ValueNotifier<String?>(
     null,
   );
+  final ValueNotifier<String?> _selectDirectoryPath = ValueNotifier<String?>(
+    null,
+  );
   final ValueNotifier<String?> _runImageRequest = ValueNotifier<String?>(null);
+  final FocusScopeNode _shellFocusScope = FocusScopeNode(
+    debugLabel: 'app-shell-scope',
+  );
   final List<Widget?> _pages = List<Widget?>.filled(
     GcmRoute.values.length,
     null,
@@ -161,26 +180,96 @@ class _AppShellState extends State<AppShell> {
     _navigationSubscription = widget.menuBar.navigationRequests.listen(
       _handleNavigation,
     );
+    _containerNavigationSubscription = widget
+        .menuBar
+        .containerNavigationRequests
+        .listen(_openContainer);
     _errorSubscription = widget.menuBar.actionErrors.listen(_showMenuBarError);
     widget.readiness.addListener(_syncPolling);
     _layout.windowVisible.addListener(_syncPolling);
     _layout.windowKey.addListener(_syncPolling);
-    widget.refreshSignal?.addListener(_onExternalRefresh);
+    _attachRefreshSources();
     _syncPolling();
   }
 
   @override
   void didUpdateWidget(covariant AppShell oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.refreshSignal != widget.refreshSignal) {
-      oldWidget.refreshSignal?.removeListener(_onExternalRefresh);
-      widget.refreshSignal?.addListener(_onExternalRefresh);
+    if (oldWidget.resourceEvents != widget.resourceEvents ||
+        oldWidget.refreshSignal != widget.refreshSignal) {
+      _detachRefreshSources(oldWidget.refreshSignal);
+      _attachRefreshSources();
+    }
+  }
+
+  void _attachRefreshSources() {
+    final events = widget.resourceEvents;
+    if (events != null) {
+      _resourceEventsSubscription = events.stream.listen(_onResourceEvents);
+    } else if (widget.refreshSignal case final signal?) {
+      signal.addListener(_onExternalRefresh);
+      _listeningRefreshSignal = true;
+    }
+  }
+
+  void _detachRefreshSources(Listenable? signal) {
+    unawaited(_resourceEventsSubscription?.cancel());
+    _resourceEventsSubscription = null;
+    if (_listeningRefreshSignal) {
+      signal?.removeListener(_onExternalRefresh);
+      _listeningRefreshSignal = false;
+    }
+  }
+
+  void _onResourceEvents(Set<ResourceDomain> domains) {
+    if (!mounted || domains.isEmpty) return;
+    _refreshBus.bumpAll(domains);
+    if (domains.contains(ResourceDomain.containers) ||
+        domains.contains(ResourceDomain.compose) ||
+        domains.contains(ResourceDomain.system)) {
+      _refreshContainersIfReady();
     }
   }
 
   void _onExternalRefresh() {
     if (!mounted) return;
-    _refreshTick.value++;
+    _refreshBus.bumpGeneric();
+    _refreshContainersIfReady();
+  }
+
+  void _refreshContainersIfReady() {
+    if (!mounted ||
+        _containerRefreshInFlight ||
+        widget.readiness.readiness?.level != ReadinessLevel.ready) {
+      return;
+    }
+    _containerRefreshInFlight = true;
+    unawaited(_runContainerRefresh());
+  }
+
+  Future<void> _runContainerRefresh() async {
+    try {
+      await widget.containers.refresh();
+    } on Object catch (error) {
+      _handlePollingError(error);
+    } finally {
+      _containerRefreshInFlight = false;
+    }
+  }
+
+  void _handlePollingError(Object _) {
+    if (!mounted ||
+        widget.readiness.busy ||
+        widget.readiness.readiness?.level != ReadinessLevel.ready) {
+      return;
+    }
+    final now = DateTime.now();
+    final last = _lastPollErrorRefresh;
+    if (last != null && now.difference(last) < _pollErrorReadinessCooldown) {
+      return;
+    }
+    _lastPollErrorRefresh = now;
+    unawaited(widget.readiness.refresh());
   }
 
   bool _pollingActive = false;
@@ -198,7 +287,11 @@ class _AppShellState extends State<AppShell> {
     _pollingActive = shouldPoll;
     _pollingForeground = foreground;
     if (shouldPoll) {
-      widget.containers.startPolling(foreground: foreground);
+      _lastPollErrorRefresh = null;
+      widget.containers.startPolling(
+        foreground: foreground,
+        onError: _handlePollingError,
+      );
     } else {
       widget.containers.stopPolling();
     }
@@ -238,6 +331,8 @@ class _AppShellState extends State<AppShell> {
   }
 
   void _openDirectory(String path) {
+    _selectDirectoryPath.value = null;
+    _selectDirectoryPath.value = path;
     _selectRoute(GcmRoute.directories);
   }
 
@@ -309,15 +404,42 @@ class _AppShellState extends State<AppShell> {
   }
 
   void _refreshActivePage() {
-    _refreshTick.value++;
     final route = GcmRoute.values[_selected];
     switch (route) {
       case GcmRoute.containers:
-        unawaited(widget.containers.refresh());
+        _lastPollErrorRefresh = null;
+        _refreshBus.bump(ResourceDomain.containers);
+        _refreshContainersIfReady();
+      case GcmRoute.directories:
+        _refreshBus.bumpAll(const {
+          ResourceDomain.directories,
+          ResourceDomain.projects,
+        });
+      case GcmRoute.compose:
+        _refreshBus.bump(ResourceDomain.compose);
+      case GcmRoute.images:
+        _refreshBus.bump(ResourceDomain.images);
+      case GcmRoute.mounts:
+        _refreshBus.bump(ResourceDomain.mounts);
+      case GcmRoute.networks:
+        _refreshBus.bump(ResourceDomain.networks);
       case GcmRoute.runtime:
+        _lastPollErrorRefresh = null;
         unawaited(widget.readiness.refresh());
-      default:
-        break;
+        _refreshBus.bumpAll(const {
+          ResourceDomain.system,
+          ResourceDomain.registry,
+        });
+      case GcmRoute.settings:
+      case GcmRoute.mcp:
+        _refreshBus.bump(ResourceDomain.projects);
+      case GcmRoute.kubernetes:
+        _refreshBus.bump(ResourceDomain.kubernetes);
+      case GcmRoute.reclamation:
+        _refreshBus.bumpAll(const {
+          ResourceDomain.projects,
+          ResourceDomain.directories,
+        });
     }
   }
 
@@ -578,12 +700,15 @@ class _AppShellState extends State<AppShell> {
     widget.readiness.removeListener(_syncPolling);
     _layout.windowVisible.removeListener(_syncPolling);
     _layout.windowKey.removeListener(_syncPolling);
-    widget.refreshSignal?.removeListener(_onExternalRefresh);
+    _detachRefreshSources(widget.refreshSignal);
     unawaited(_navigationSubscription.cancel());
+    unawaited(_containerNavigationSubscription.cancel());
     unawaited(_errorSubscription.cancel());
-    _refreshTick.dispose();
+    _refreshBus.dispose();
     _selectContainerId.dispose();
+    _selectDirectoryPath.dispose();
     _runImageRequest.dispose();
+    _shellFocusScope.dispose();
     if (widget.layout == null) _layout.dispose();
     super.dispose();
   }
@@ -614,80 +739,89 @@ class _AppShellState extends State<AppShell> {
             }
           },
       },
-      child: Scaffold(
-        key: _scaffoldKey,
-        body: ListenableBuilder(
-          listenable: _layout,
-          builder: (context, _) => LayoutBuilder(
-            builder: (context, constraints) {
-              final narrow = constraints.maxWidth < 720;
-              final compact = narrow || _layout.sidebarCollapsed;
-              return Row(
-                children: [
-                  SizedBox(
-                    key: const Key('navigation-pane'),
-                    width: compact ? 56 : _layout.sidebarWidth,
-                    child: _sidebar(context, compact, narrow),
-                  ),
-                  if (compact)
-                    const VerticalDivider(width: 1)
-                  else
-                    PaneDivider(
-                      key: const Key('navigation-divider'),
-                      label: '调整侧栏宽度',
-                      onResize: (delta) =>
-                          _layout.setSidebarWidth(_layout.sidebarWidth + delta),
+      child: FocusScope(
+        node: _shellFocusScope,
+        autofocus: true,
+        child: Scaffold(
+          key: _scaffoldKey,
+          body: ListenableBuilder(
+            listenable: _layout,
+            builder: (context, _) => LayoutBuilder(
+              builder: (context, constraints) {
+                final narrow = constraints.maxWidth < 720;
+                final compact = narrow || _layout.sidebarCollapsed;
+                return Row(
+                  children: [
+                    SizedBox(
+                      key: const Key('navigation-pane'),
+                      width: compact ? 56 : _layout.sidebarWidth,
+                      child: _sidebar(context, compact, narrow),
                     ),
-                  Expanded(
-                    child: ListenableBuilder(
-                      listenable: widget.readiness,
-                      builder: (context, _) {
-                        return Column(
-                          children: [
-                            if (_showDegradedBanner)
-                              _DegradedBanner(
-                                controller: widget.readiness,
-                                onOpenRuntime: () =>
-                                    _selectRoute(GcmRoute.runtime),
+                    if (compact)
+                      const VerticalDivider(width: 1)
+                    else
+                      PaneDivider(
+                        key: const Key('navigation-divider'),
+                        label: '调整侧栏宽度',
+                        onResize: (delta) => _layout.setSidebarWidth(
+                          _layout.sidebarWidth + delta,
+                        ),
+                      ),
+                    Expanded(
+                      child: ListenableBuilder(
+                        listenable: widget.readiness,
+                        builder: (context, _) {
+                          return Column(
+                            children: [
+                              if (_showDegradedBanner)
+                                _DegradedBanner(
+                                  controller: widget.readiness,
+                                  onOpenRuntime: () =>
+                                      _selectRoute(GcmRoute.runtime),
+                                ),
+                              Expanded(
+                                child: AppRefreshScope(
+                                  bus: _refreshBus,
+                                  child: Builder(
+                                    builder: (context) {
+                                      _pages[_selected] ??= _buildPage(
+                                        context,
+                                        GcmRoute.values[_selected],
+                                      );
+                                      return IndexedStack(
+                                        index: _selected,
+                                        children: [
+                                          for (
+                                            var i = 0;
+                                            i < GcmRoute.values.length;
+                                            i++
+                                          )
+                                            _pages[i] ??
+                                                const SizedBox.shrink(),
+                                        ],
+                                      );
+                                    },
+                                  ),
+                                ),
                               ),
-                            Expanded(
-                              child: ValueListenableBuilder<int>(
-                                valueListenable: _refreshTick,
-                                builder: (context, tick, _) {
-                                  _pages[_selected] ??= _buildPage(
-                                    context,
-                                    GcmRoute.values[_selected],
-                                  );
-                                  return IndexedStack(
-                                    index: _selected,
-                                    children: [
-                                      for (
-                                        var i = 0;
-                                        i < GcmRoute.values.length;
-                                        i++
-                                      )
-                                        _pages[i] ?? const SizedBox.shrink(),
-                                    ],
-                                  );
-                                },
-                              ),
-                            ),
-                          ],
-                        );
-                      },
+                            ],
+                          );
+                        },
+                      ),
                     ),
-                  ),
-                ],
-              );
-            },
+                  ],
+                );
+              },
+            ),
           ),
         ),
       ),
     );
 
-    return ValueListenableBuilder<ThemeMode>(
-      valueListenable: _layout.themeMode,
-      builder: (context, mode, _) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([_layout.themeMode, _layout.accent]),
+      builder: (context, _) {
+        final mode = _layout.themeMode.value;
         if (mode == ThemeMode.system) return content;
         final brightness = mode == ThemeMode.dark
             ? Brightness.dark
@@ -799,6 +933,7 @@ class _AppShellState extends State<AppShell> {
           imageService: widget.images,
           onRegisterDirectory: widget.projects.registerDirectory,
           onUnregisterDirectory: widget.projects.unregisterDirectory,
+          selectDirectoryPath: _selectDirectoryPath,
         );
       case GcmRoute.runtime:
         return RuntimePage(

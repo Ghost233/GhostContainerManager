@@ -11,11 +11,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../app/placeholders.dart';
+import '../../app/refresh_scope.dart';
 import '../../app/section_widgets.dart';
 import '../../services/compose_project_input.dart';
 import '../../services/compose_service.dart';
 import '../../services/errors.dart';
 import '../../services/project_cleanup.dart';
+import '../../services/resource_events.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/desktop_layout.dart';
@@ -389,7 +391,8 @@ class ComposePage extends StatefulWidget {
   State<ComposePage> createState() => _ComposePageState();
 }
 
-class _ComposePageState extends State<ComposePage> {
+class _ComposePageState extends State<ComposePage>
+    with AppRefreshSubscriber<ComposePage> {
   late final ComposeController _compose;
   final _searchController = TextEditingController();
   final _searchFocus = FocusNode();
@@ -403,6 +406,19 @@ class _ComposePageState extends State<ComposePage> {
   int _detailRequest = 0;
   bool _ready = false;
   bool _includeCompletedTasks = true;
+
+  @override
+  Set<ResourceDomain> get refreshDomains => const {
+    ResourceDomain.compose,
+    ResourceDomain.containers,
+  };
+
+  @override
+  void onAppRefresh(Set<ResourceDomain> domains) {
+    if (!_ready || _compose.loading || _compose.running) return;
+    setState(() => _detailRequest++);
+    unawaited(_compose.refresh());
+  }
 
   @override
   void initState() {

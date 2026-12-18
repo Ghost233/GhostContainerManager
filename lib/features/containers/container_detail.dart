@@ -12,12 +12,14 @@ import '../../services/compose_service.dart';
 import '../../services/container_logs_parser.dart';
 import '../../services/container_models.dart';
 import '../../services/container_service.dart';
+import '../../services/errors.dart';
 import '../../ui/colors.dart';
 import '../../ui/command_argv.dart';
 import '../../ui/components.dart';
 import '../../ui/motion.dart';
 import '../../ui/text.dart' hide formatBytes;
 import '../resource_browser.dart';
+import 'container_dialogs.dart' show showContainerConfirmation;
 import 'containers_page.dart'
     show ContainerActivityLabel, ContainerStateDot, ContainerStateLabel;
 import 'stats_chart.dart';
@@ -66,13 +68,42 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
   String get _reference => widget.dockerId ?? widget.containerId;
   int _detailRevision = 0;
   late Future<ContainerSnapshotInfo> _detail;
-  late final StreamSubscription<Map<String, ContainerActivity>>
-  _activitySubscription;
+  late StreamSubscription<Map<String, ContainerActivity>> _activitySubscription;
   ContainerActivity? _activity;
   late int _currentTab;
   bool _managedTabs = false;
+  String? _statsTargetRef;
 
   int _tabCount(bool managed) => managed ? 5 : 6;
+
+  void _syncStatsTarget() {
+    final wantStats = _currentTab == 1;
+    final ref = _reference;
+    if (wantStats) {
+      if (_statsTargetRef != ref ||
+          !identical(_activeStatsToken, _statsToken)) {
+        if (_statsTargetRef != null &&
+            _statsTargetRef != ref &&
+            identical(_activeStatsToken, _statsToken)) {
+          widget.service.clearStatsTarget(_statsTargetRef!);
+        }
+        _activeStatsToken = _statsToken;
+        _statsTargetRef = ref;
+        widget.service.setStatsTarget(ref);
+      }
+    } else {
+      _clearStatsTarget(widget.service);
+    }
+  }
+
+  void _clearStatsTarget(ContainerService service) {
+    final ref = _statsTargetRef ?? _reference;
+    _statsTargetRef = null;
+    if (identical(_activeStatsToken, _statsToken)) {
+      _activeStatsToken = null;
+      service.clearStatsTarget(ref);
+    }
+  }
 
   Future<ContainerSnapshotInfo> _fetchDetail() {
     final revision = ++_detailRevision;
@@ -85,6 +116,7 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
           _managedTabs = info.kubernetesManaged;
           _currentTab = _currentTab.clamp(0, _tabCount(_managedTabs) - 1);
         });
+        _syncStatsTarget();
       }
       return info;
     });
@@ -108,18 +140,27 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
       if (!mounted || next == _activity) return;
       setState(() => _activity = next);
     });
-    // 进入详情即把该容器设为前台 stats 采样目标（task-40 接缝）。
-    _activeStatsToken = _statsToken;
-    widget.service.setStatsTarget(_reference);
+    // 仅在「统计」标签激活时把该容器设为前台 stats 采样目标。
+    _syncStatsTarget();
   }
 
   @override
   void didUpdateWidget(covariant ContainerDetailView oldWidget) {
     super.didUpdateWidget(oldWidget);
     final oldRef = oldWidget.dockerId ?? oldWidget.containerId;
-    if (oldRef != _reference) {
-      _activeStatsToken = _statsToken;
-      widget.service.setStatsTarget(_reference);
+    if (oldWidget.service != widget.service) {
+      _clearStatsTarget(oldWidget.service);
+      unawaited(_activitySubscription.cancel());
+      _activity = widget.service.currentActivities[widget.containerId];
+      _activitySubscription = widget.service.activityChanges.listen((
+        activities,
+      ) {
+        final next = activities[widget.containerId];
+        if (!mounted || next == _activity) return;
+        setState(() => _activity = next);
+      });
+    } else if (oldRef != _reference) {
+      _clearStatsTarget(widget.service);
     }
     final managed = widget.snapshot?.kubernetesManaged ?? _managedTabs;
     if (managed != _managedTabs) {
@@ -133,12 +174,14 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
         widget.initialTab != oldWidget.initialTab) {
       _currentTab = widget.initialTab.clamp(0, _tabCount(_managedTabs) - 1);
     }
+    _syncStatsTarget();
     final stateChanged =
         widget.snapshot?.state != oldWidget.snapshot?.state ||
         widget.snapshot?.paused != oldWidget.snapshot?.paused ||
         widget.snapshot?.startedAt != oldWidget.snapshot?.startedAt ||
         widget.snapshot?.failure != oldWidget.snapshot?.failure ||
-        oldRef != _reference;
+        oldRef != _reference ||
+        oldWidget.service != widget.service;
     if (stateChanged) {
       _detail = _fetchDetail();
     }
@@ -147,20 +190,34 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
   @override
   void dispose() {
     unawaited(_activitySubscription.cancel());
-    if (identical(_activeStatsToken, _statsToken)) {
-      _activeStatsToken = null;
-      widget.service.clearStatsTarget(_reference);
-    }
+    _clearStatsTarget(widget.service);
     super.dispose();
   }
 
   Future<void> _toggle(ContainerSnapshotInfo info) async {
     try {
       if (info.state == ContainerState.running) {
-        await widget.service.stop(
-          widget.containerId,
-          dockerId: widget.dockerId,
+        final confirmed = await showContainerConfirmation(
+          context,
+          title: '停止容器',
+          message:
+              '将先优雅停止「${widget.containerId}」，5 秒后仍未退出会由 runtime 发送 SIGKILL。',
+          confirmText: '停止',
+          destructive: true,
         );
+        if (!mounted || !confirmed) return;
+        await widget.service
+            .stop(widget.containerId, dockerId: widget.dockerId)
+            .timeout(
+              const Duration(seconds: 15),
+              onTimeout: () {
+                throw const GcmException(
+                  GcmErrorCode.timeout,
+                  '停止容器等待超过 15 秒。',
+                  hint: '后台停止操作仍会继续，请稍后刷新状态。',
+                );
+              },
+            );
       } else {
         await widget.service.start(
           widget.containerId,
@@ -171,7 +228,17 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('$error')));
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                error is GcmException
+                    ? '${error.code.name}: ${error.message}'
+                          '${error.hint == null ? '' : '\n${error.hint}'}'
+                    : '$error',
+              ),
+            ),
+          );
       }
     }
   }
@@ -237,7 +304,10 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
           onBack: widget.onBack,
           backLabel: '返回容器列表',
           selectedIndex: _currentTab,
-          onTabChanged: (index) => setState(() => _currentTab = index),
+          onTabChanged: (index) {
+            setState(() => _currentTab = index);
+            _syncStatsTarget();
+          },
           actions: [
             IconButton(
               tooltip: '刷新详情',
@@ -316,6 +386,7 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
               child: ContainerLogTab(
                 service: widget.service,
                 containerId: _reference,
+                active: _currentTab == 2,
               ),
             ),
             if (!managed)
@@ -338,6 +409,7 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
                 service: widget.service,
                 containerId: _reference,
                 running: running,
+                refreshToken: _detailRevision,
               ),
             ),
           ],
@@ -636,9 +708,24 @@ class _MountsTab extends StatelessWidget {
   final Future<ContainerSnapshotInfo> detail;
 
   Future<void> _revealInFinder(BuildContext context, String hostPath) async {
-    if (!Platform.isMacOS) return;
+    if (!Platform.isMacOS || !hostPath.startsWith('/')) return;
     try {
-      await Process.run('open', ['-R', hostPath], runInShell: false);
+      final result = await Process.run('open', [
+        '-R',
+        '--',
+        hostPath,
+      ], runInShell: false);
+      if (result.exitCode != 0 && context.mounted) {
+        final detail = '${result.stderr}'.trim();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '无法在访达中显示 $hostPath：'
+              '${detail.isEmpty ? '退出码 ${result.exitCode}' : detail}',
+            ),
+          ),
+        );
+      }
     } catch (error) {
       if (context.mounted) {
         ScaffoldMessenger.of(context)
@@ -747,11 +834,39 @@ class _NetworkCard extends StatelessWidget {
 
   final ContainerSnapshotInfo info;
 
-  Future<void> _openPort(BuildContext context, int port) async {
-    final url = 'http://127.0.0.1:$port';
-    if (!Platform.isMacOS) return;
+  static String _portUrl(PublishedPort port) {
+    final raw = port.hostAddress.trim();
+    final host = switch (raw) {
+      '' || '0.0.0.0' || '::' || '[::]' => '127.0.0.1',
+      _ when raw.startsWith('[') && raw.endsWith(']') => raw,
+      _ when raw.contains(':') => '[$raw]',
+      _ => raw,
+    };
+    return 'http://$host:${port.hostPort}';
+  }
+
+  Future<void> _openPort(BuildContext context, PublishedPort port) async {
+    final url = _portUrl(port);
+    final uri = Uri.tryParse(url);
+    if (!Platform.isMacOS ||
+        uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      return;
+    }
     try {
-      await Process.run('open', [url], runInShell: false);
+      final result = await Process.run('open', ['--', url], runInShell: false);
+      if (result.exitCode != 0 && context.mounted) {
+        final detail = '${result.stderr}'.trim();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '无法打开 $url：'
+              '${detail.isEmpty ? '退出码 ${result.exitCode}' : detail}',
+            ),
+          ),
+        );
+      }
     } catch (error) {
       if (context.mounted) {
         ScaffoldMessenger.of(context)
@@ -792,9 +907,9 @@ class _NetworkCard extends StatelessWidget {
                     ),
                     if (port.hostPort > 0 && port.proto.toLowerCase() == 'tcp')
                       IconButton(
-                        tooltip: '打开 http://127.0.0.1:${port.hostPort}',
+                        tooltip: '打开 ${_portUrl(port)}',
                         icon: const Icon(Icons.open_in_new, size: 16),
-                        onPressed: () => _openPort(context, port.hostPort),
+                        onPressed: () => _openPort(context, port),
                       ),
                   ],
                 ),
@@ -914,6 +1029,20 @@ class _StatsChartsCardState extends State<_StatsChartsCard> {
       if (!mounted) return;
       setState(() => _history = samples);
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant _StatsChartsCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.service != widget.service ||
+        oldWidget.containerId != widget.containerId) {
+      unawaited(_sub?.cancel());
+      _history = widget.service.statsHistoryFor(widget.containerId);
+      _sub = widget.service.statsHistoryChanges.listen((samples) {
+        if (!mounted) return;
+        setState(() => _history = samples);
+      });
+    }
   }
 
   @override
@@ -1198,6 +1327,10 @@ class _ContainerTerminalTabState extends State<_ContainerTerminalTab>
 
   KeyEventResult _handleCommandKey(FocusNode _, KeyEvent event) {
     if (_running || (event is! KeyDownEvent && event is! KeyRepeatEvent)) {
+      return KeyEventResult.ignored;
+    }
+    final composing = _command.value.composing;
+    if (composing.isValid && !composing.isCollapsed) {
       return KeyEventResult.ignored;
     }
     final keyboard = HardwareKeyboard.instance;
@@ -1543,12 +1676,14 @@ class _InspectTab extends StatefulWidget {
     required this.service,
     required this.containerId,
     required this.running,
+    this.refreshToken = 0,
   });
 
   final Future<ContainerSnapshotInfo> detail;
   final ContainerService service;
   final String containerId;
   final bool running;
+  final int refreshToken;
 
   @override
   State<_InspectTab> createState() => _InspectTabState();
@@ -1558,6 +1693,29 @@ class _InspectTabState extends State<_InspectTab> {
   _InspectMode _mode = _InspectMode.json;
   Future<ContainerTopResult>? _topFuture;
   Future<List<ContainerDiffEntry>>? _diffFuture;
+
+  @override
+  void didUpdateWidget(covariant _InspectTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final startedRunning = !oldWidget.running && widget.running;
+    final targetChanged =
+        oldWidget.containerId != widget.containerId ||
+        oldWidget.service != widget.service;
+    final refreshed = oldWidget.refreshToken != widget.refreshToken;
+    if (targetChanged) {
+      _topFuture = null;
+      _diffFuture = null;
+    }
+    if (!widget.running) {
+      _topFuture = null;
+    } else if (_mode == _InspectMode.top &&
+        (startedRunning || targetChanged || refreshed || _topFuture == null)) {
+      _topFuture = widget.service.top(widget.containerId);
+    }
+    if (_mode == _InspectMode.diff && (targetChanged || refreshed)) {
+      _diffFuture = widget.service.diff(widget.containerId);
+    }
+  }
 
   void _selectMode(_InspectMode mode) {
     setState(() {
@@ -1660,7 +1818,7 @@ class _InspectTabState extends State<_InspectTab> {
         if (data == null) {
           return const Center(child: CircularProgressIndicator());
         }
-        if (data.processes.isEmpty) {
+        if (data.titles.isEmpty || data.processes.isEmpty) {
           return const Center(child: Text('无运行中进程'));
         }
         return SelectionArea(
@@ -1844,10 +2002,12 @@ class ContainerLogTab extends StatefulWidget {
     super.key,
     required this.service,
     required this.containerId,
+    this.active = true,
   });
 
   final ContainerService service;
   final String containerId;
+  final bool active;
 
   @override
   State<ContainerLogTab> createState() => _ContainerLogTabState();
@@ -1862,14 +2022,14 @@ class _ContainerLogTabState extends State<ContainerLogTab>
   );
 
   final ListQueue<_LogEntry> _entries = ListQueue<_LogEntry>();
-  final List<_LogEntry> _pending = [];
+  final ListQueue<_LogEntry> _pending = ListQueue<_LogEntry>();
   final ScrollController _scroll = ScrollController();
   final TextEditingController _searchController = TextEditingController();
   StreamSubscription<ContainerLogEvent>? _sub;
   Timer? _batchTimer;
   bool _follow = true;
   bool _ended = false;
-  bool _programmaticScroll = false;
+  int _programmaticScrolls = 0;
   String _streamFilter = 'all';
   bool _showTimestamps = false;
   bool _wrapLines = true;
@@ -1881,16 +2041,80 @@ class _ContainerLogTabState extends State<ContainerLogTab>
   @override
   void initState() {
     super.initState();
-    _sub = widget.service.logs(widget.containerId).listen(_onEvent);
+    if (widget.active) _startStream();
+  }
+
+  @override
+  void didUpdateWidget(covariant ContainerLogTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final targetChanged =
+        oldWidget.containerId != widget.containerId ||
+        oldWidget.service != widget.service;
+    if (targetChanged) {
+      _stopStream(clear: true);
+      if (widget.active) _startStream();
+    } else if (oldWidget.active != widget.active) {
+      if (widget.active) {
+        _stopStream(clear: true);
+        _startStream();
+      } else {
+        _stopStream(clear: false);
+      }
+    }
+  }
+
+  void _startStream() {
+    if (_sub != null) return;
+    _ended = false;
+    _sub = widget.service
+        .logs(widget.containerId)
+        .listen(_onEvent, onError: _onStreamError);
+  }
+
+  void _stopStream({required bool clear}) {
+    _batchTimer?.cancel();
+    _batchTimer = null;
+    unawaited(_sub?.cancel());
+    _sub = null;
+    _pending.clear();
+    if (clear) {
+      _entries.clear();
+      _ended = false;
+    }
   }
 
   @override
   void dispose() {
-    _batchTimer?.cancel();
-    _sub?.cancel();
+    _stopStream(clear: false);
     _scroll.dispose();
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _enqueuePending(_LogEntry entry) {
+    _pending.addLast(entry);
+    while (_pending.length > _maxLogLines) {
+      _pending.removeFirst();
+    }
+  }
+
+  void _scheduleFlush() {
+    if (_pending.isNotEmpty &&
+        (_batchTimer == null || !_batchTimer!.isActive)) {
+      _batchTimer = Timer(_batchInterval, _flushPending);
+    }
+  }
+
+  void _onStreamError(Object error) {
+    if (!mounted) return;
+    _enqueuePending(
+      _LogEntry(
+        source: 'system',
+        text: '日志流错误：$error',
+        kind: _LogEntryKind.error,
+      ),
+    );
+    _scheduleFlush();
   }
 
   void _onEvent(ContainerLogEvent event) {
@@ -1903,7 +2127,7 @@ class _ContainerLogTabState extends State<ContainerLogTab>
           final timestamp = match?.group(1);
           final body = match?.group(2) ?? rawLine;
           final prefix = event.source == 'boot' ? '[boot] ' : '';
-          _pending.add(
+          _enqueuePending(
             _LogEntry(
               source: event.source,
               text: '$prefix$body',
@@ -1913,7 +2137,7 @@ class _ContainerLogTabState extends State<ContainerLogTab>
           );
         }
       case 'error':
-        _pending.add(
+        _enqueuePending(
           _LogEntry(
             source: event.source,
             text: '日志流错误：${event.message}',
@@ -1922,7 +2146,7 @@ class _ContainerLogTabState extends State<ContainerLogTab>
         );
       case 'eof':
         _ended = true;
-        _pending.add(
+        _enqueuePending(
           const _LogEntry(
             source: 'system',
             text: '— 日志流已结束 —',
@@ -1930,10 +2154,7 @@ class _ContainerLogTabState extends State<ContainerLogTab>
           ),
         );
     }
-    if (_pending.isNotEmpty &&
-        (_batchTimer == null || !_batchTimer!.isActive)) {
-      _batchTimer = Timer(_batchInterval, _flushPending);
-    }
+    _scheduleFlush();
   }
 
   void _flushPending() {
@@ -1954,7 +2175,7 @@ class _ContainerLogTabState extends State<ContainerLogTab>
 
   void _scrollToLatest() {
     if (!mounted || !_scroll.hasClients) return;
-    _programmaticScroll = true;
+    _programmaticScrolls++;
     unawaited(
       _scroll
           .animateTo(
@@ -1963,13 +2184,15 @@ class _ContainerLogTabState extends State<ContainerLogTab>
             curve: GcmMotion.scrollFollowCurve,
           )
           .whenComplete(() {
-            _programmaticScroll = false;
+            if (_programmaticScrolls > 0) _programmaticScrolls--;
           }),
     );
   }
 
   bool _onScroll(ScrollNotification notification) {
-    if (!_programmaticScroll && notification is ScrollUpdateNotification) {
+    if (_programmaticScrolls == 0 &&
+        notification is ScrollUpdateNotification &&
+        notification.metrics.axis == Axis.vertical) {
       final atBottom =
           notification.metrics.pixels >=
           notification.metrics.maxScrollExtent - 24;
@@ -2043,41 +2266,55 @@ class _ContainerLogTabState extends State<ContainerLogTab>
       ),
       _LogEntryKind.data => baseStyle,
     };
+    final Widget content;
     if (_searchQuery.isEmpty || entry.kind == _LogEntryKind.eof) {
-      return Text(
+      content = Text(
         line,
         style: style,
         softWrap: _wrapLines,
         overflow: _wrapLines ? TextOverflow.clip : TextOverflow.visible,
       );
-    }
-    final query = _searchQuery.toLowerCase();
-    final lower = line.toLowerCase();
-    final spans = <InlineSpan>[];
-    var cursor = 0;
-    while (true) {
-      final idx = lower.indexOf(query, cursor);
-      if (idx < 0) {
-        if (cursor < line.length) {
-          spans.add(TextSpan(text: line.substring(cursor)));
+    } else {
+      final query = _searchQuery.toLowerCase();
+      final lower = line.toLowerCase();
+      final lineLength = line.length;
+      final spans = <InlineSpan>[];
+      var cursor = 0;
+      while (query.isNotEmpty && cursor <= lower.length) {
+        final idx = lower.indexOf(query, cursor);
+        if (idx < 0) {
+          final safeCursor = cursor.clamp(0, lineLength);
+          if (safeCursor < lineLength) {
+            spans.add(TextSpan(text: line.substring(safeCursor)));
+          }
+          break;
         }
-        break;
+        final safeStart = cursor.clamp(0, lineLength);
+        final safeIdx = idx.clamp(safeStart, lineLength);
+        final safeEnd = (idx + query.length).clamp(safeIdx, lineLength);
+        if (safeIdx > safeStart) {
+          spans.add(TextSpan(text: line.substring(safeStart, safeIdx)));
+        }
+        if (safeEnd > safeIdx) {
+          spans.add(
+            TextSpan(
+              text: line.substring(safeIdx, safeEnd),
+              style: TextStyle(backgroundColor: highlightBg),
+            ),
+          );
+        }
+        cursor = idx + query.length;
       }
-      if (idx > cursor) {
-        spans.add(TextSpan(text: line.substring(cursor, idx)));
-      }
-      spans.add(
-        TextSpan(
-          text: line.substring(idx, idx + query.length),
-          style: TextStyle(backgroundColor: highlightBg),
-        ),
+      content = Text.rich(
+        TextSpan(style: style, children: spans),
+        softWrap: _wrapLines,
+        overflow: _wrapLines ? TextOverflow.clip : TextOverflow.visible,
       );
-      cursor = idx + query.length;
     }
-    return Text.rich(
-      TextSpan(style: style, children: spans),
-      softWrap: _wrapLines,
-      overflow: _wrapLines ? TextOverflow.clip : TextOverflow.visible,
+    if (_wrapLines) return content;
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: content,
     );
   }
 
