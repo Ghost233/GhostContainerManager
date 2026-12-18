@@ -3,10 +3,15 @@ part of 'kubernetes_service.dart';
 /// A fresh inventory from one verified local target. Its result only describes
 /// Kubernetes references. Callers still check ownership, replacement and policy.
 class KubernetesImageReferences {
-  KubernetesImageReferences._(this._references, this.complete);
+  KubernetesImageReferences._(
+    this._references,
+    this.complete, {
+    this.configured = true,
+  });
 
   final List<_KubernetesImageReference> _references;
   final bool complete;
+  final bool configured;
 
   ({List<String> reasons, List<String> references}) protectionFor(
     String imageId, {
@@ -101,7 +106,8 @@ extension KubernetesImageReferenceInventory on KubernetesService {
   Future<KubernetesImageReferences> readImageReferences({
     String? expectedTargetId,
     KubernetesReadSession? session,
-  }) {
+    DirectoryRegistry? registry,
+  }) async {
     Future<KubernetesImageReferences> run(KubernetesReadSession active) async {
       if (expectedTargetId != null && active.target.id != expectedTargetId) {
         throw KubernetesService._targetChanged;
@@ -223,7 +229,21 @@ extension KubernetesImageReferenceInventory on KubernetesService {
       return KubernetesImageReferences._(references, complete);
     }
 
-    return session != null ? run(session) : _read(run);
+    if (session != null) return run(session);
+    try {
+      return await _read(run);
+    } on LocalKubernetesUnconfiguredException {
+      final registries = {?directoryRegistry, ?registry};
+      if (expectedTargetId != null || registries.isEmpty) rethrow;
+      try {
+        for (final entry in registries) {
+          if (await entry.hasRegisteredKubernetesNamespaces()) rethrow;
+        }
+      } on Object {
+        rethrow;
+      }
+      return KubernetesImageReferences._(const [], true, configured: false);
+    }
   }
 }
 

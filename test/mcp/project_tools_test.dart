@@ -3,22 +3,28 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/mcp/tools/project_tools.dart';
 import 'package:ghost_container_manager/mcp/tool_registrar.dart';
 import 'package:ghost_container_manager/mcp/tools/catalog_tools.dart';
+import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
+import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/kubernetes_service.dart';
 import 'package:ghost_container_manager/services/project_cleanup.dart';
 import 'package:ghost_container_manager/services/project_build_log_store.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 import 'package:mcp_dart/mcp_dart.dart';
 
+import '../services/project_service_test.dart' show FakeProjectCli;
+
 void main() {
   late McpServer server;
   late StreamableMcpServer transport;
   late HttpClient client;
   late _FakeProjectService projects;
+  late ProjectService activeProjects;
   late _SseCollector events;
   Uri? uri;
   String? sessionId;
@@ -26,6 +32,7 @@ void main() {
 
   setUp(() async {
     projects = _FakeProjectService();
+    activeProjects = projects;
     server = McpServer(
       const Implementation(name: 'project-tools-test', version: '1.0.0'),
     );
@@ -35,7 +42,7 @@ void main() {
       path: '/mcp',
       serverFactory: (_) {
         final registry = ToolCallbackRegistry();
-        registerProjectTools(registry, projects);
+        registerProjectTools(registry, activeProjects);
         registerCatalogTools(server, registry);
         return server;
       },
@@ -422,6 +429,102 @@ void main() {
     }).timeout(const Duration(seconds: 2));
     await projects.buildCancelled.future.timeout(const Duration(seconds: 2));
   });
+
+  test(
+    'directory_unregister exposes and forwards forceUnverifiedLegacy',
+    () async {
+      final root = await Directory.systemTemp.createTemp('gcm-mcp-unreg-');
+      addTearDown(() => root.delete(recursive: true));
+      final work = await Directory('${root.path}/work').create();
+      final canonical = await work.resolveSymbolicLinks();
+      final marker = await File('$canonical/keep.txt').writeAsString('stay');
+      final storage = File('${root.path}/registry.json');
+      final cid = '3' * 64;
+      final legacyJson = jsonEncode({
+        'version': 1,
+        'entries': {
+          canonical: ['container:$cid'],
+        },
+        'intents': {
+          'legacy-op': {
+            'operationId': 'legacy-op',
+            'directory': canonical,
+            'businessName': 'b',
+            'runtimeName': 'r',
+            'phase': 'created',
+            'shouldStart': false,
+            'containerId': cid,
+          },
+        },
+      });
+      await storage.writeAsString(legacyJson);
+      final registry = DirectoryRegistry(storage);
+      final bridge = FakeContainerBridge();
+      final containers = ContainerService(bridge: bridge);
+      addTearDown(containers.dispose);
+      activeProjects = ProjectService(
+        directoryRegistry: registry,
+        cli: FakeProjectCli(),
+        containerService: containers,
+        imageService: ImageService(bridge: bridge),
+      );
+
+      await initialize();
+      final help = await request('tools/call', <String, dynamic>{
+        'name': 'gcm_help',
+        'arguments': <String, dynamic>{'tool': 'directory_unregister'},
+      });
+      final unregisterDef = ((help['structuredContent'] as Map)['tool'] as Map)
+          .cast<String, dynamic>();
+      final props =
+          (unregisterDef['inputSchema'] as Map<String, dynamic>)['properties']
+              as Map<String, dynamic>;
+      final flag = props['forceUnverifiedLegacy'] as Map<String, dynamic>;
+      expect(flag['type'], 'boolean');
+      expect(flag['default'], isFalse);
+
+      // Default / false blocks unverified legacy intent.
+      final blockedDefault = await callTool('directory_unregister', {
+        'path': canonical,
+      });
+      expect(blockedDefault['isError'], isTrue);
+      expect(blockedDefault['content'].toString(), contains('CONFLICT'));
+      final blockedFalse = await callTool('directory_unregister', {
+        'path': canonical,
+        'forceUnverifiedLegacy': false,
+      });
+      expect(blockedFalse['isError'], isTrue);
+      expect(blockedFalse['content'].toString(), contains('CONFLICT'));
+
+      // Verified incomplete intent stays blocked even when forceUnverifiedLegacy=true.
+      await registry.createIntent(
+        operationId: 'verified-op',
+        directory: canonical,
+        businessName: 'v',
+        runtimeName: 'v',
+      );
+      final blockedVerified = await callTool('directory_unregister', {
+        'path': canonical,
+        'forceUnverifiedLegacy': true,
+      });
+      expect(blockedVerified['isError'], isTrue);
+      expect(blockedVerified['content'].toString(), contains('CONFLICT'));
+
+      // Legacy-only unverified intent succeeds when forceUnverifiedLegacy=true.
+      await storage.writeAsString(legacyJson);
+      final removed = await callTool('directory_unregister', {
+        'path': canonical,
+        'forceUnverifiedLegacy': true,
+      });
+      expect(removed['isError'], isNot(true), reason: '$removed');
+      expect(removed['structuredContent'], {
+        'path': canonical,
+        'removed': true,
+      });
+      expect(await marker.exists(), isTrue);
+      expect(await DirectoryRegistry(storage).registeredDirectories(), isEmpty);
+    },
+  );
 }
 
 class _FakeProjectService implements ProjectService {

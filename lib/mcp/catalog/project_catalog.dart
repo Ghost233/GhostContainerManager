@@ -869,6 +869,12 @@ final List<ToolCatalogEntry> projectCatalog = <ToolCatalogEntry>[
           minLength: 1,
           pattern: r'^/',
         ),
+        'forceUnverifiedLegacy': JsonBoolean(
+          defaultValue: false,
+          description:
+              '仅用于清除缺少 directoryIdentities 的旧版 v1.1.9 未完成创建意图；'
+              '不会清除已核实目录身份的未完成意图，也绝不删除磁盘文件或任何 Docker/Kubernetes 运行时对象。',
+        ),
       },
       required: ['path'],
       additionalProperties: false,
