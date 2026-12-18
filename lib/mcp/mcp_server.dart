@@ -169,6 +169,7 @@ class GcmMcpServer {
   Future<void>? _startFuture;
   Future<void>? _stopFuture;
   int _lifecycleEpoch = 0;
+  int _startEpoch = 0;
   ToolCallbackRegistry? _cachedAuditedRegistry;
   final LinkedHashMap<String, _McpSession> _sessions =
       LinkedHashMap<String, _McpSession>();
@@ -357,9 +358,11 @@ class GcmMcpServer {
     }
     _starting = true;
     final epoch = ++_lifecycleEpoch;
+    _startEpoch = epoch;
+    final pendingStop = _stopFuture;
     _pendingSessionInitializations = 0;
     late final Future<void> tracked;
-    tracked = _startInternal(epoch).whenComplete(() {
+    tracked = _startInternal(epoch, pendingStop: pendingStop).whenComplete(() {
       if (identical(_startFuture, tracked)) {
         _startFuture = null;
       }
@@ -369,7 +372,15 @@ class GcmMcpServer {
     return tracked;
   }
 
-  Future<void> _startInternal(int epoch) async {
+  Future<void> _startInternal(int epoch, {Future<void>? pendingStop}) async {
+    if (pendingStop != null) {
+      try {
+        await pendingStop;
+      } on Object catch (_) {}
+      if (_lifecycleEpoch != epoch) {
+        throw StateError('MCP server stopped while starting');
+      }
+    }
     final bound = Completer<({HttpServer server, Zone zone})>();
     runZonedGuarded(
       () {
@@ -451,8 +462,11 @@ class GcmMcpServer {
   }
 
   Future<void> stop() {
-    _lifecycleEpoch++;
+    final stopEpoch = ++_lifecycleEpoch;
     final previous = _stopFuture;
+    // Capture pendingStart synchronously so this stop() only waits for a
+    // start() initiated before it, keeping the start/stop wait graph acyclic.
+    final pendingStart = _startFuture;
     late final Future<void> current;
     current =
         () async {
@@ -460,12 +474,13 @@ class GcmMcpServer {
             try {
               await previous;
             } on Object catch (_) {}
+            if (_startEpoch > stopEpoch) return;
           }
-          final pendingStart = _startFuture;
           if (pendingStart != null) {
             try {
               await pendingStart;
             } on Object catch (_) {}
+            if (_startEpoch > stopEpoch) return;
           }
 
           final server = _httpServer;

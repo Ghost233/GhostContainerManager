@@ -1262,5 +1262,46 @@ void main() {
         expect(res.statusCode, 405, reason: 'stateless $method');
       }
     });
+
+    test('queued stop does not kill a newer start and restart awaits previous stop', () async {
+      final server = GcmMcpServer(
+        systemService: SystemService(bridge: FakeContainerBridge()),
+        containerService: ContainerService(bridge: FakeContainerBridge()),
+        port: 0,
+        enableJsonResponse: true,
+      );
+      await server.start();
+      addTearDown(server.stop);
+
+      final s1 = server.stop();
+      final s2 = server.stop();
+      final restarted = server.start();
+      await Future.wait(<Future<void>>[s1, s2, restarted]);
+      expect(server.running, isTrue);
+
+      final res = await sendRaw(
+        server.boundPort,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'accept': 'application/json, text/event-stream',
+        },
+        body: const <String, Object?>{
+          'jsonrpc': '2.0',
+          'id': 1,
+          'method': 'initialize',
+          'params': <String, Object?>{
+            'protocolVersion': '2025-03-26',
+            'capabilities': <String, Object?>{},
+            'clientInfo': <String, Object?>{
+              'name': 'restart-test',
+              'version': '1.0',
+            },
+          },
+        },
+      );
+      await res.drain<void>();
+      expect(res.statusCode, 200);
+    });
   });
 }
