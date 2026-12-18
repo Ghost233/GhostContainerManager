@@ -744,6 +744,73 @@ void main() {
     await tester.pumpAndSettle();
     expect(service.downProjectCalls.single.removeVolumes, isTrue);
   });
+
+  testWidgets('窄窗详情内 IME 组合输入时按 Escape 透传且不返回列表，宽窗不吞 Escape', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(640, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final service = _ManagedComposeService(fake);
+    composeService = service;
+    final readiness = await _readyReadiness(fake);
+    addTearDown(readiness.dispose);
+    var parentSawEscapeDown = 0;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Focus(
+          onKeyEvent: (_, event) {
+            if (event is KeyDownEvent &&
+                event.logicalKey == LogicalKeyboardKey.escape) {
+              parentSawEscapeDown++;
+            }
+            return KeyEventResult.ignored;
+          },
+          child: Scaffold(
+            body: ComposePage(
+              service: composeService,
+              controller: readiness,
+              onOpenRuntime: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('shop'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('任务'));
+    await tester.pumpAndSettle();
+
+    final lookupField = find.byType(TextField).first;
+    await tester.tap(lookupField);
+    await tester.pump();
+    final controller = tester.widget<TextField>(lookupField).controller!;
+    controller.value = const TextEditingValue(
+      text: 'ni',
+      selection: TextSelection.collapsed(offset: 2),
+      composing: TextRange(start: 0, end: 2),
+    );
+    await tester.pump();
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(parentSawEscapeDown, 1);
+    expect(find.widgetWithText(TextField, '搜索 Compose 项目'), findsNothing);
+
+    controller.value = const TextEditingValue(
+      text: '你',
+      selection: TextSelection.collapsed(offset: 1),
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(parentSawEscapeDown, 1);
+    expect(find.widgetWithText(TextField, '搜索 Compose 项目'), findsOneWidget);
+
+    // When already on the list, bare Escape is not swallowed.
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    expect(parentSawEscapeDown, 2);
+  });
 }
 
 class _ManagedComposeService extends ComposeService {

@@ -26,6 +26,7 @@ import '../../ui/desktop_layout.dart';
 import '../../ui/text.dart';
 import '../containers/container_detail.dart' show ContainerLogTab;
 import '../containers/container_dialogs.dart' show showContainerConfirmation;
+import '../keyboard_shortcuts.dart';
 import '../resource_browser.dart' show kWideDetailBreakpoint;
 import 'cleanup_labels.dart';
 import 'cleanup_preview_panel.dart';
@@ -70,10 +71,10 @@ class ManagementDirectoriesPage extends StatefulWidget {
   /// 若返回非空规范路径 [String]，将用于选中新登记的目录。
   final Future<Object?> Function(String path)? onRegisterDirectory;
 
-  /// 可选移除登记回调（仅移除本地登记，绝不删除磁盘或 Docker 对象）。
-  /// 当前 `DirectoryRegistry` / `ProjectService` 尚未暴露目录注销接口；
-  /// 后端合入后接入 `service.unregisterDirectory`。
-  final Future<void> Function(String path)? onUnregisterDirectory;
+  /// 可选移除登记回调（仅移除本地登记，绝不删除磁盘、Docker 或 Kubernetes 对象）。
+  /// 接入 `service.unregisterDirectory`；[forceUnverifiedLegacy] 仅在用户二次明确确认后用于清除旧版遗留的未核实创建意图。
+  final Future<void> Function(String path, {bool forceUnverifiedLegacy})?
+  onUnregisterDirectory;
 
   @override
   State<ManagementDirectoriesPage> createState() =>
@@ -269,6 +270,66 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage>
     }
   }
 
+  static bool _isUnverifiedLegacyIntentConflict(Object error) =>
+      error is GcmException &&
+      error.code == GcmErrorCode.conflict &&
+      (error.hint?.contains('forceUnverifiedLegacy') ?? false);
+
+  Future<bool?> _confirmForceClearLegacyUnregister(String path) =>
+      showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('强制清除旧版遗留意图'),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(path, style: monoTextStyle(context)),
+                const SizedBox(height: 10),
+                const Text(
+                  '该管理目录存在缺少目录身份记录的旧版（v1.1.9）未完成创建意图，常规移除已拦截。\n'
+                  '若确认来自旧版迁移，可强制清除这些未核实的遗留意图并移除本地登记。\n'
+                  '仅清除本地登记与遗留意图记录，不会删除磁盘文件、容器、镜像、数据卷或 Kubernetes 对象；已核实的未完成意图仍会被阻止。',
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: GcmColors.destructive(context),
+                foregroundColor: Theme.of(context).colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('强制清除遗留意图并移除'),
+            ),
+          ],
+        ),
+      );
+
+  void _completeUnregister(String path) {
+    setState(() {
+      if (_selectedPath == path) _selectedPath = null;
+      _directories = _fetchDirectories();
+    });
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text('已移除登记 ${_directoryName(path)}')));
+  }
+
+  void _showUnregisterFailure(Object error) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text('移除登记失败：$error')));
+  }
+
   Future<void> _confirmUnregisterDirectory(String path) async {
     final unregister = widget.onUnregisterDirectory;
     if (unregister == null || _unregistering) return;
@@ -311,23 +372,24 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage>
     if (!mounted || confirmed != true || _unregistering) return;
     setState(() => _unregistering = true);
     try {
-      await unregister(path);
+      await unregister(path, forceUnverifiedLegacy: false);
       if (!mounted) return;
-      setState(() {
-        if (_selectedPath == path) _selectedPath = null;
-        _directories = _fetchDirectories();
-      });
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(content: Text('已移除登记 ${_directoryName(path)}')),
-        );
+      _completeUnregister(path);
     } on Object catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(content: Text('移除登记失败：$error')));
+      if (!mounted) return;
+      if (_isUnverifiedLegacyIntentConflict(error)) {
+        final forceConfirmed = await _confirmForceClearLegacyUnregister(path);
+        if (!mounted || forceConfirmed != true) return;
+        try {
+          await unregister(path, forceUnverifiedLegacy: true);
+          if (!mounted) return;
+          _completeUnregister(path);
+        } on Object catch (retryError) {
+          if (mounted) _showUnregisterFailure(retryError);
+        }
+        return;
       }
+      _showUnregisterFailure(error);
     } finally {
       if (mounted) setState(() => _unregistering = false);
     }
@@ -365,11 +427,11 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage>
             _returnToSearch();
           }
         },
-        if (_legacy)
-          const SingleActivator(LogicalKeyboardKey.escape): _returnToSearch,
       },
       child: Focus(
         autofocus: true,
+        onKeyEvent: (_, event) =>
+            handleEscapeKeyEvent(event, _legacy ? _returnToSearch : null),
         child: _legacy && legacyProjects != null
             ? Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -431,12 +493,7 @@ class _ManagementDirectoriesPageState extends State<ManagementDirectoriesPage>
             revision: _directories,
           );
     if (!_wide && detail != null) {
-      return CallbackShortcuts(
-        bindings: {
-          const SingleActivator(LogicalKeyboardKey.escape): _returnToSearch,
-        },
-        child: detail,
-      );
+      return EscapeShortcut(onEscape: _returnToSearch, child: detail);
     }
     final list = _buildList(context, snapshot);
     if (!_wide) return list;

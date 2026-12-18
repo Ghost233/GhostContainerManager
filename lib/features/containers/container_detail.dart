@@ -72,12 +72,13 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
   ContainerActivity? _activity;
   late int _currentTab;
   bool _managedTabs = false;
+  bool _tickerEnabled = false;
   String? _statsTargetRef;
 
   int _tabCount(bool managed) => managed ? 5 : 6;
 
   void _syncStatsTarget() {
-    final wantStats = _currentTab == 1;
+    final wantStats = _currentTab == 1 && _tickerEnabled;
     final ref = _reference;
     if (wantStats) {
       if (_statsTargetRef != ref ||
@@ -140,8 +141,17 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
       if (!mounted || next == _activity) return;
       setState(() => _activity = next);
     });
-    // 仅在「统计」标签激活时把该容器设为前台 stats 采样目标。
-    _syncStatsTarget();
+    // stats 采样目标依赖 TickerMode，在 didChangeDependencies 中首次同步。
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextTicker = TickerMode.valuesOf(context).enabled;
+    if (_tickerEnabled != nextTicker) {
+      _tickerEnabled = nextTicker;
+      _syncStatsTarget();
+    }
   }
 
   @override
@@ -377,6 +387,7 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
                   _StatsChartsCard(
                     service: widget.service,
                     containerId: _reference,
+                    active: _currentTab == 1,
                   ),
                 ],
               ),
@@ -1006,10 +1017,15 @@ class _EnvRow extends StatelessWidget {
 
 /// Stats 实时图表卡：四张折线（CPU%/内存/网络速率/磁盘速率）+ 5m/15m 切换。
 class _StatsChartsCard extends StatefulWidget {
-  const _StatsChartsCard({required this.service, required this.containerId});
+  const _StatsChartsCard({
+    required this.service,
+    required this.containerId,
+    this.active = true,
+  });
 
   final ContainerService service;
   final String containerId;
+  final bool active;
 
   @override
   State<_StatsChartsCard> createState() => _StatsChartsCardState();
@@ -1020,15 +1036,23 @@ class _StatsChartsCardState extends State<_StatsChartsCard> {
   Duration _window = const Duration(minutes: 5);
   StreamSubscription<List<ContainerStatsSample>>? _sub;
   List<ContainerStatsSample> _history = const [];
+  bool _tickerEnabled = false;
+  bool _effectiveActive = false;
 
   @override
   void initState() {
     super.initState();
     _history = widget.service.statsHistoryFor(widget.containerId);
-    _sub = widget.service.statsHistoryChanges.listen((samples) {
-      if (!mounted) return;
-      setState(() => _history = samples);
-    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextTicker = TickerMode.valuesOf(context).enabled;
+    if (_tickerEnabled != nextTicker) {
+      _tickerEnabled = nextTicker;
+      _syncSubscription();
+    }
   }
 
   @override
@@ -1036,18 +1060,39 @@ class _StatsChartsCardState extends State<_StatsChartsCard> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.service != widget.service ||
         oldWidget.containerId != widget.containerId) {
-      unawaited(_sub?.cancel());
+      _cancelSubscription();
+      _effectiveActive = false;
       _history = widget.service.statsHistoryFor(widget.containerId);
+    }
+    _syncSubscription();
+  }
+
+  void _syncSubscription() {
+    final nextActive = widget.active && _tickerEnabled;
+    if (nextActive == _effectiveActive) return;
+    _effectiveActive = nextActive;
+    if (nextActive) {
+      final latest = widget.service.statsHistoryFor(widget.containerId);
+      if (latest.isNotEmpty) {
+        _history = latest;
+      }
       _sub = widget.service.statsHistoryChanges.listen((samples) {
-        if (!mounted) return;
+        if (!mounted || samples.isEmpty) return;
         setState(() => _history = samples);
       });
+    } else {
+      _cancelSubscription();
     }
+  }
+
+  void _cancelSubscription() {
+    unawaited(_sub?.cancel());
+    _sub = null;
   }
 
   @override
   void dispose() {
-    _sub?.cancel();
+    _cancelSubscription();
     super.dispose();
   }
 
@@ -2027,6 +2072,8 @@ class _ContainerLogTabState extends State<ContainerLogTab>
   final TextEditingController _searchController = TextEditingController();
   StreamSubscription<ContainerLogEvent>? _sub;
   Timer? _batchTimer;
+  bool _tickerEnabled = false;
+  bool _effectiveActive = false;
   bool _follow = true;
   bool _ended = false;
   int _programmaticScrolls = 0;
@@ -2039,9 +2086,13 @@ class _ContainerLogTabState extends State<ContainerLogTab>
   bool get wantKeepAlive => true;
 
   @override
-  void initState() {
-    super.initState();
-    if (widget.active) _startStream();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextTicker = TickerMode.valuesOf(context).enabled;
+    if (_tickerEnabled != nextTicker) {
+      _tickerEnabled = nextTicker;
+      _syncStream();
+    }
   }
 
   @override
@@ -2052,14 +2103,20 @@ class _ContainerLogTabState extends State<ContainerLogTab>
         oldWidget.service != widget.service;
     if (targetChanged) {
       _stopStream(clear: true);
-      if (widget.active) _startStream();
-    } else if (oldWidget.active != widget.active) {
-      if (widget.active) {
-        _stopStream(clear: true);
-        _startStream();
-      } else {
-        _stopStream(clear: false);
-      }
+      _effectiveActive = false;
+    }
+    _syncStream();
+  }
+
+  void _syncStream() {
+    final nextActive = widget.active && _tickerEnabled;
+    if (nextActive == _effectiveActive) return;
+    _effectiveActive = nextActive;
+    if (nextActive) {
+      _stopStream(clear: true);
+      _startStream();
+    } else {
+      _stopStream(clear: false);
     }
   }
 

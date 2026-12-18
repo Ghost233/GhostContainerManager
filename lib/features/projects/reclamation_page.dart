@@ -19,6 +19,7 @@ import '../../services/resource_events.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/text.dart';
+import '../keyboard_shortcuts.dart';
 import 'cleanup_approval_bar.dart';
 import 'cleanup_labels.dart';
 import 'cleanup_result_view.dart';
@@ -444,13 +445,13 @@ class _ReclamationPageState extends State<ReclamationPage>
       bindings: {
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
             _searchFocus.requestFocus,
-        if (_search.text.isNotEmpty)
-          const SingleActivator(LogicalKeyboardKey.escape): () {
-            setState(_search.clear);
-          },
       },
       child: Focus(
         autofocus: true,
+        onKeyEvent: (_, event) => handleEscapeKeyEvent(
+          event,
+          _search.text.isNotEmpty ? () => setState(_search.clear) : null,
+        ),
         child: PageStorage(
           bucket: _storage,
           child: ListView(

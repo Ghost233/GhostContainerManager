@@ -794,8 +794,9 @@ class _AppShellState extends State<AppShell> {
                               Expanded(
                                 child: AppRefreshScope(
                                   bus: _refreshBus,
-                                  child: Builder(
-                                    builder: (context) {
+                                  child: ValueListenableBuilder<bool>(
+                                    valueListenable: _layout.windowVisible,
+                                    builder: (context, windowVisible, _) {
                                       _pages[_selected] ??= _buildPage(
                                         context,
                                         GcmRoute.values[_selected],
@@ -808,8 +809,15 @@ class _AppShellState extends State<AppShell> {
                                             i < GcmRoute.values.length;
                                             i++
                                           )
-                                            _pages[i] ??
-                                                const SizedBox.shrink(),
+                                            if (_pages[i] case final page?)
+                                              TickerMode(
+                                                enabled:
+                                                    windowVisible &&
+                                                    i == _selected,
+                                                child: page,
+                                              )
+                                            else
+                                              const SizedBox.shrink(),
                                         ],
                                       );
                                     },
