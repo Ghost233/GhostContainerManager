@@ -12,6 +12,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import '../bridge/container_bridge.dart';
+import 'container_models.dart';
 import 'directory_registry.dart'
     show RetainedCleanupOutcome, RetainedCleanupStatus;
 import 'errors.dart';
@@ -367,6 +368,50 @@ class ImageService {
     return null;
   }
 
+  static final RegExp _fullContainerId = RegExp(r'^[0-9a-f]{64}$');
+
+  Future<Set<String>> _readRunningDockerImageIds() async {
+    final List<Map<String, Object?>> rows;
+    try {
+      rows = await _bridge.containerList();
+    } on Object {
+      // Fail closed when Docker containers cannot be inspected: skip nothing.
+      return const <String>{};
+    }
+    final seenIds = <String>{};
+    final imageIds = <String>{};
+    for (final row in rows) {
+      final ContainerSnapshotInfo container;
+      try {
+        container = ContainerSnapshotInfo.fromMap(row);
+      } on Object {
+        return const <String>{};
+      }
+      final docker = container.rawConfiguration['docker'];
+      final dockerId = container.dockerId;
+      final state = container.dockerState;
+      final imageId = docker is Map ? docker['Image'] : null;
+      if (docker is! Map ||
+          state == null ||
+          dockerId == null ||
+          !_fullContainerId.hasMatch(dockerId) ||
+          !seenIds.add(dockerId) ||
+          imageId is! String ||
+          !isFullImageId(imageId)) {
+        // Incomplete or unverified container inventory: fail closed.
+        return const <String>{};
+      }
+      if (container.state == ContainerState.running &&
+          state['Running'] == true &&
+          state['Status'] == 'running' &&
+          state['Paused'] != true &&
+          state['Restarting'] != true) {
+        imageIds.add(imageId);
+      }
+    }
+    return imageIds;
+  }
+
   Future<void> _checkPruneImagesLocked({
     required bool all,
     required Map<ResourceKey, ResourceProtection>? protections,
@@ -378,6 +423,7 @@ class ImageService {
     final kept = <String>{};
     final protectedRefs = <String>{};
     String? protectedReason;
+    Set<String>? runningImageIds;
     for (final image in candidates) {
       final imageId = image.digest;
       if (imageId == null || !isFullImageId(imageId)) {
@@ -386,21 +432,24 @@ class ImageService {
           '无法核实镜像 ${image.displayReference} 的完整 ID，已阻止批量清理。',
         );
       }
-      if (retention != null) {
-        final decision = await retention(image.reference, imageId);
-        if (decision.keep) {
-          kept.add(image.displayReference);
-        }
+      final isKept = retention != null
+          ? (await retention(image.reference, imageId)).keep
+          : false;
+      final protection = protections?[(kind: 'image', identity: imageId)];
+      final reason = protection == null
+          ? null
+          : _blockingProtectionReason(protection);
+      if (!isKept && reason == null) continue;
+      if (all) {
+        runningImageIds ??= await _readRunningDockerImageIds();
+        if (runningImageIds.contains(imageId)) continue;
       }
-      if (protections != null) {
-        final protection = protections[(kind: 'image', identity: imageId)];
-        final reason = protection == null
-            ? null
-            : _blockingProtectionReason(protection);
-        if (reason != null) {
-          protectedRefs.add(image.displayReference);
-          protectedReason ??= reason;
-        }
+      if (isKept) {
+        kept.add(image.displayReference);
+      }
+      if (reason != null) {
+        protectedRefs.add(image.displayReference);
+        protectedReason ??= reason;
       }
     }
     if (kept.isNotEmpty) {
@@ -438,6 +487,9 @@ class ImageService {
   ///
   /// When project retention or [readProtection] is bound, refuses to run if
   /// any candidate image is protected or lacks a verified full 64-hex digest.
+  /// When [all] is `true`, images verified to be referenced by a running
+  /// Docker container are skipped because Docker will not prune them (failing
+  /// closed if container inspection fails or is incomplete).
   Future<ImagePruneResult> pruneImages({
     bool all = false,
     List<String> filters = const <String>[],

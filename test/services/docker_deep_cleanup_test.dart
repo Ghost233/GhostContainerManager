@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -184,6 +185,51 @@ void main() {
       expect(preview.retained.single['reason'], 'workspaceReleaseUnverified');
     },
   );
+
+  test('skips composeProjectBusy operationPending only when #gcmHeldComposeProject matches', () async {
+    final fixture = await _Fixture.create();
+    final candidate = await fixture.candidate();
+    final key = (kind: 'volume', identity: candidate['identity']! as String);
+    final acquired = Completer<void>();
+    final release = Completer<void>();
+    final holder = fixture.registry.withComposeProjectLock('fixture', () async {
+      acquired.complete();
+      await release.future;
+    });
+    await acquired.future;
+    try {
+      final withoutZone = (await fixture.cleanup.readResourceProtection(
+        fixture.registry,
+        'volume',
+        null,
+      ))[key];
+      expect(withoutZone?.reasons, contains('operationPending'));
+
+      final otherZone = await runZoned(
+        () async => (await fixture.cleanup.readResourceProtection(
+          fixture.registry,
+          'volume',
+          null,
+        ))[key],
+        zoneValues: const <Object, Object>{#gcmHeldComposeProject: 'other'},
+      );
+      expect(otherZone?.reasons, contains('operationPending'));
+
+      final matchingZone = await runZoned(
+        () async => (await fixture.cleanup.readResourceProtection(
+          fixture.registry,
+          'volume',
+          null,
+        ))[key],
+        zoneValues: const <Object, Object>{#gcmHeldComposeProject: 'fixture'},
+      );
+      expect(matchingZone?.reasons, isNot(contains('operationPending')));
+      expect(matchingZone?.group, ResourceProtectionGroup.reclaimable);
+    } finally {
+      release.complete();
+      await holder;
+    }
+  });
 }
 
 const _engine = 'fixture';

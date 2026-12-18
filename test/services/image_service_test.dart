@@ -637,5 +637,269 @@ void main() {
       );
       expect(recorded.entries.first['engineId'], 'engine-img');
     });
+
+    test('pruneImages(all: true) skips images used by verified running Docker containers only and fails closed', () async {
+      final runningImg = 'sha256:${'1' * 64}';
+      final otherImg = 'sha256:${'2' * 64}';
+      final cid1 = 'a' * 64;
+      final cid2 = 'b' * 64;
+
+      Map<String, Object?> dockerContainer({
+        required String name,
+        required String id,
+        required String imageId,
+        String status = 'running',
+        Map<String, Object?>? state = const <String, Object?>{
+          'Status': 'running',
+          'Running': true,
+          'Paused': false,
+          'Restarting': false,
+        },
+        bool includeDocker = true,
+      }) {
+        final row = snapshotPayload(id: name, status: status);
+        if (includeDocker) {
+          final docker = <String, Object?>{'Id': id, 'Image': imageId};
+          if (state != null) docker['State'] = state;
+          (row['configuration']! as Map<String, Object?>)['docker'] = docker;
+        }
+        return row;
+      }
+
+      ImageService buildGuarded(Set<String> keptIds) =>
+          ImageService(bridge: bridge)..bindImageRetention(
+            (_, id) async => (keep: keptIds.contains(id), project: 'demo'),
+          );
+
+      // 1. Running Docker container allows pruneImages(all: true) to skip keep,
+      //    builtin, and kubernetesPodImageId on that image ID.
+      bridge.images = [description('app:live', digest: runningImg)];
+      bridge.containers = [
+        dockerContainer(name: 'web', id: cid1, imageId: runningImg),
+      ];
+      bridge.imagePruneResult = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: 'Total reclaimed space: 0B\n',
+        stderr: '',
+      );
+      final guarded = buildGuarded({runningImg});
+      await guarded.pruneImages(
+        all: true,
+        readProtection: (_) async => {
+          (kind: 'image', identity: runningImg): const ResourceProtection(
+            builtin: true,
+            inUse: true,
+            retained: true,
+            reasons: {'keep', 'kubernetesPodImageId', 'longTermRetention'},
+          ),
+        },
+      );
+      expect(bridge.imagePruneRequests, hasLength(1));
+      expect(bridge.imagePruneRequests.single['all'], isTrue);
+
+      // 2. all: false (dangling) stays strict even when used by a running container.
+      bridge.calls.clear();
+      bridge.images = [description(runningImg, digest: runningImg)];
+      await expectLater(
+        guarded.pruneImages(all: false),
+        throwsA(
+          isA<ImageDeletionBlocked>().having((e) => e.reason, 'reason', 'keep'),
+        ),
+      );
+      expect(bridge.calls, isNot(contains('containerList')));
+
+      // 3. kubernetesPodImageId (inUse: true) without a running Docker container still blocks.
+      bridge.images = [description('app:k8s', digest: runningImg)];
+      for (final containers in <List<Map<String, Object?>>>[
+        const <Map<String, Object?>>[],
+        <Map<String, Object?>>[
+          dockerContainer(
+            name: 'exited',
+            id: cid1,
+            imageId: runningImg,
+            status: 'stopped',
+            state: const <String, Object?>{
+              'Status': 'exited',
+              'Running': false,
+            },
+          ),
+        ],
+      ]) {
+        bridge.containers = containers;
+        await expectLater(
+          service.pruneImages(
+            all: true,
+            readProtection: (_) async => {
+              (kind: 'image', identity: runningImg): const ResourceProtection(
+                inUse: true,
+                retained: true,
+                reasons: {'kubernetesPodImageId'},
+              ),
+            },
+          ),
+          throwsA(
+            isA<ImageDeletionBlocked>().having(
+              (e) => e.reason,
+              'reason',
+              'kubernetesPodImageId',
+            ),
+          ),
+        );
+      }
+
+      // 4. Stopped, created, paused, restarting, and inconsistent states do NOT skip.
+      bridge.images = [description('app:keep', digest: runningImg)];
+      final nonRunningCases = <(String, Map<String, Object?>)>[
+        ('stopped', const {'Status': 'exited', 'Running': false}),
+        ('stopped', const {'Status': 'created', 'Running': false}),
+        (
+          'running',
+          const {'Status': 'paused', 'Running': true, 'Paused': true},
+        ),
+        (
+          'running',
+          const {'Status': 'restarting', 'Running': true, 'Restarting': true},
+        ),
+        ('running', const {'Status': 'running', 'Running': false}),
+        (
+          'running',
+          const {'Status': 'running', 'Running': true, 'Paused': true},
+        ),
+        (
+          'running',
+          const {'Status': 'running', 'Running': true, 'Restarting': true},
+        ),
+      ];
+      for (final (wireStatus, rawState) in nonRunningCases) {
+        bridge.containers = [
+          dockerContainer(
+            name: 'c',
+            id: cid1,
+            imageId: runningImg,
+            status: wireStatus,
+            state: rawState,
+          ),
+        ];
+        await expectLater(
+          guarded.pruneImages(all: true),
+          throwsA(
+            isA<ImageDeletionBlocked>().having(
+              (e) => e.reason,
+              'reason',
+              'keep',
+            ),
+          ),
+          reason: 'wire=$wireStatus state=$rawState',
+        );
+      }
+
+      // 5. Failed or incomplete container inventory fails closed (does not skip).
+      bridge.containers = [
+        dockerContainer(name: 'web', id: cid1, imageId: runningImg),
+      ];
+      bridge.containerListThrows = true;
+      await expectLater(
+        guarded.pruneImages(all: true),
+        throwsA(
+          isA<ImageDeletionBlocked>().having((e) => e.reason, 'reason', 'keep'),
+        ),
+      );
+      bridge.containerListThrows = false;
+
+      final incompleteCases = <String, List<Map<String, Object?>>>{
+        'malformed snapshot': const [<String, Object?>{}],
+        'missing docker map': [
+          dockerContainer(
+            name: 'web',
+            id: cid1,
+            imageId: runningImg,
+            includeDocker: false,
+          ),
+        ],
+        'missing state': [
+          dockerContainer(
+            name: 'web',
+            id: cid1,
+            imageId: runningImg,
+            state: null,
+          ),
+        ],
+        'short docker id': [
+          dockerContainer(name: 'web', id: 'abc123', imageId: runningImg),
+        ],
+        'duplicate docker id': [
+          dockerContainer(name: 'web1', id: cid1, imageId: runningImg),
+          dockerContainer(name: 'web2', id: cid1, imageId: runningImg),
+        ],
+        'short image id': [
+          dockerContainer(name: 'web', id: cid1, imageId: 'sha256:abc123'),
+        ],
+      };
+      for (final entry in incompleteCases.entries) {
+        bridge.containers = entry.value;
+        await expectLater(
+          guarded.pruneImages(all: true),
+          throwsA(
+            isA<ImageDeletionBlocked>().having(
+              (e) => e.reason,
+              'reason',
+              'keep',
+            ),
+          ),
+          reason: entry.key,
+        );
+      }
+
+      // 6. Another unused keep image or an identityUnknown image still blocks.
+      bridge.containers = [
+        dockerContainer(name: 'web', id: cid1, imageId: runningImg),
+        dockerContainer(
+          name: 'old',
+          id: cid2,
+          imageId: otherImg,
+          status: 'stopped',
+          state: const {'Status': 'exited', 'Running': false},
+        ),
+      ];
+      bridge.images = [
+        description('app:live', digest: runningImg),
+        description('app:unused', digest: otherImg),
+      ];
+      final bothGuarded = buildGuarded({runningImg, otherImg});
+      await expectLater(
+        bothGuarded.pruneImages(all: true),
+        throwsA(
+          isA<ImageDeletionBlocked>().having((e) => e.reason, 'reason', 'keep'),
+        ),
+      );
+      bridge.images = [
+        description('app:live', digest: runningImg),
+        const <String, Object?>{
+          'reference': 'app:short',
+          'digest': 'sha256:123',
+        },
+      ];
+      await expectLater(
+        guarded.pruneImages(all: true),
+        throwsA(
+          isA<ImageDeletionBlocked>().having(
+            (e) => e.reason,
+            'reason',
+            'identityUnknown',
+          ),
+        ),
+      );
+
+      // 7. No containerList call when no candidate is kept or protected.
+      bridge.calls.clear();
+      bridge.images = [description('app:plain', digest: otherImg)];
+      final unkept = buildGuarded(const <String>{});
+      await unkept.pruneImages(
+        all: true,
+        readProtection: (_) async => const <ResourceKey, ResourceProtection>{},
+      );
+      expect(bridge.calls, isNot(contains('containerList')));
+      expect(bridge.imagePruneRequests, hasLength(2));
+    });
   });
 }

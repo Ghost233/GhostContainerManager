@@ -1832,6 +1832,7 @@ class ComposeService {
     required String? directory,
     required bool removeVolumes,
     required String? removeImages,
+    bool holdsComposeLock = false,
   }) async {
     final projects = projectService;
     if (projects == null || (!removeVolumes && removeImages == null)) return;
@@ -1845,11 +1846,20 @@ class ComposeService {
     }
     final targetProject = projectName ?? input.projectName;
     if (removeVolumes) {
-      final protections = await projects.readResourceProtection(
-        'volume',
-        kubernetes: kubernetes,
-        failClosed: true,
-      );
+      Future<Map<ResourceKey, ResourceProtection>> readVolumeProtection() =>
+          projects.readResourceProtection(
+            'volume',
+            kubernetes: kubernetes,
+            failClosed: true,
+          );
+      final protections = holdsComposeLock && targetProject != null
+          ? await runZoned(
+              readVolumeProtection,
+              zoneValues: <Object, Object>{
+                #gcmHeldComposeProject: targetProject,
+              },
+            )
+          : await readVolumeProtection();
       final blocking = protections.entries
           .where((entry) => _isBlockingDownVolume(entry.value))
           .toList(growable: false);
@@ -2129,6 +2139,7 @@ class ComposeService {
         directory: scope.directory,
         removeVolumes: removeVolumes,
         removeImages: removeImages,
+        holdsComposeLock: true,
       );
       return _runResult(
         await _bridge.composeRun([

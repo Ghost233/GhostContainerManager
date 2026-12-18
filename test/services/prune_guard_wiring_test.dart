@@ -401,6 +401,30 @@ void main() {
       guardedImg(all: true, volumes: false),
       throwsA(isA<ImageDeletionBlocked>()),
     );
+    // Running Docker container keeps the image safe from system prune (all: true),
+    // while a stopped container still blocks because system prune removes it first.
+    final stoppedRow = snapshotPayload(id: 'img-stopped', status: 'stopped');
+    (stoppedRow['configuration']!
+        as Map<String, Object?>)['docker'] = <String, Object?>{
+      'Id': '1' * 64,
+      'Image': digest,
+      'State': const <String, Object?>{'Status': 'exited', 'Running': false},
+    };
+    bridge.containers = <Map<String, Object?>>[stoppedRow];
+    await expectLater(
+      guardedImg(all: true, volumes: false),
+      throwsA(isA<ImageDeletionBlocked>()),
+    );
+    final runningRow = snapshotPayload(id: 'img-running', status: 'running');
+    (runningRow['configuration']!
+        as Map<String, Object?>)['docker'] = <String, Object?>{
+      'Id': '2' * 64,
+      'Image': digest,
+      'State': const <String, Object?>{'Status': 'running', 'Running': true},
+    };
+    bridge.containers = <Map<String, Object?>>[runningRow];
+    await guardedImg(all: true, volumes: false);
+    bridge.containers = const <Map<String, Object?>>[];
     // Clean system prune passes when nothing is protected.
     await system.pruneSystem(all: false, volumes: false);
   });

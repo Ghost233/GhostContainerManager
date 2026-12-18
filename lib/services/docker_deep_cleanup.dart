@@ -240,6 +240,7 @@ extension DockerDeepCleanup on ProjectCleanup {
         List<String>? staticReferences;
         if (reasons.isEmpty && project is String && role is String) {
           if (executingPlan == null &&
+              Zone.current[#gcmHeldComposeProject] != project &&
               await registry.composeProjectBusy(project)) {
             reasons.add('operationPending');
           }
