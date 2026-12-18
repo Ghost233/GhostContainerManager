@@ -1026,22 +1026,55 @@ void main() {
     );
 
     test(
-      'concurrent refresh returns last snapshot without stacking calls',
+      'concurrent refresh awaits in-flight refresh without stacking calls',
       () async {
         final completer = Completer<List<Map<String, Object?>>>();
         final blocking = _BlockingListBridge(completer);
         final blockingService = ContainerService(bridge: blocking);
 
         final first = blockingService.refresh();
-        final second = await blockingService.refresh();
+        final second = blockingService.refresh();
 
-        expect(second, isEmpty);
-        completer.complete(<Map<String, Object?>>[]);
-        expect(await first, isEmpty);
+        expect(identical(first, second), isTrue);
+        completer.complete(<Map<String, Object?>>[snapshotPayload(id: 'web')]);
+        expect((await first).map((c) => c.id), ['web']);
+        expect((await second).map((c) => c.id), ['web']);
         expect(blocking.listCalls, 1);
         await blockingService.dispose();
       },
     );
+
+    test('polling keeps full interval after a slow poll and ignores startPolling after dispose', () async {
+      final slowBridge = _FirstSlowListBridge(
+        firstDelay: const Duration(milliseconds: 80),
+      );
+      final polled = ContainerService(
+        bridge: slowBridge,
+        foregroundInterval: const Duration(milliseconds: 60),
+        backgroundInterval: const Duration(milliseconds: 200),
+      );
+      addTearDown(polled.dispose);
+
+      polled.startPolling(foreground: true);
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (slowBridge.timestamps.length < 4 &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      polled.stopPolling();
+      expect(slowBridge.timestamps.length, greaterThanOrEqualTo(4));
+      // Polls 2 -> 3 -> 4 must keep ~60ms cadence instead of decaying to 0ms.
+      final span = slowBridge.timestamps[3].difference(
+        slowBridge.timestamps[1],
+      );
+      expect(span.inMilliseconds, greaterThanOrEqualTo(85));
+
+      final countBeforeDispose = slowBridge.timestamps.length;
+      await polled.dispose();
+      polled.startPolling(foreground: true);
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+      expect(slowBridge.timestamps.length, countBeforeDispose);
+    });
   });
 
   group('task-30 error mapping regressions', () {
@@ -1357,7 +1390,309 @@ void main() {
       expect(await service.kill('web', signal: 'SIGKILL'), 'stopped');
       expect(bridge.killRequests.single['signal'], 'KILL');
     });
+
+    test('v1.2.2 validates create/inspect/stats/copy, quotes, dedup, rename stats, tail logs, kill dockerId', () async {
+      for (final badImage in const [
+        '--privileged',
+        'alpine latest',
+        'alpine:3.19\u0000',
+        'alpine:3.19\n',
+      ]) {
+        await expectLater(
+          service.create(id: 'web', image: badImage),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.invalidArgument,
+            ),
+          ),
+        );
+      }
+      for (final badNet in const ['-net', 'a b', 'net\u0000', 'net\n']) {
+        await expectLater(
+          service.create(id: 'web', image: 'nginx:latest', network: badNet),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.invalidArgument,
+            ),
+          ),
+        );
+      }
+      for (final badEnv in const [
+        '-K=1',
+        '  =1',
+        'K\n=1',
+        'K=1\n2',
+        'K=1\u0000',
+      ]) {
+        await expectLater(
+          service.create(id: 'web', image: 'nginx:latest', env: [badEnv]),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.invalidArgument,
+            ),
+          ),
+        );
+      }
+      for (final badLabels in const [
+        {'-k': 'v'},
+        {'k=x': 'v'},
+        {'k': 'v\n'},
+        {'k\u0000': 'v'},
+      ]) {
+        await expectLater(
+          service.create(id: 'web', image: 'nginx:latest', labels: badLabels),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.invalidArgument,
+            ),
+          ),
+        );
+      }
+      await expectLater(
+        service.create(
+          id: 'web',
+          image: 'nginx:latest',
+          mounts: const [
+            {'source': '/tmp/"bad"', 'target': '/data'},
+          ],
+        ),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.invalidArgument,
+          ),
+        ),
+      );
+      await expectLater(
+        service.inspect('--format={{json .}}'),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.invalidArgument,
+          ),
+        ),
+      );
+      await expectLater(
+        service.stats('--all'),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.invalidArgument,
+          ),
+        ),
+      );
+      expect(
+        () => service.copyFromContainer(
+          'web',
+          containerPath: '/a',
+          hostPath: '/tmp/a:b',
+        ),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.invalidArgument,
+          ),
+        ),
+      );
+      expect(
+        () => service.copyToContainer(
+          'web',
+          hostPath: '/tmp/a:b',
+          containerPath: '/a',
+        ),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.invalidArgument,
+          ),
+        ),
+      );
+
+      // Queue dedup only matches the last queued op ([stop, start, stop] keeps all 3).
+      bridge.containers = [snapshotPayload(id: 'web')];
+      bridge.stopGate = Completer<void>();
+      final s1 = service.stop('web');
+      final st = service.start('web');
+      final s2 = service.stop('web');
+      final s3 = service.stop('web');
+      expect(identical(s1, s2), isFalse);
+      expect(identical(s2, s3), isTrue);
+      bridge.stopGate!.complete();
+      await Future.wait([s1, st, s2, s3]);
+      expect(bridge.stopCalls, 2);
+      expect(bridge.startCalls, 1);
+
+      // kill accepts optional dockerId and updates cache under container name.
+      final fullId = 'd' * 64;
+      final row = snapshotPayload(id: 'web');
+      (row['configuration']! as Map<String, Object?>)['docker'] = {
+        'Id': fullId,
+      };
+      bridge.containers = [row];
+      await service.refresh();
+      expect(
+        await service.kill('web', signal: 'TERM', dockerId: fullId),
+        'running',
+      );
+      expect(bridge.killRequests.last, {'id': fullId, 'signal': 'TERM'});
+      expect(service.currentContainers.single.id, 'web');
+
+      // readLogs keeps tail when UTF-8 replacement inflates past 64 KiB.
+      final suffix = '${'b' * (ContainerExecResult.maxOutputBytes - 4)}TAIL';
+      bridge.logReadResult = BridgeExecResult(
+        exitCode: 0,
+        stdout: 'OLD_\uFFFD\uFFFD$suffix',
+        stderr: '',
+      );
+      final logs = await service.readLogs('web', tail: 10);
+      expect(logs.truncated, isTrue);
+      expect(logs.stdout, suffix);
+
+      // rename migrates _statsTargetId and stats history.
+      final statsBridge = _StatsSequenceBridge(maximumSamples: 5)
+        ..containers = [snapshotPayload(id: 'web')];
+      final statsSvc = ContainerService(
+        bridge: statsBridge,
+        foregroundInterval: const Duration(milliseconds: 5),
+      );
+      addTearDown(statsSvc.dispose);
+      await statsSvc.refresh();
+      statsSvc.setStatsTarget('web');
+      final gotOne = Completer<void>();
+      final sub = statsSvc.statsHistoryChanges.listen((_) {
+        if (statsSvc.statsHistoryFor('web').isNotEmpty && !gotOne.isCompleted) {
+          gotOne.complete();
+        }
+      });
+      addTearDown(sub.cancel);
+      statsSvc.startPolling(foreground: true);
+      await gotOne.future.timeout(const Duration(seconds: 3));
+      statsSvc.stopPolling();
+      await statsSvc.rename('web', 'api');
+      expect(statsSvc.statsHistoryFor('web'), isEmpty);
+      expect(statsSvc.statsHistoryFor('api'), isNotEmpty);
+    });
+
+    test('delete and pruneStopped block builtin role, workspace releases, and protected containers', () async {
+      final sys = snapshotPayload(
+        id: 'sys',
+        status: 'stopped',
+        labels: const {'com.ghost233.resource.role': 'system'},
+      );
+      final compose = snapshotPayload(
+        id: 'comp',
+        status: 'stopped',
+        labels: const {'com.docker.compose.project': 'shop'},
+      );
+      final plain = snapshotPayload(id: 'plain', status: 'stopped');
+      bridge.containers = [sys, plain];
+      await expectLater(
+        service.delete('sys', force: true),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+      await expectLater(
+        service.pruneStopped(),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+
+      // readProtectedContainerIds blocks listed IDs and Compose/K8s when unfiltered.
+      bridge.containers = [compose, plain];
+      await expectLater(
+        service.pruneStopped(readProtectedContainerIds: () async => const {}),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+      bridge.containers = [plain];
+      final guarded = ContainerService(
+        bridge: bridge,
+        readProtectedContainerIds: () async => {'plain'},
+      );
+      addTearDown(guarded.dispose);
+      await expectLater(
+        guarded.pruneStopped(),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+
+      // Active workspace release blocks pruneStopped.
+      final releaseGate = Completer<void>();
+      final releasing = service.changeWorkspaceContainerPower(
+        'a' * 64,
+        name: 'plain',
+        running: false,
+        recheck: () async {
+          await releaseGate.future;
+          return 'cancelled';
+        },
+        verifyEngine: () async => true,
+        stopTimeoutSeconds: 5,
+      );
+      await Future<void>.delayed(Duration.zero);
+      await expectLater(
+        service.pruneStopped(),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+      releaseGate.complete();
+      await releasing;
+    });
   });
+}
+
+class _FirstSlowListBridge extends FakeContainerBridge {
+  _FirstSlowListBridge({required this.firstDelay});
+
+  final Duration firstDelay;
+  final List<DateTime> timestamps = <DateTime>[];
+
+  @override
+  Future<List<Map<String, Object?>>> containerList() async {
+    timestamps.add(DateTime.now());
+    if (timestamps.length == 1) {
+      await Future<void>.delayed(firstDelay);
+    }
+    return const <Map<String, Object?>>[];
+  }
 }
 
 /// Bridge whose containerList blocks until released, for concurrency tests.

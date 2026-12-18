@@ -9,6 +9,7 @@ import 'dart:io';
 import 'dart:math';
 
 import '../bridge/container_bridge.dart';
+import '../bridge/docker_container_bridge.dart' show DockerContainerBridge;
 import 'compose_config_validator.dart';
 import 'compose_event.dart';
 import 'compose_project_input.dart';
@@ -21,7 +22,9 @@ import 'image_models.dart' show isFullImageId, splitImageReference;
 import 'image_service.dart' show ImageDeletionBlocked;
 import 'kubernetes_service.dart';
 import 'project_cleanup.dart';
-import 'project_service.dart' show ProjectService, ProjectServiceImageHistory;
+import 'project_service.dart'
+    show ProjectDesktopProtection, ProjectService, ProjectServiceImageHistory;
+import 'resource_protection.dart';
 import 'system_parser.dart'
     show decodeJsonLinesOrArray, validateDockerKeyValueMap;
 
@@ -209,6 +212,17 @@ class ComposeService {
   final void Function()? onChanged;
   final _tasks = <String, _ComposeTask>{};
   ({DateTime at, Future<_ComposeStaticSnapshot> future})? _staticSnapshotCache;
+
+  Future<BridgeCommandResult> _runComplete(
+    List<String> arguments, {
+    Duration? timeout,
+  }) {
+    final bridge = _bridge;
+    if (bridge is DockerContainerBridge) {
+      return bridge.cliRunBounded(arguments, timeout: timeout);
+    }
+    return bridge.cliRun(arguments, timeout: timeout);
+  }
 
   /// Same 64 KiB cap as container_exec (#19 shell/pty analogy).
   static const int defaultMaxOutputBytes = 64 * 1024;
@@ -483,7 +497,7 @@ class ComposeService {
         : await _registry.currentContainerIds(directory);
     final composeOnly =
         containerId == null || projectName != null || service != null;
-    final result = await _bridge.cliRun([
+    final result = await _runComplete([
       'events',
       '--since',
       since ?? '1',
@@ -1039,7 +1053,7 @@ class ComposeService {
       if (index != null) ...['--index', '$index'],
       if (since != null) ...['--since', since],
       service,
-    ]);
+    ], keepTail: true);
     if (result.exitCode != 0) {
       throw GcmException(
         GcmErrorCode.internal,
@@ -1189,14 +1203,24 @@ class ComposeService {
       if (noDeps) '--no-deps',
       ...services,
     ];
+    final timeout = timeoutSeconds == null
+        ? null
+        : Duration(seconds: max(600, timeoutSeconds + 120));
     if (path == null) {
-      return _run([...input.arguments, ...command], 'restart');
+      return _run(
+        [...input.arguments, ...command],
+        'restart',
+        timeout: timeout,
+      );
     }
     return _withManagedProject(
       input,
       path,
       (scope) async => _runResult(
-        await _bridge.composeRun([...scope.arguments, ...command]),
+        await _bridge.composeRun([
+          ...scope.arguments,
+          ...command,
+        ], timeout: timeout),
         'restart',
       ),
     );
@@ -1296,13 +1320,14 @@ class ComposeService {
     ComposeProjectInput input,
     String path,
     String operation,
-    List<String> arguments,
-  ) => _withManagedProject(input, path, (scope) async {
+    List<String> arguments, {
+    bool keepTail = false,
+  }) => _withManagedProject(input, path, (scope) async {
     final result = await _bridge.composeCapture([
       ...scope.arguments,
       operation,
       ...arguments,
-    ]);
+    ], keepTail: keepTail);
     if (result.timedOut) {
       throw GcmException(
         GcmErrorCode.timeout,
@@ -1404,7 +1429,7 @@ class ComposeService {
 
   Future<Set<String>?> _volumeNames() async {
     try {
-      return await readDockerVolumeNames(_bridge.cliRun);
+      return await readDockerVolumeNames(_runComplete);
     } on Object {
       return null;
     }
@@ -1450,7 +1475,7 @@ class ComposeService {
       if (config == null || config['name'] != scope.project) return {};
       final found = <String, String>{};
       for (final name in names.difference(before)) {
-        final row = await inspectDockerVolume(_bridge.cliRun, name);
+        final row = await inspectDockerVolume(_runComplete, name);
         final identity = dockerVolumeIdentity(row, engine);
         final labels = row['Labels'];
         if (identity == null ||
@@ -1764,6 +1789,204 @@ class ComposeService {
     return _run(arguments, 'down');
   }
 
+  static const Set<String> _imageDownBlockingReasons = <String>{
+    'keep',
+    'kubernetesPodImageId',
+    'composeImageReference',
+    'longTermRetention',
+    'deletePending',
+    'projectReference',
+    'pausedThisRun',
+    'operationPending',
+  };
+
+  static bool _isBlockingDownVolume(ResourceProtection protection) {
+    if (protection.builtin || protection.incomplete) return true;
+    if (protection.reasons.any(
+      (reason) => reason != 'persistentData' && reason != 'containerReference',
+    )) {
+      return true;
+    }
+    return protection.retained && protection.reasons.isEmpty;
+  }
+
+  static bool _isBlockingDownImage(ResourceProtection protection) {
+    if (protection.builtin) return true;
+    for (final reason in protection.reasons) {
+      if (_imageDownBlockingReasons.contains(reason)) return true;
+      if (reason.startsWith('kubernetes') &&
+          !reason.endsWith('Incomplete') &&
+          !reason.endsWith('Unverified')) {
+        return true;
+      }
+    }
+    return protection.retained && protection.reasons.isEmpty;
+  }
+
+  Future<void> _guardDownProject(
+    ComposeProjectInput input, {
+    required String? projectName,
+    required String? directory,
+    required bool removeVolumes,
+    required String? removeImages,
+  }) async {
+    final projects = projectService;
+    if (projects == null || (!removeVolumes && removeImages == null)) return;
+    final engineId = await _containerService.readEngineId();
+    if (engineId == null) {
+      throw const GcmException(
+        GcmErrorCode.runtimeUnavailable,
+        'Unable to verify Docker engine identity before removing Compose volumes or images.',
+        hint: 'Check Docker connection and retry.',
+      );
+    }
+    final targetProject = projectName ?? input.projectName;
+    if (removeVolumes) {
+      final protections = await projects.readResourceProtection(
+        'volume',
+        kubernetes: kubernetes,
+      );
+      final blocking = protections.entries
+          .where((entry) => _isBlockingDownVolume(entry.value))
+          .toList(growable: false);
+      if (blocking.isNotEmpty) {
+        final byId = <String, Map<String, dynamic>>{};
+        final byName = <String, Map<String, dynamic>>{};
+        if (targetProject != null) {
+          final names = await _volumeNames();
+          if (names != null) {
+            for (final name in names) {
+              try {
+                final row = await inspectDockerVolume(_runComplete, name);
+                byName[name] = row;
+                final id = dockerVolumeIdentity(row, engineId);
+                if (id != null) byId[id] = row;
+              } on Object {
+                // Leave missing rows unverified so the check fails closed.
+              }
+            }
+          }
+        }
+        final inScope = <String>[];
+        for (final entry in blocking) {
+          final identity = entry.key.identity;
+          final protection = entry.value;
+          if (directory != null && protection.directories.contains(directory)) {
+            inScope.add(identity);
+            continue;
+          }
+          if (targetProject == null) {
+            inScope.add(identity);
+            continue;
+          }
+          final row = byId[identity] ?? byName[identity];
+          final labels = row?['Labels'];
+          if (labels is Map && labels[projectLabel] != targetProject) {
+            continue;
+          }
+          inScope.add(identity);
+        }
+        if (inScope.isNotEmpty) {
+          throw GcmException(
+            GcmErrorCode.conflict,
+            'Protected volumes would be affected (${inScope.length}); refusing compose down --volumes.',
+            hint: 'Release or delete protected volumes separately, or omit removeVolumes.',
+          );
+        }
+      }
+    }
+    if (removeImages != null) {
+      final protections = await projects.readResourceProtection(
+        'image',
+        kubernetes: kubernetes,
+      );
+      final blocking = protections.entries
+          .where((entry) => _isBlockingDownImage(entry.value))
+          .toList(growable: false);
+      if (blocking.isNotEmpty) {
+        final targetIds = <String>{};
+        final targetRefs = <String>{};
+        var scopeVerified = false;
+        if (targetProject != null) {
+          final containers = await _containerService.readRuntimeContainers(
+            labels: <String>['$projectLabel=$targetProject'],
+          );
+          for (final container in containers) {
+            if (container.labels[projectLabel] != targetProject) continue;
+            final imageId = _nativeImage(container);
+            if (imageId != null) targetIds.add(imageId);
+            if (container.image.isNotEmpty) {
+              targetRefs.add(_normalizedReference(container.image));
+            }
+            scopeVerified = true;
+          }
+        }
+        if (input.files.isNotEmpty && await File(input.files.first).exists()) {
+          try {
+            final config = await _readConfig(input, nameOnly: true);
+            final services = config['services'];
+            if (services is Map) {
+              for (final spec in services.values) {
+                if (spec is Map && spec['image'] is String) {
+                  final ref = spec['image'] as String;
+                  if (isFullImageId(ref)) targetIds.add(ref);
+                  targetRefs.add(_normalizedReference(ref));
+                }
+              }
+              scopeVerified = true;
+            } else {
+              scopeVerified = false;
+            }
+          } on Object {
+            // Unreadable config fails closed when checking image removal scope.
+            scopeVerified = false;
+          }
+        }
+        final aliasesById = <String, Set<String>>{};
+        if (targetRefs.isNotEmpty) {
+          try {
+            for (final raw in await _bridge.imageList()) {
+              final digest = raw['digest'];
+              if (digest is! String || !isFullImageId(digest)) continue;
+              final set = aliasesById.putIfAbsent(digest, () => <String>{});
+              final reference = raw['reference'];
+              if (reference is String && reference.isNotEmpty) {
+                set.add(_normalizedReference(reference));
+              }
+              final repoDigests = raw['repoDigests'];
+              if (repoDigests is List) {
+                for (final item in repoDigests.whereType<String>()) {
+                  set.add(_normalizedReference(item));
+                }
+              }
+            }
+          } on Object {
+            scopeVerified = false;
+          }
+        }
+        final inScope = <String>[];
+        for (final entry in blocking) {
+          final id = entry.key.identity;
+          final protection = entry.value;
+          if (!scopeVerified ||
+              (directory != null &&
+                  protection.directories.contains(directory)) ||
+              targetIds.contains(id) ||
+              (aliasesById[id]?.any(targetRefs.contains) ?? false)) {
+            inScope.add(id);
+          }
+        }
+        if (inScope.isNotEmpty) {
+          throw GcmException(
+            GcmErrorCode.conflict,
+            'Protected or retained images would be affected (${inScope.length}); refusing compose down --rmi $removeImages.',
+            hint: 'Unkeep or delete protected images separately, or omit removeImages.',
+          );
+        }
+      }
+    }
+  }
+
   /// Stops and removes resources for [input] (`docker compose down`).
   ///
   /// [removeVolumes] defaults strictly to `false`.
@@ -1798,17 +2021,44 @@ class ComposeService {
       if (removeImages != null) ...['--rmi', removeImages],
       if (timeoutSeconds != null) ...['--timeout', '$timeoutSeconds'],
     ];
+    final timeout = timeoutSeconds == null
+        ? null
+        : Duration(seconds: max(600, timeoutSeconds + 120));
     if (path == null) {
-      return _run([...input.arguments, ...command], 'down');
+      return () async {
+        await _requirePlugin();
+        await _guardDownProject(
+          input,
+          projectName: input.projectName,
+          directory: null,
+          removeVolumes: removeVolumes,
+          removeImages: removeImages,
+        );
+        return _runResult(
+          await _bridge.composeRun([
+            ...input.arguments,
+            ...command,
+          ], timeout: timeout),
+          'down',
+        );
+      }();
     }
-    return _withManagedProject(
-      input,
-      path,
-      (scope) async => _runResult(
-        await _bridge.composeRun([...scope.arguments, ...command]),
+    return _withManagedProject(input, path, (scope) async {
+      await _guardDownProject(
+        input,
+        projectName: scope.project,
+        directory: scope.directory,
+        removeVolumes: removeVolumes,
+        removeImages: removeImages,
+      );
+      return _runResult(
+        await _bridge.composeRun([
+          ...scope.arguments,
+          ...command,
+        ], timeout: timeout),
         'down',
-      ),
-    );
+      );
+    });
   }
 
   Future<ComposeRunResult> _run(

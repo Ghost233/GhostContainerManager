@@ -1043,12 +1043,15 @@ class FakeContainerBridge implements ContainerBridge {
     return composeVersionResult;
   }
 
+  final List<Duration?> composeRunTimeouts = <Duration?>[];
+
   @override
   Future<BridgeCommandResult> composeRun(
     List<String> arguments, {
     Duration? timeout,
   }) async {
     calls.add('composeRun ${arguments.join(' ')}');
+    composeRunTimeouts.add(timeout);
     if (composeRunScript.length > 1) return composeRunScript.removeAt(0);
     return composeRunScript.first;
   }
@@ -1058,14 +1061,17 @@ class FakeContainerBridge implements ContainerBridge {
     stdout: '',
     stderr: '',
   );
+  final List<bool> composeCaptureKeepTails = <bool>[];
 
   @override
   Future<BridgeExecResult> composeCapture(
     List<String> arguments, {
     String? stdin,
     int? timeoutSeconds = 60,
+    bool keepTail = false,
   }) async {
     calls.add('composeCapture ${arguments.join(' ')}');
+    composeCaptureKeepTails.add(keepTail);
     return composeCaptureResult;
   }
 
@@ -1315,6 +1321,7 @@ class FakeContainerBridge implements ContainerBridge {
     required String pullId,
     required String reference,
     String? platform,
+    Duration? timeout,
   }) async {
     calls.add('imagePull:$pullId:$reference:${platform ?? '-'}');
     pullCalls.add('$pullId $reference ${platform ?? '-'}');

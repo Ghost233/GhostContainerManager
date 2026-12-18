@@ -584,8 +584,18 @@ extension _ComposeRollout on ComposeService {
         now.difference(cached.at) < const Duration(seconds: 2)) {
       return cached.future;
     }
-    final future = _buildStaticSnapshot();
-    _staticSnapshotCache = (at: now, future: future);
+    late final ({DateTime at, Future<_ComposeStaticSnapshot> future}) entry;
+    final future = _buildStaticSnapshot().catchError((
+      Object error,
+      StackTrace stackTrace,
+    ) {
+      if (identical(_staticSnapshotCache, entry)) {
+        _staticSnapshotCache = null;
+      }
+      Error.throwWithStackTrace(error, stackTrace);
+    });
+    entry = (at: now, future: future);
+    _staticSnapshotCache = entry;
     return future;
   }
 
@@ -607,6 +617,7 @@ extension _ComposeRollout on ComposeService {
       ComposeProjectInput source, {
       String? projectLabelName,
     }) async {
+      if (source.files.isEmpty) return false;
       final key = jsonEncode([
         owner,
         source.projectName,
@@ -626,15 +637,22 @@ extension _ComposeRollout on ComposeService {
       for (final file in source.files) {
         inspectedFiles.add(jsonEncode([owner, file]));
       }
-      final external = await _readConfig(
-        ComposeProjectInput(
-          files: source.files,
-          envFiles: source.envFiles,
-          projectName: source.projectName,
-          profiles: const ['*'],
-        ),
-        requireComplete: true,
-      );
+      final Map<String, Object?> external;
+      try {
+        external = await _readConfig(
+          ComposeProjectInput(
+            files: source.files,
+            envFiles: source.envFiles,
+            projectName: source.projectName,
+            profiles: const ['*'],
+          ),
+          requireComplete: true,
+        );
+      } on GcmException {
+        return false;
+      } on FileSystemException {
+        return false;
+      }
       entries.add((
         owner: owner,
         projectName: projectLabelName ?? source.projectName,
@@ -644,6 +662,14 @@ extension _ComposeRollout on ComposeService {
         config: external,
       ));
       return true;
+    }
+
+    Future<String?> tryCanonical(String path) async {
+      try {
+        return await _canonicalDirectory(path);
+      } on GcmException {
+        return null;
+      }
     }
 
     for (final container in containers) {
@@ -683,12 +709,20 @@ extension _ComposeRollout on ComposeService {
       final envFiles =
           registered?.envFiles ??
           (environment == null ? const <String>[] : _composePaths(environment));
+      final String? firstParent = files != null && files.isNotEmpty
+          ? await tryCanonical(File(files.first).parent.path)
+          : null;
+      final String? canonicalWork = workingDir != null
+          ? await tryCanonical(workingDir)
+          : null;
       if (workingDir == null ||
           files == null ||
+          files.isEmpty ||
           envFiles == null ||
           (registered != null && registered.projectName != project) ||
-          await _canonicalDirectory(File(files.first).parent.path) !=
-              await _canonicalDirectory(workingDir) ||
+          firstParent == null ||
+          canonicalWork == null ||
+          firstParent != canonicalWork ||
           !await loadSource(
             owner,
             ComposeProjectInput(
@@ -720,42 +754,46 @@ extension _ComposeRollout on ComposeService {
           incomplete = true;
         }
       }
-      await for (final entry in directory.list(followLinks: false)) {
-        final name = entry.uri.pathSegments.last;
-        if (!_composeFilename.hasMatch(name) ||
-            _composeOverrideFilename.hasMatch(name) ||
-            !inspectedFiles.add(jsonEncode([path, entry.path]))) {
-          continue;
-        }
-        if (entry is! File) continue;
-        try {
-          if (!await _trustedComposeInputs(path, path, [entry.path], [])) {
+      try {
+        await for (final entry in directory.list(followLinks: false)) {
+          final name = entry.uri.pathSegments.last;
+          if (!_composeFilename.hasMatch(name) ||
+              _composeOverrideFilename.hasMatch(name) ||
+              !inspectedFiles.add(jsonEncode([path, entry.path]))) {
+            continue;
+          }
+          if (entry is! File) continue;
+          try {
+            if (!await _trustedComposeInputs(path, path, [entry.path], [])) {
+              warnings.add({
+                'kind': 'untrustedDormantComposeFile',
+                'file': entry.path,
+                'directory': path,
+              });
+              continue;
+            }
+            final dormant = await _readConfig(
+              ComposeProjectInput(files: [entry.path], profiles: const ['*']),
+              requireComplete: true,
+            );
+            entries.add((
+              owner: path,
+              projectName: null,
+              files: [entry.path],
+              envFiles: const [],
+              dormantPath: entry.path,
+              config: dormant,
+            ));
+          } on Object {
             warnings.add({
-              'kind': 'untrustedDormantComposeFile',
+              'kind': 'invalidDormantComposeFile',
               'file': entry.path,
               'directory': path,
             });
-            continue;
           }
-          final dormant = await _readConfig(
-            ComposeProjectInput(files: [entry.path], profiles: const ['*']),
-            requireComplete: true,
-          );
-          entries.add((
-            owner: path,
-            projectName: null,
-            files: [entry.path],
-            envFiles: const [],
-            dormantPath: entry.path,
-            config: dormant,
-          ));
-        } on Object {
-          warnings.add({
-            'kind': 'invalidDormantComposeFile',
-            'file': entry.path,
-            'directory': path,
-          });
         }
+      } on FileSystemException {
+        incomplete = true;
       }
     }
     return (entries: entries, warnings: warnings, incomplete: incomplete);
@@ -812,29 +850,36 @@ extension _ComposeRollout on ComposeService {
     List<String> files,
     List<String> envFiles,
   ) async {
-    if (await _canonicalDirectory(owner) != owner ||
-        await _canonicalDirectory(workingDirectory) != workingDirectory ||
-        !_withinDirectory(owner, workingDirectory)) {
-      return false;
-    }
-    final dotenv = File('$workingDirectory/.env');
-    final readPaths = [
-      ...files,
-      ...envFiles,
-      if (await dotenv.exists()) dotenv.path,
-    ];
-    for (final path in readPaths) {
-      if (!_withinDirectory(owner, path) ||
-          await File(path).resolveSymbolicLinks() != path ||
-          await FileSystemEntity.type(path, followLinks: false) !=
-              FileSystemEntityType.file) {
+    if (files.isEmpty) return false;
+    try {
+      if (await _canonicalDirectory(owner) != owner ||
+          await _canonicalDirectory(workingDirectory) != workingDirectory ||
+          !_withinDirectory(owner, workingDirectory)) {
         return false;
       }
+      final dotenv = File('$workingDirectory/.env');
+      final readPaths = [
+        ...files,
+        ...envFiles,
+        if (await dotenv.exists()) dotenv.path,
+      ];
+      for (final path in readPaths) {
+        if (!_withinDirectory(owner, path) ||
+            await File(path).resolveSymbolicLinks() != path ||
+            await FileSystemEntity.type(path, followLinks: false) !=
+                FileSystemEntityType.file) {
+          return false;
+        }
+      }
+      for (final file in files) {
+        await ComposeConfigValidator.readLocalSnapshot(file);
+      }
+      return true;
+    } on FileSystemException {
+      return false;
+    } on GcmException {
+      return false;
     }
-    for (final file in files) {
-      await ComposeConfigValidator.readLocalSnapshot(file);
-    }
-    return true;
   }
 
   Future<Map<String, Object?>?> _trustedVolumeConfig(
@@ -1021,7 +1066,12 @@ Object? _literalComposeValue(Object? value) => switch (value) {
 };
 
 String? _configImage(String output, String service) {
-  final model = jsonDecode(output);
+  final Object? model;
+  try {
+    model = jsonDecode(output);
+  } on FormatException {
+    return null;
+  }
   final services = model is Map ? model['services'] : null;
   final role = services is Map ? services[service] : null;
   final image = role is Map ? role['image'] : null;

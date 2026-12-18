@@ -9,6 +9,7 @@ import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/image_deletion_audit.dart';
 import 'package:ghost_container_manager/services/image_models.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
+import 'package:ghost_container_manager/services/resource_protection.dart';
 
 import 'container_service_test.dart' show snapshotPayload;
 
@@ -486,5 +487,155 @@ void main() {
         expect(res.entries.single['reference'], 'demo:v1');
       },
     );
+
+    test('v1.2.2 validates NUL/platform, resolves relative dockerfile, hardens pruneImages and audits', () async {
+      expect(
+        () => validateImageReference('alpine:3.19\u0000'),
+        throwsA(isA<GcmException>()),
+      );
+      expect(
+        () => validateImageReference('app\u0000@sha256:${'a' * 64}'),
+        throwsA(isA<GcmException>()),
+      );
+      for (final badPlatform in const [
+        '-bad',
+        'linux arm64',
+        'linux/arm64\u0000',
+        'linux/arm64\n',
+      ]) {
+        await expectLater(
+          service.pull(reference: 'alpine:3.19', platform: badPlatform),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.invalidArgument,
+            ),
+          ),
+        );
+      }
+
+      // Relative dockerfile resolves against contextDir and blocks traversal.
+      await service.buildImage(
+        contextDir: '/tmp/app',
+        dockerfile: './docker/Dockerfile.prod',
+      );
+      expect(
+        bridge.imageBuildRequests.last['dockerfile'],
+        '/tmp/app/docker/Dockerfile.prod',
+      );
+      for (final badDf in const [
+        '../secret/Dockerfile',
+        '../app-evil/Dockerfile',
+        'sub/../../Dockerfile',
+        '.',
+        'Dockerfile\u0000',
+      ]) {
+        await expectLater(
+          service.buildImage(contextDir: '/tmp/app', dockerfile: badDf),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.invalidArgument,
+            ),
+          ),
+        );
+      }
+
+      // pruneImages fails closed on null or short digest when retention is bound.
+      final dir = await Directory.systemTemp.createTemp('gcm-img-prune-');
+      addTearDown(() => dir.delete(recursive: true));
+      final audit = ImageDeletionAudit(File('${dir.path}/audit.sqlite3'));
+      addTearDown(audit.dispose);
+      bridge.statusResult = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: '{"ID":"engine-img"}',
+        stderr: '',
+      );
+      final fullId = 'sha256:${'a' * 64}';
+      bridge.images = [
+        <String, Object?>{
+          'reference': 'sha256:abcdef012345',
+          'digest': 'sha256:abcdef012345',
+        },
+      ];
+      final guarded = ImageService(bridge: bridge, deletionAudit: audit)
+        ..bindImageRetention((_, _) async => (keep: false, project: null));
+      await expectLater(
+        guarded.pruneImages(),
+        throwsA(
+          isA<ImageDeletionBlocked>().having(
+            (e) => e.reason,
+            'reason',
+            'identityUnknown',
+          ),
+        ),
+      );
+      bridge.images = [
+        <String, Object?>{'reference': 'untagged-null-digest', 'digest': null},
+      ];
+      await expectLater(
+        guarded.pruneImages(),
+        throwsA(
+          isA<ImageDeletionBlocked>().having(
+            (e) => e.reason,
+            'reason',
+            'identityUnknown',
+          ),
+        ),
+      );
+
+      // Non-keep protections block pruneImages, while kubernetesImageInventoryIncomplete does not.
+      bridge.images = [description(fullId, digest: fullId)];
+      for (final reason in const [
+        'kubernetesPodImageId',
+        'composeImageReference',
+        'longTermRetention',
+        'deletePending',
+        'projectReference',
+        'pausedThisRun',
+      ]) {
+        await expectLater(
+          guarded.pruneImages(
+            readProtection: (_) async => {
+              (kind: 'image', identity: fullId): ResourceProtection(
+                inUse: reason == 'kubernetesPodImageId',
+                retained: true,
+                reasons: {reason},
+              ),
+            },
+          ),
+          throwsA(
+            isA<ImageDeletionBlocked>().having(
+              (e) => e.reason,
+              'reason',
+              reason,
+            ),
+          ),
+        );
+      }
+      bridge.imagePruneResult = BridgeCommandResult(
+        exitCode: 0,
+        stdout:
+            'Deleted Images:\nuntagged: old:1\ndeleted: $fullId\n\nTotal reclaimed space: 1MB\n',
+        stderr: '',
+      );
+      await guarded.pruneImages(
+        readProtection: (_) async => {
+          (kind: 'image', identity: fullId): const ResourceProtection(
+            incomplete: true,
+            reasons: {'kubernetesImageInventoryIncomplete'},
+          ),
+        },
+      );
+      final recorded = audit.query(limit: 10, offset: 0, includeEngineId: true);
+      expect(recorded.total, 2);
+      expect(
+        recorded.entries.map((e) => (e['result'], e['reference'])),
+        containsAll([('tagRemoved', 'old:1'), ('deleted', fullId)]),
+      );
+      expect(recorded.entries.first['engineId'], 'engine-img');
+    });
   });
 }

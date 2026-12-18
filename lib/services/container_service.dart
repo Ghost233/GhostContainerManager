@@ -83,13 +83,18 @@ class ContainerService {
     Duration? foregroundInterval,
     Duration? backgroundInterval,
     ResourceChangeBus? events,
+    Future<Set<String>> Function()? readProtectedContainerIds,
   }) : _bridge = bridge,
        foregroundInterval = foregroundInterval ?? const Duration(seconds: 2),
        backgroundInterval = backgroundInterval ?? const Duration(seconds: 10),
-       _events = events;
+       _events = events,
+       _readProtectedContainerIds = readProtectedContainerIds;
+
+  static const String builtinRoleLabel = 'com.ghost233.resource.role';
 
   final ContainerBridge _bridge;
   final ResourceChangeBus? _events;
+  final Future<Set<String>> Function()? _readProtectedContainerIds;
 
   /// Poll cadence while the container page is visible.
   final Duration foregroundInterval;
@@ -113,7 +118,7 @@ class ContainerService {
 
   Timer? _pollTimer;
   void Function(Object)? _pollOnError;
-  bool _refreshInFlight = false;
+  Future<List<ContainerSnapshotInfo>>? _refreshFuture;
   bool _statsSampleInFlight = false;
   bool _disposed = false;
   bool _foreground = true;
@@ -194,6 +199,7 @@ class ContainerService {
     required bool foreground,
     void Function(Object)? onError,
   }) {
+    if (_disposed) return;
     _pollOnError = onError;
     if (_foreground != foreground) {
       _foreground = foreground;
@@ -227,19 +233,21 @@ class ContainerService {
 
   void _schedule(
     Duration interval, {
+    Duration? delay,
     required bool foreground,
     void Function(Object)? onError,
   }) {
+    if (_disposed) return;
     late final Timer timer;
-    timer = Timer(interval, () async {
-      if (!identical(_pollTimer, timer)) return;
+    timer = Timer(delay ?? interval, () async {
+      if (_disposed || !identical(_pollTimer, timer)) return;
       final started = DateTime.now();
       final targetId = _statsTargetId;
       final futures = <Future<void>>[
         refresh().then(
           (_) {},
           onError: (Object error) {
-            if (identical(_pollTimer, timer)) {
+            if (!_disposed && identical(_pollTimer, timer)) {
               onError?.call(error);
             }
           },
@@ -247,27 +255,38 @@ class ContainerService {
         if (foreground && targetId != null) _sampleStats(targetId),
       ];
       await Future.wait(futures);
-      if (identical(_pollTimer, timer)) {
-        final elapsed = DateTime.now().difference(started);
+      if (!_disposed && identical(_pollTimer, timer)) {
+        final rawElapsed = DateTime.now().difference(started);
+        final elapsed = rawElapsed.isNegative ? Duration.zero : rawElapsed;
         final nextDelay = elapsed >= interval
             ? Duration.zero
             : interval - elapsed;
-        _schedule(nextDelay, foreground: foreground, onError: onError);
+        _schedule(
+          interval,
+          delay: nextDelay,
+          foreground: foreground,
+          onError: onError,
+        );
       }
     });
     _pollTimer = timer;
   }
 
-  Future<List<ContainerSnapshotInfo>> refresh() async {
-    if (_refreshInFlight) return currentContainers;
-    _refreshInFlight = true;
-    try {
-      _lastSnapshot = await readRuntimeContainers();
-      if (!_snapshots.isClosed) _snapshots.add(currentContainers);
-      return currentContainers;
-    } finally {
-      _refreshInFlight = false;
-    }
+  Future<List<ContainerSnapshotInfo>> refresh() {
+    final inFlight = _refreshFuture;
+    if (inFlight != null) return inFlight;
+    final future = _doRefresh().whenComplete(() {
+      _refreshFuture = null;
+    });
+    _refreshFuture = future;
+    return future;
+  }
+
+  Future<List<ContainerSnapshotInfo>> _doRefresh() async {
+    _lastSnapshot = await readRuntimeContainers();
+    final snapshot = currentContainers;
+    if (!_snapshots.isClosed) _snapshots.add(snapshot);
+    return snapshot;
   }
 
   /// Reads Docker directly without cached snapshots or pending UI writes.
@@ -340,10 +359,13 @@ class ContainerService {
 
   /// Full inspect (configuration included) for one container.
   Future<ContainerSnapshotInfo> inspect(String id) async {
+    final reference = _validReference(id);
     try {
-      return ContainerSnapshotInfo.fromMap(await _bridge.containerInspect(id));
+      return ContainerSnapshotInfo.fromMap(
+        await _bridge.containerInspect(reference),
+      );
     } on BridgeCallException catch (e) {
-      throw mapContainerFailure(e, operation: 'inspect', id: id);
+      throw mapContainerFailure(e, operation: 'inspect', id: reference);
     }
   }
 
@@ -392,10 +414,13 @@ class ContainerService {
   /// container is not running (upstream behaviour) — callers that want
   /// zeros for stopped containers handle it at the adaptor.
   Future<ContainerStatsInfo> stats(String id) async {
+    final reference = _validReference(id);
     try {
-      return ContainerStatsInfo.fromMap(await _bridge.containerStats(id));
+      return ContainerStatsInfo.fromMap(
+        await _bridge.containerStats(reference),
+      );
     } on BridgeCallException catch (e) {
-      throw mapContainerFailure(e, operation: 'stats', id: id);
+      throw mapContainerFailure(e, operation: 'stats', id: reference);
     }
   }
 
@@ -587,6 +612,11 @@ class ContainerService {
         const GcmException(GcmErrorCode.invalidArgument, 'Image is required.'),
       );
     }
+    try {
+      validateImageReference(image);
+    } on GcmException catch (error) {
+      return Future<String>.error(error);
+    }
     for (final variable in env) {
       final equals = variable.indexOf('=');
       if (equals <= 0) {
@@ -594,6 +624,20 @@ class ContainerService {
           GcmException(
             GcmErrorCode.invalidArgument,
             'Environment entries must use KEY=VALUE: "$variable".',
+          ),
+        );
+      }
+      final key = variable.substring(0, equals);
+      final value = variable.substring(equals + 1);
+      final trimmedKey = key.trim();
+      if (trimmedKey.isEmpty ||
+          trimmedKey.startsWith('-') ||
+          _hasControlChars(key) ||
+          _hasNulOrNewline(value)) {
+        return Future<String>.error(
+          GcmException(
+            GcmErrorCode.invalidArgument,
+            'Invalid environment entry "$key".',
           ),
         );
       }
@@ -612,6 +656,17 @@ class ContainerService {
         const GcmException(
           GcmErrorCode.invalidArgument,
           'Network must not be blank.',
+        ),
+      );
+    }
+    if (network != null &&
+        (normalizedNetwork!.startsWith('-') ||
+            RegExp(r'\s').hasMatch(normalizedNetwork) ||
+            _hasControlChars(network))) {
+      return Future<String>.error(
+        GcmException(
+          GcmErrorCode.invalidArgument,
+          'Invalid network "$network".',
         ),
       );
     }
@@ -639,14 +694,11 @@ class ContainerService {
         );
       }
       if (type == 'tmpfs') {
-        if (target.contains(',') ||
-            target.contains('\n') ||
-            target.contains('\r') ||
-            target.contains('\u0000')) {
+        if (_hasUnsafeMountChars(target)) {
           return Future<String>.error(
             const GcmException(
               GcmErrorCode.invalidArgument,
-              'Mount target must not contain commas or newlines.',
+              'Mount target must not contain commas, quotes, or newlines.',
             ),
           );
         }
@@ -667,18 +719,11 @@ class ContainerService {
         );
       }
       final trimmedSource = source.trim();
-      if (trimmedSource.contains(',') ||
-          trimmedSource.contains('\n') ||
-          trimmedSource.contains('\r') ||
-          trimmedSource.contains('\u0000') ||
-          target.contains(',') ||
-          target.contains('\n') ||
-          target.contains('\r') ||
-          target.contains('\u0000')) {
+      if (_hasUnsafeMountChars(trimmedSource) || _hasUnsafeMountChars(target)) {
         return Future<String>.error(
           const GcmException(
             GcmErrorCode.invalidArgument,
-            'Mount source and target must not contain commas or newlines.',
+            'Mount source and target must not contain commas, quotes, or newlines.',
           ),
         );
       }
@@ -697,6 +742,17 @@ class ContainerService {
           const GcmException(
             GcmErrorCode.invalidArgument,
             'Label keys must not be blank.',
+          ),
+        );
+      }
+      if (key.startsWith('-') ||
+          key.contains('=') ||
+          _hasControlChars(entry.key) ||
+          _hasNulOrNewline(entry.value)) {
+        return Future<String>.error(
+          GcmException(
+            GcmErrorCode.invalidArgument,
+            'Invalid label entry "${entry.key}".',
           ),
         );
       }
@@ -872,6 +928,12 @@ class ContainerService {
             rethrow;
           }
         }
+        if (current.labels[builtinRoleLabel]?.isNotEmpty == true) {
+          throw GcmException(
+            GcmErrorCode.conflict,
+            'Container "$containerId" is marked as a built-in/protected resource.',
+          );
+        }
         if (current.state == ContainerState.stopping) {
           throw _stoppingConflict(containerId);
         }
@@ -1005,6 +1067,7 @@ class ContainerService {
       hostPath,
       label: 'hostPath',
       requireAbsolute: true,
+      rejectColon: true,
     );
     return _enqueue<void>(
       id: containerId,
@@ -1038,6 +1101,7 @@ class ContainerService {
       hostPath,
       label: 'hostPath',
       requireAbsolute: true,
+      rejectColon: true,
     );
     final dst = _validCopyPath(containerPath, label: 'containerPath');
     return _enqueue<void>(
@@ -1060,9 +1124,19 @@ class ContainerService {
 
   /// Explicitly destructive removal of stopped containers
   /// (`docker container prune --force`).
-  Future<ContainerPruneResult> pruneStopped({String? labelFilter}) async {
+  Future<ContainerPruneResult> pruneStopped({
+    String? labelFilter,
+    Future<Set<String>> Function()? readProtectedContainerIds,
+  }) async {
     if (_disposed) throw _disposedError('*');
+    if (_workspaceReleases.isNotEmpty) {
+      throw const GcmException(
+        GcmErrorCode.conflict,
+        'A workspace release is in progress; refusing blind container prune.',
+      );
+    }
     final filters = <String>[];
+    String? trimmedLabel;
     if (labelFilter != null) {
       final trimmed = labelFilter.trim();
       if (trimmed.isEmpty ||
@@ -1075,7 +1149,60 @@ class ContainerService {
           'Invalid labelFilter "$labelFilter".',
         );
       }
+      trimmedLabel = trimmed;
       filters.add('label=$trimmed');
+    }
+    final candidates =
+        (await readRuntimeContainers(
+              labels: trimmedLabel == null
+                  ? const <String>[]
+                  : <String>[trimmedLabel],
+            ))
+            .where((container) {
+              if (container.state != ContainerState.stopped) return false;
+              if (trimmedLabel == null) return true;
+              final eq = trimmedLabel.indexOf('=');
+              if (eq < 0) return container.labels.containsKey(trimmedLabel);
+              return container.labels[trimmedLabel.substring(0, eq)] ==
+                  trimmedLabel.substring(eq + 1);
+            })
+            .toList(growable: false);
+    final builtinBlocked = candidates
+        .where((c) => c.labels[builtinRoleLabel]?.isNotEmpty == true)
+        .map((c) => c.id)
+        .toList(growable: false);
+    if (builtinBlocked.isNotEmpty) {
+      throw GcmException(
+        GcmErrorCode.conflict,
+        'Built-in or protected stopped containers exist (${builtinBlocked.length}); refusing blind container prune.',
+        hint: 'Delete specific unprotected containers instead.',
+      );
+    }
+    final reader = readProtectedContainerIds ?? _readProtectedContainerIds;
+    if (reader != null) {
+      final protectedIds = await reader();
+      final protectedBlocked = <String>[];
+      for (final container in candidates) {
+        final listed =
+            protectedIds.contains(container.id) ||
+            (container.dockerId != null &&
+                protectedIds.contains(container.dockerId));
+        final managedUnfiltered =
+            trimmedLabel == null &&
+            (container.labels['com.docker.compose.project']?.isNotEmpty ==
+                    true ||
+                container.labels['io.kubernetes.pod.uid']?.isNotEmpty == true);
+        if (listed || managedUnfiltered) {
+          protectedBlocked.add(container.id);
+        }
+      }
+      if (protectedBlocked.isNotEmpty) {
+        throw GcmException(
+          GcmErrorCode.conflict,
+          'Protected stopped containers exist (${protectedBlocked.length}); refusing blind container prune.',
+          hint: 'Release or delete specific unprotected containers instead.',
+        );
+      }
     }
     final BridgeCommandResult result;
     try {
@@ -1168,6 +1295,7 @@ class ContainerService {
     String raw, {
     required String label,
     bool requireAbsolute = false,
+    bool rejectColon = false,
   }) {
     final value = raw.trim();
     if (value.isEmpty ||
@@ -1178,6 +1306,12 @@ class ContainerService {
       throw GcmException(
         GcmErrorCode.invalidArgument,
         '$label must be a non-empty path without leading dashes or control characters.',
+      );
+    }
+    if (rejectColon && value.contains(':')) {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        '$label must not contain ":".',
       );
     }
     if (requireAbsolute && !value.startsWith('/')) {
@@ -1436,20 +1570,29 @@ class ContainerService {
         : operation;
   }
 
-  Future<String> kill(String id, {String signal = 'KILL'}) {
+  Future<String> kill(String id, {String signal = 'KILL', String? dockerId}) {
     final containerId = _validReference(id);
+    final reference = dockerId == null
+        ? containerId
+        : _validReference(dockerId);
     final normalizedSignal = _validSignal(signal);
     return _enqueue<String>(
       id: containerId,
       kind: _ContainerWriteKind.kill,
       activity: null,
-      parameters: normalizedSignal,
+      parameters: dockerId == null
+          ? normalizedSignal
+          : (dockerId, normalizedSignal),
       action: () async {
         final status = await _bridge.containerKill(
-          containerId,
+          reference,
           signal: normalizedSignal,
         );
-        _upsertContainer(containerId, ContainerState.fromWire(status));
+        _updateActionState(
+          containerId,
+          dockerId,
+          ContainerState.fromWire(status),
+        );
         _events?.emitOne(ResourceDomain.containers);
         return status;
       },
@@ -1487,13 +1630,16 @@ class ContainerService {
           ),
         );
       }
-      if (pending.kind == kind &&
+    }
+    if (queue.isNotEmpty) {
+      final last = queue.last;
+      if (last.kind == kind &&
           kind != _ContainerWriteKind.exec &&
           kind != _ContainerWriteKind.copyFrom &&
           kind != _ContainerWriteKind.copyTo &&
           kind != _ContainerWriteKind.rename &&
-          pending.parameters == parameters) {
-        return pending.future as Future<T>;
+          last.parameters == parameters) {
+        return last.future as Future<T>;
       }
     }
     if (kind == _ContainerWriteKind.delete &&
@@ -1668,6 +1814,11 @@ class ContainerService {
   }
 
   void _renameCachedContainer(String oldId, String newId) {
+    if (_statsTargetId == oldId) {
+      _statsTargetId = newId;
+      final history = _statsHistories.remove(oldId);
+      if (history != null) _statsHistories[newId] = history;
+    }
     final existing = _containerOrNull(oldId);
     if (existing == null) return;
     final config = Map<String, Object?>.of(existing.rawConfiguration);
@@ -1845,10 +1996,31 @@ class ContainerService {
     return value;
   }
 
-  static ({String value, bool truncated}) _boundedOutput(String value) {
+  static final RegExp _controlChars = RegExp(r'[\x00-\x1f\x7f]');
+
+  static bool _hasControlChars(String value) => _controlChars.hasMatch(value);
+
+  static bool _hasNulOrNewline(String value) =>
+      value.contains('\u0000') || value.contains('\r') || value.contains('\n');
+
+  static bool _hasUnsafeMountChars(String value) =>
+      value.contains(',') || value.contains('"') || _hasNulOrNewline(value);
+
+  static ({String value, bool truncated}) _boundedOutput(
+    String value, {
+    bool keepTail = false,
+  }) {
     final bytes = utf8.encode(value);
     if (bytes.length <= ContainerExecResult.maxOutputBytes) {
       return (value: value, truncated: false);
+    }
+    if (keepTail) {
+      var start = bytes.length - ContainerExecResult.maxOutputBytes;
+      // Do not split a multi-byte UTF-8 code point at the byte budget.
+      while (start < bytes.length && (bytes[start] & 0xc0) == 0x80) {
+        start++;
+      }
+      return (value: utf8.decode(bytes.sublist(start)), truncated: true);
     }
     var end = ContainerExecResult.maxOutputBytes;
     // Do not split a multi-byte UTF-8 code point at the byte budget.
@@ -1896,8 +2068,14 @@ class ContainerService {
       if (result.exitCode != 0) {
         throw BridgeCallException(result.stderr.trim());
       }
-      final stdout = _boundedOutput(result.stdout);
-      final stderr = _boundedOutput(result.stderr);
+      final stdout = _boundedOutput(
+        result.stdout,
+        keepTail: result.stdoutTruncated || result.stdout.contains('\uFFFD'),
+      );
+      final stderr = _boundedOutput(
+        result.stderr,
+        keepTail: result.stderrTruncated || result.stderr.contains('\uFFFD'),
+      );
       return (
         stdout: stdout.value,
         stderr: stderr.value,
