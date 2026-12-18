@@ -71,6 +71,8 @@ String? cleanupActionLabel(Object? action) => switch (action) {
   'startContainer' => '启动此容器',
   'scaleDeploymentToZero' => '将 Deployment 缩至零副本',
   'restoreDeploymentReplicas' => '将 Deployment 恢复到原副本数',
+  'suspendCronJob' => '暂停 CronJob 调度',
+  'resumeCronJob' => '恢复 CronJob 调度',
   'drainAndDeleteKubernetesObject' => '排空并删除 Kubernetes 对象',
   _ => null,
 };

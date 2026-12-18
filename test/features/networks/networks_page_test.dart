@@ -193,7 +193,7 @@ void main() {
     );
     await tester.tap(find.widgetWithText(FilledButton, '确认删除'));
     await tester.pumpAndSettle();
-    expect(fake.deletedNetworks, ['backend']);
+    expect(fake.deletedNetworks, ['native-backend']);
 
     // Open container & disconnect from bridge.
     await tester.tap(find.text('内置资源'));

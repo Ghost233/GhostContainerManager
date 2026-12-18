@@ -203,7 +203,7 @@ Ghost Container Manager（GCM）内嵌 MCP server，与桌面 UI 共用同一服
 | `project_cleanup_preview` | `true` | `false` | `path*`, `mode*`。专用只读目录回收预览（`history`/`workspace`/`deep`），不签发审批计划、不登记资源，可直接经 `gcm_query` 调用。 |
 | `directory_list` | `true` | `false` | `limit`, `offset`。列出已登记管理目录及状态（`available`/`missing`/`identityUnverified`/`identityChanged`），按 `path` 升序分页。 |
 | `directory_register` | `false` | `false` | `path*`。显式登记已存在的绝对路径为管理目录，返回规范路径。纯元数据操作，不修改磁盘文件，也不创建或认领既有/未关联资源。 |
-| `directory_unregister` | `false` | `true` | `path*`。取消登记指定管理目录（允许目录已在磁盘缺失）。纯元数据操作，绝不删除磁盘文件或 Docker/Kubernetes 对象，但会清除保护与归属元数据；存在进行中回收或未完成意图时阻止；未登记返回 `removed=false`。 |
+| `directory_unregister` | `false` | `true` | `path*`, `forceUnverifiedLegacy`。取消登记指定管理目录（允许目录已在磁盘缺失）。纯元数据操作，绝不删除磁盘文件或 Docker/Kubernetes 对象，但会清除保护与归属元数据；存在进行中回收、Compose/Kubernetes 忙锁、活跃测试轮次或未完成意图时阻止；`forceUnverifiedLegacy: true` 仅清除缺少目录身份记录的旧版（`v1.1.9`）未完成创建意图（已核实意图仍阻止）；未登记返回 `removed=false`。 |
 | `resource_protection_list` | `true` | `false` | `kind*`, `limit`, `offset`。只读查询 `image`、`volume` 或 `network` 的保护分组、归属目录、引用与保护原因，按 `identity` 升序分页。 |
 | `project_image_history` | `true` | `false` | `path*`, `limit`, `offset`。查询目录的自动历史镜像回收审计记录（当前后端最多返回最近 50 条），支持分页。 |
 | `project_build_logs` | `true` | `false` | `project*`, `name*`。读取指定项目与镜像名最近一次持久化的构建失败日志（无记录时 `found: false`）。 |
