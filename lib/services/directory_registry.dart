@@ -286,6 +286,19 @@ class KubernetesServiceOwnership {
   final String targetId, namespaceUid, kind, name, uid;
   final List<String> files;
 
+  static const Set<String> supportedKinds = {
+    'Deployment',
+    'Service',
+    'ConfigMap',
+    'Secret',
+    'PersistentVolumeClaim',
+    'Ingress',
+    'StatefulSet',
+    'DaemonSet',
+    'CronJob',
+    'HorizontalPodAutoscaler',
+  };
+
   Map<String, Object> toJson() => {
     'targetId': targetId,
     'namespaceUid': namespaceUid,
@@ -304,7 +317,7 @@ class KubernetesServiceOwnership {
           'name',
           'uid',
         ].any((k) => value[k] is! String || (value[k] as String).isEmpty) ||
-        !['Deployment', 'Service'].contains(value['kind']) ||
+        !supportedKinds.contains(value['kind']) ||
         value['files'] is! List ||
         (value['files'] as List).isEmpty ||
         (value['files'] as List).any(
@@ -370,7 +383,7 @@ class _RegistryData {
         e.key: Map<String, String>.from(e.value),
     },
     Map<String, String>.from(directoryIdentities),
-    Map<String, _StoredCleanupPolicy>.from(cleanupPolicies),
+    {for (final e in cleanupPolicies.entries) e.key: e.value.clone()},
     Map<String, RetainedCleanupRecord>.from(retainedCleanup),
     composeSources: Map<String, ComposeProjectInput>.from(composeSources),
     kubernetesServices: List<KubernetesServiceOwnership>.from(
@@ -500,6 +513,46 @@ class DirectoryRegistry {
     return directory.resolveSymbolicLinks();
   }
 
+  /// Resolves [path] via [canonicalPath] when it exists, or resolves symbolic
+  /// links of the nearest existing ancestor directory when it has been removed.
+  Future<String> resolveExistingOrMissingPath(String path) async {
+    if (!path.startsWith('/') || path.contains('\x00')) {
+      throw ArgumentError.value(path, 'path');
+    }
+    try {
+      return await canonicalPath(path);
+    } on ArgumentError {
+      // Fall through to ancestor resolution for missing directories.
+    } on FileSystemException {
+      // Fall through to ancestor resolution when resolution fails.
+    }
+    final normalized = Uri.file(
+      path,
+      windows: false,
+    ).normalizePath().toFilePath();
+    final stripped = normalized.replaceFirst(RegExp(r'/+$'), '');
+    var current = stripped.isEmpty ? '/' : stripped;
+    final trailing = <String>[];
+    while (current != '/') {
+      final entity = Directory(current);
+      if (await entity.exists()) {
+        try {
+          final resolved = await entity.resolveSymbolicLinks();
+          final base = resolved == '/' ? '' : resolved;
+          return trailing.isEmpty
+              ? resolved
+              : '$base/${trailing.reversed.join('/')}';
+        } on FileSystemException {
+          break;
+        }
+      }
+      final slash = current.lastIndexOf('/');
+      trailing.add(current.substring(slash + 1));
+      current = slash == 0 ? '/' : current.substring(0, slash);
+    }
+    return trailing.isEmpty ? '/' : '/${trailing.reversed.join('/')}';
+  }
+
   static final _identityPattern = RegExp(r'^\d+:\d+:-?\d+\.\d{9}$');
 
   /// Evidence of a directory lifetime, independent of mutable directory times.
@@ -545,6 +598,12 @@ class DirectoryRegistry {
     String? current,
   ) => current != null && data.directoryIdentities[key] == current;
 
+  void _clearCache() {
+    _cachedData = null;
+    _cachedModified = null;
+    _cachedSize = null;
+  }
+
   Future<_RegistryData> _read({bool bypassCache = false}) async {
     FileStat? stat;
     try {
@@ -569,262 +628,270 @@ class DirectoryRegistry {
       if (error.osError?.errorCode == 2 &&
           await FileSystemEntity.type(storage.path, followLinks: false) ==
               FileSystemEntityType.notFound) {
-        _cachedData = null;
-        _cachedModified = null;
-        _cachedSize = null;
+        _clearCache();
         return _RegistryData({}, {}, {}, {}, {}, {}, {}, {}, {}, {});
       }
-      _cachedData = null;
+      _clearCache();
       rethrow;
     }
-    final Object? data;
     try {
-      data = jsonDecode(contents);
+      final data = jsonDecode(contents);
       _rejectDuplicateKeys(contents);
-    } on Object {
-      _cachedData = null;
-      rethrow;
-    }
-    if (data is! Map<String, dynamic>) {
-      _cachedData = null;
-      throw const FormatException('Invalid registry');
-    }
-    final Map<String, dynamic> rawEntries;
-    final Map<String, dynamic> rawIntents;
-    final Map<String, dynamic> rawRetained;
-    var kubernetes = <String, Map<String, String>>{};
-    var testRuns = <String, KubernetesTestRun>{};
-    var jointTests = <String, JointTestGroup>{};
-    var publicNamespaces = <String, Map<String, String>>{};
-    final directoryIdentities = <String, String>{};
-    final cleanupPolicies = <String, _StoredCleanupPolicy>{};
-    final retainedCleanup = <String, RetainedCleanupRecord>{};
-    final composeSources = <String, ComposeProjectInput>{};
-    final kubernetesServices = <KubernetesServiceOwnership>[];
-    var imageHistoryRevision = 0;
-    if (data.containsKey('version')) {
-      if (data.containsKey('kubernetesServices')) {
-        final raw = data.remove('kubernetesServices');
-        if (raw is! List) {
-          throw const FormatException('Invalid Kubernetes service ownerships');
-        }
-        kubernetesServices.addAll(raw.map(KubernetesServiceOwnership.fromJson));
+      if (data is! Map<String, dynamic>) {
+        throw const FormatException('Invalid registry');
       }
-      if (data.containsKey('composeSources')) {
-        final raw = data.remove('composeSources');
-        if (raw is! Map<String, dynamic>) {
-          throw const FormatException('Invalid Compose source records');
-        }
-        for (final entry in raw.entries) {
-          final value = entry.value;
-          if (!_validId(entry.key) ||
-              value is! Map<String, dynamic> ||
-              value['project'] is! String ||
-              value['files'] is! List ||
-              value['envFiles'] is! List) {
-            throw const FormatException('Invalid Compose source');
-          }
-          composeSources[entry.key] = ComposeProjectInput(
-            projectName: value['project'] as String,
-            files: List<String>.from(value['files'] as List),
-            envFiles: List<String>.from(value['envFiles'] as List),
-          );
-        }
-      }
-      if (data.containsKey('imageHistoryRevision')) {
-        final revision = data.remove('imageHistoryRevision');
-        if (revision is! int || revision < 0) {
-          throw const FormatException('Invalid image history revision');
-        }
-        imageHistoryRevision = revision;
-      }
-      if (data.containsKey('retainedCleanup')) {
-        final raw = data.remove('retainedCleanup');
-        if (raw is! Map<String, dynamic>) {
-          throw const FormatException('Invalid retained cleanup records');
-        }
-        for (final entry in raw.entries) {
-          final record = RetainedCleanupRecord.fromJson(entry.value);
-          if (entry.key != '${record.planId}:${record.id}') {
-            throw const FormatException('Invalid retained cleanup record key');
-          }
-          retainedCleanup[entry.key] = record;
-        }
-      }
-      if (data.containsKey('cleanupPolicies')) {
-        final raw = data.remove('cleanupPolicies');
-        if (raw is! Map<String, dynamic>) {
-          throw const FormatException('Invalid directory cleanup policies');
-        }
-        for (final entry in raw.entries) {
-          cleanupPolicies[entry.key] = _StoredCleanupPolicy.fromJson(
-            entry.key,
-            entry.value,
-          );
-        }
-      }
-      if (data.containsKey('directoryIdentities')) {
-        final raw = data.remove('directoryIdentities');
-        if (raw is! Map<String, dynamic> ||
-            raw.values.any(
-              (value) => value is! String || !_identityPattern.hasMatch(value),
-            )) {
-          throw const FormatException('Invalid directory identities');
-        }
-        directoryIdentities.addAll(raw.cast<String, String>());
-      }
-      final version = data['version'];
-      if (version is! int ||
-          (version < 1 || version > 6) ||
-          data.length != version + 2 ||
-          (version >= 2 && data['retained'] is! Map<String, dynamic>) ||
-          data['entries'] is! Map<String, dynamic> ||
-          data['intents'] is! Map<String, dynamic>) {
-        throw const FormatException('Invalid registry version');
-      }
-      rawEntries = data['entries'] as Map<String, dynamic>;
-      rawIntents = data['intents'] as Map<String, dynamic>;
-      rawRetained = version >= 2
-          ? data['retained'] as Map<String, dynamic>
-          : {};
-      if (version >= 3) {
-        final raw = data['kubernetes'];
-        if (raw is! Map<String, dynamic>) {
-          throw const FormatException('Invalid Kubernetes registry');
-        }
-        kubernetes = raw.map((targetId, namespaces) {
-          if (targetId.isEmpty || namespaces is! Map<String, dynamic>) {
-            throw const FormatException('Invalid Kubernetes target identity');
-          }
-          return MapEntry(
-            targetId,
-            namespaces.map((uid, path) {
-              if (uid.isEmpty || path is! String || !path.startsWith('/')) {
-                throw const FormatException(
-                  'Invalid Kubernetes namespace owner',
-                );
-              }
-              return MapEntry(uid, path);
-            }),
-          );
-        });
-      }
-      if (version >= 4) {
-        final raw = data['kubernetesTestRuns'];
-        if (raw is! Map<String, dynamic>) {
-          throw const FormatException('Invalid Kubernetes test runs');
-        }
-        testRuns = raw.map((id, value) {
-          final run = KubernetesTestRun.fromJson(id, value);
-          if (kubernetes[run.targetId]?[run.namespaceUid] != run.workspace) {
+      final Map<String, dynamic> rawEntries;
+      final Map<String, dynamic> rawIntents;
+      final Map<String, dynamic> rawRetained;
+      var kubernetes = <String, Map<String, String>>{};
+      var testRuns = <String, KubernetesTestRun>{};
+      var jointTests = <String, JointTestGroup>{};
+      var publicNamespaces = <String, Map<String, String>>{};
+      final directoryIdentities = <String, String>{};
+      final cleanupPolicies = <String, _StoredCleanupPolicy>{};
+      final retainedCleanup = <String, RetainedCleanupRecord>{};
+      final composeSources = <String, ComposeProjectInput>{};
+      final kubernetesServices = <KubernetesServiceOwnership>[];
+      var imageHistoryRevision = 0;
+      if (data.containsKey('version')) {
+        if (data.containsKey('kubernetesServices')) {
+          final raw = data.remove('kubernetesServices');
+          if (raw is! List) {
             throw const FormatException(
-              'Missing Kubernetes test namespace ownership',
+              'Invalid Kubernetes service ownerships',
             );
           }
-          return MapEntry(id, run);
-        });
-      }
-      if (version >= 5) {
-        final raw = data['kubernetesJointTests'];
-        if (raw is! Map<String, dynamic>) {
-          throw const FormatException('Invalid Kubernetes joint tests');
-        }
-        jointTests = raw.map(
-          (name, group) => MapEntry(name, JointTestGroup.fromJson(name, group)),
-        );
-      }
-      if (version >= 6) {
-        final raw = data['kubernetesPublicNamespaces'];
-        if (raw is! Map<String, dynamic>) {
-          throw const FormatException('Invalid Kubernetes public registry');
-        }
-        publicNamespaces = raw.map((targetId, namespaces) {
-          if (targetId.isEmpty || namespaces is! Map<String, dynamic>) {
-            throw const FormatException('Invalid Kubernetes target identity');
-          }
-          return MapEntry(
-            targetId,
-            namespaces.map((uid, name) {
-              if (uid.isEmpty ||
-                  name is! String ||
-                  name.isEmpty ||
-                  kubernetes[targetId]?.containsKey(uid) == true) {
-                throw const FormatException(
-                  'Invalid Kubernetes public namespace',
-                );
-              }
-              return MapEntry(uid, name);
-            }),
+          kubernetesServices.addAll(
+            raw.map(KubernetesServiceOwnership.fromJson),
           );
-        });
-      }
-    } else {
-      rawEntries = data;
-      rawIntents = {};
-      rawRetained = {};
-    }
-    final entries = rawEntries.map((key, value) {
-      if (!key.startsWith('/') ||
-          value is! List ||
-          value.any((item) => item is! String)) {
-        throw const FormatException('Invalid registry entry');
-      }
-      return MapEntry(key, value.cast<String>().toList());
-    });
-    final intents = rawIntents.map((key, value) {
-      final intent = CreationIntent.fromJson(value);
-      if (key != intent.operationId) {
-        throw const FormatException('Invalid intent key');
-      }
-      return MapEntry(key, intent);
-    });
-    final owners = <String, String>{};
-    for (final entry in entries.entries) {
-      for (final resource in entry.value) {
-        final id = _resourceContainerId(resource);
-        if (id != null) {
-          final previous = owners[id];
-          if (previous != null && previous != entry.key) {
-            throw const FormatException('Conflicting container ownership');
+        }
+        if (data.containsKey('composeSources')) {
+          final raw = data.remove('composeSources');
+          if (raw is! Map<String, dynamic>) {
+            throw const FormatException('Invalid Compose source records');
           }
-          owners[id] = entry.key;
+          for (final entry in raw.entries) {
+            final value = entry.value;
+            if (!_validId(entry.key) ||
+                value is! Map<String, dynamic> ||
+                value['project'] is! String ||
+                value['files'] is! List ||
+                (value['files'] as List).any((item) => item is! String) ||
+                value['envFiles'] is! List ||
+                (value['envFiles'] as List).any((item) => item is! String)) {
+              throw const FormatException('Invalid Compose source');
+            }
+            composeSources[entry.key] = ComposeProjectInput(
+              projectName: value['project'] as String,
+              files: List<String>.from(value['files'] as List),
+              envFiles: List<String>.from(value['envFiles'] as List),
+            );
+          }
+        }
+        if (data.containsKey('imageHistoryRevision')) {
+          final revision = data.remove('imageHistoryRevision');
+          if (revision is! int || revision < 0) {
+            throw const FormatException('Invalid image history revision');
+          }
+          imageHistoryRevision = revision;
+        }
+        if (data.containsKey('retainedCleanup')) {
+          final raw = data.remove('retainedCleanup');
+          if (raw is! Map<String, dynamic>) {
+            throw const FormatException('Invalid retained cleanup records');
+          }
+          for (final entry in raw.entries) {
+            final record = RetainedCleanupRecord.fromJson(entry.value);
+            if (entry.key != '${record.planId}:${record.id}') {
+              throw const FormatException(
+                'Invalid retained cleanup record key',
+              );
+            }
+            retainedCleanup[entry.key] = record;
+          }
+        }
+        if (data.containsKey('cleanupPolicies')) {
+          final raw = data.remove('cleanupPolicies');
+          if (raw is! Map<String, dynamic>) {
+            throw const FormatException('Invalid directory cleanup policies');
+          }
+          for (final entry in raw.entries) {
+            cleanupPolicies[entry.key] = _StoredCleanupPolicy.fromJson(
+              entry.key,
+              entry.value,
+            );
+          }
+        }
+        if (data.containsKey('directoryIdentities')) {
+          final raw = data.remove('directoryIdentities');
+          if (raw is! Map<String, dynamic> ||
+              raw.values.any(
+                (value) =>
+                    value is! String || !_identityPattern.hasMatch(value),
+              )) {
+            throw const FormatException('Invalid directory identities');
+          }
+          directoryIdentities.addAll(raw.cast<String, String>());
+        }
+        final version = data['version'];
+        if (version is! int ||
+            (version < 1 || version > 6) ||
+            data.length != version + 2 ||
+            (version >= 2 && data['retained'] is! Map<String, dynamic>) ||
+            data['entries'] is! Map<String, dynamic> ||
+            data['intents'] is! Map<String, dynamic>) {
+          throw const FormatException('Invalid registry version');
+        }
+        rawEntries = data['entries'] as Map<String, dynamic>;
+        rawIntents = data['intents'] as Map<String, dynamic>;
+        rawRetained = version >= 2
+            ? data['retained'] as Map<String, dynamic>
+            : {};
+        if (version >= 3) {
+          final raw = data['kubernetes'];
+          if (raw is! Map<String, dynamic>) {
+            throw const FormatException('Invalid Kubernetes registry');
+          }
+          kubernetes = raw.map((targetId, namespaces) {
+            if (targetId.isEmpty || namespaces is! Map<String, dynamic>) {
+              throw const FormatException('Invalid Kubernetes target identity');
+            }
+            return MapEntry(
+              targetId,
+              namespaces.map((uid, path) {
+                if (uid.isEmpty || path is! String || !path.startsWith('/')) {
+                  throw const FormatException(
+                    'Invalid Kubernetes namespace owner',
+                  );
+                }
+                return MapEntry(uid, path);
+              }),
+            );
+          });
+        }
+        if (version >= 4) {
+          final raw = data['kubernetesTestRuns'];
+          if (raw is! Map<String, dynamic>) {
+            throw const FormatException('Invalid Kubernetes test runs');
+          }
+          testRuns = raw.map((id, value) {
+            final run = KubernetesTestRun.fromJson(id, value);
+            if (kubernetes[run.targetId]?[run.namespaceUid] != run.workspace) {
+              throw const FormatException(
+                'Missing Kubernetes test namespace ownership',
+              );
+            }
+            return MapEntry(id, run);
+          });
+        }
+        if (version >= 5) {
+          final raw = data['kubernetesJointTests'];
+          if (raw is! Map<String, dynamic>) {
+            throw const FormatException('Invalid Kubernetes joint tests');
+          }
+          jointTests = raw.map(
+            (name, group) =>
+                MapEntry(name, JointTestGroup.fromJson(name, group)),
+          );
+        }
+        if (version >= 6) {
+          final raw = data['kubernetesPublicNamespaces'];
+          if (raw is! Map<String, dynamic>) {
+            throw const FormatException('Invalid Kubernetes public registry');
+          }
+          publicNamespaces = raw.map((targetId, namespaces) {
+            if (targetId.isEmpty || namespaces is! Map<String, dynamic>) {
+              throw const FormatException('Invalid Kubernetes target identity');
+            }
+            return MapEntry(
+              targetId,
+              namespaces.map((uid, name) {
+                if (uid.isEmpty ||
+                    name is! String ||
+                    name.isEmpty ||
+                    kubernetes[targetId]?.containsKey(uid) == true) {
+                  throw const FormatException(
+                    'Invalid Kubernetes public namespace',
+                  );
+                }
+                return MapEntry(uid, name);
+              }),
+            );
+          });
+        }
+      } else {
+        rawEntries = data;
+        rawIntents = {};
+        rawRetained = {};
+      }
+      final entries = rawEntries.map((key, value) {
+        if (!key.startsWith('/') ||
+            value is! List ||
+            value.any((item) => item is! String)) {
+          throw const FormatException('Invalid registry entry');
+        }
+        return MapEntry(key, value.cast<String>().toList());
+      });
+      final intents = rawIntents.map((key, value) {
+        final intent = CreationIntent.fromJson(value);
+        if (key != intent.operationId) {
+          throw const FormatException('Invalid intent key');
+        }
+        return MapEntry(key, intent);
+      });
+      final owners = <String, String>{};
+      for (final entry in entries.entries) {
+        for (final resource in entry.value) {
+          final id = _resourceContainerId(resource);
+          if (id != null) {
+            final previous = owners[id];
+            if (previous != null && previous != entry.key) {
+              throw const FormatException('Conflicting container ownership');
+            }
+            owners[id] = entry.key;
+          }
         }
       }
-    }
-    for (final intent in intents.values) {
-      if (intent.phase.index >= CreationPhase.registered.index &&
-          owners[intent.containerId] != intent.directory) {
-        throw const FormatException('Missing registered container');
+      for (final intent in intents.values) {
+        if (intent.phase.index >= CreationPhase.registered.index &&
+            owners[intent.containerId] != intent.directory) {
+          throw const FormatException('Missing registered container');
+        }
       }
-    }
-    final intentIds = {for (final intent in intents.values) intent.containerId};
-    final retained = rawRetained.map((id, value) {
-      if (!owners.containsKey(id) || intentIds.contains(id)) {
-        throw const FormatException('Invalid retained container ownership');
+      final intentIds = {
+        for (final intent in intents.values) intent.containerId,
+      };
+      final retained = rawRetained.map((id, value) {
+        if (!owners.containsKey(id) || intentIds.contains(id)) {
+          throw const FormatException('Invalid retained container ownership');
+        }
+        return MapEntry(id, RetainedContainer.fromJson(id, value));
+      });
+      final parsed = _RegistryData(
+        entries,
+        intents,
+        retained,
+        kubernetes,
+        testRuns,
+        jointTests,
+        publicNamespaces,
+        directoryIdentities,
+        cleanupPolicies,
+        retainedCleanup,
+        composeSources: composeSources,
+        kubernetesServices: kubernetesServices,
+        imageHistoryRevision: imageHistoryRevision,
+      );
+      if (stat != null && stat.type != FileSystemEntityType.notFound) {
+        _cachedData = parsed.clone();
+        _cachedModified = stat.modified;
+        _cachedSize = stat.size;
       }
-      return MapEntry(id, RetainedContainer.fromJson(id, value));
-    });
-    final parsed = _RegistryData(
-      entries,
-      intents,
-      retained,
-      kubernetes,
-      testRuns,
-      jointTests,
-      publicNamespaces,
-      directoryIdentities,
-      cleanupPolicies,
-      retainedCleanup,
-      composeSources: composeSources,
-      kubernetesServices: kubernetesServices,
-      imageHistoryRevision: imageHistoryRevision,
-    );
-    if (stat != null && stat.type != FileSystemEntityType.notFound) {
-      _cachedData = parsed.clone();
-      _cachedModified = stat.modified;
-      _cachedSize = stat.size;
+      return parsed;
+    } on Object {
+      _clearCache();
+      rethrow;
     }
-    return parsed;
   }
 
   int _lockDepth = 0;
@@ -1274,56 +1341,108 @@ class DirectoryRegistry {
     return true;
   });
 
+  static bool _removeJointTestMembers(
+    _RegistryData data,
+    bool Function(JointTestGroup group, JointTestMember member) predicate,
+  ) {
+    var changed = false;
+    for (final key in data.jointTests.keys.toList(growable: false)) {
+      final group = data.jointTests[key]!;
+      final remaining = group.members
+          .where((member) => !predicate(group, member))
+          .toList(growable: false);
+      if (remaining.length == group.members.length) continue;
+      changed = true;
+      if (remaining.isEmpty) {
+        data.jointTests.remove(key);
+      } else {
+        data.jointTests[key] = JointTestGroup(
+          group.name,
+          group.targetId,
+          remaining,
+        );
+      }
+    }
+    return changed;
+  }
+
   Future<bool> unregisterStaleKubernetesNamespace(
     String directory, {
     String? targetId,
     String? namespaceUid,
-  }) => _locked('.lock', () async {
-    final data = await _read();
-    var removed = false;
-    final emptyTargets = <String>[];
-    for (final entry in data.kubernetes.entries) {
-      if (targetId != null && entry.key != targetId) continue;
-      final uidsToRemove = <String>[];
-      for (final ns in entry.value.entries) {
-        if (ns.value == directory &&
-            (namespaceUid == null || ns.key == namespaceUid)) {
-          uidsToRemove.add(ns.key);
+  }) async {
+    final target = await resolveExistingOrMissingPath(directory);
+    return _locked('.lock', () async {
+      final data = await _read();
+      final removedNamespaces = <(String, String)>{};
+      for (final entry in data.kubernetes.entries) {
+        if (targetId != null && entry.key != targetId) continue;
+        for (final ns in entry.value.entries) {
+          if (ns.value == target &&
+              (namespaceUid == null || ns.key == namespaceUid)) {
+            removedNamespaces.add((entry.key, ns.key));
+          }
         }
       }
-      for (final uid in uidsToRemove) {
-        entry.value.remove(uid);
-        data.directoryIdentities.remove(_namespaceKey(entry.key, uid));
-        removed = true;
+      if (removedNamespaces.isEmpty) return false;
+      final runIds = <String>[];
+      for (final entry in data.testRuns.entries) {
+        final run = entry.value;
+        if (!removedNamespaces.contains((run.targetId, run.namespaceUid))) {
+          continue;
+        }
+        if (run.isActive) {
+          throw const GcmException(
+            GcmErrorCode.conflict,
+            '该 Kubernetes 命名空间仍有活跃的测试轮次，请先完成、取消或放弃后再注销。',
+          );
+        }
+        runIds.add(entry.key);
       }
-      if (entry.value.isEmpty) emptyTargets.add(entry.key);
-    }
-    for (final emptyTarget in emptyTargets) {
-      data.kubernetes.remove(emptyTarget);
-    }
-    if (removed) await _write(data);
-    return removed;
-  });
+      final emptyTargets = <String>[];
+      for (final (nsTargetId, uid) in removedNamespaces) {
+        final namespaces = data.kubernetes[nsTargetId];
+        if (namespaces == null) continue;
+        namespaces.remove(uid);
+        data.directoryIdentities.remove(_namespaceKey(nsTargetId, uid));
+        if (namespaces.isEmpty) emptyTargets.add(nsTargetId);
+      }
+      for (final emptyTarget in emptyTargets) {
+        data.kubernetes.remove(emptyTarget);
+      }
+      for (final runId in runIds) {
+        data.testRuns.remove(runId);
+      }
+      data.kubernetesServices.removeWhere(
+        (service) => removedNamespaces.contains((
+          service.targetId,
+          service.namespaceUid,
+        )),
+      );
+      _removeJointTestMembers(
+        data,
+        (group, member) =>
+            member.namespaceUid != null &&
+            removedNamespaces.contains((group.targetId, member.namespaceUid!)),
+      );
+      await _write(data);
+      return true;
+    });
+  }
 
   /// Removes all metadata registrations associated with [path] from this
   /// registry. Never touches files on disk or Docker/Kubernetes objects.
   ///
   /// Accepts missing directory paths so stale registrations can be cleaned up.
+  /// Set [forceUnverifiedLegacy] to clear incomplete legacy `v1.1.9` creation
+  /// intents that lack a persisted `directoryIdentities` entry and cannot be
+  /// advanced; verified incomplete intents remain blocked.
   /// Returns `true` when at least one record was removed, `false` otherwise.
-  Future<bool> unregisterDirectory(String path) async {
-    if (!path.startsWith('/') || path.contains('\x00')) {
-      throw ArgumentError.value(path, 'path');
-    }
-    String target;
-    try {
-      target = await canonicalPath(path);
-    } on ArgumentError {
-      final stripped = path.replaceFirst(RegExp(r'/+$'), '');
-      target = stripped.isEmpty ? '/' : stripped;
-    } on FileSystemException {
-      final stripped = path.replaceFirst(RegExp(r'/+$'), '');
-      target = stripped.isEmpty ? '/' : stripped;
-    }
+  Future<bool> unregisterDirectory(
+    String path, {
+    bool forceUnverifiedLegacy = false,
+  }) async {
+    final target = await resolveExistingOrMissingPath(path);
     return _locked('.lock', () async {
       if (_activeReclaims.any((key) => key.startsWith('$target\x00'))) {
         throw const GcmException(
@@ -1332,14 +1451,57 @@ class DirectoryRegistry {
         );
       }
       final data = await _read();
-      if (data.intents.values.any(
+      final incompleteIntents = data.intents.values
+          .where(
+            (intent) =>
+                intent.directory == target &&
+                intent.phase != CreationPhase.completed,
+          )
+          .toList(growable: false);
+      final hasVerifiedIncomplete = incompleteIntents.any(
         (intent) =>
-            intent.directory == target &&
-            intent.phase != CreationPhase.completed,
+            data.directoryIdentities[_intentKey(intent.operationId)] != null,
+      );
+      if (hasVerifiedIncomplete ||
+          (!forceUnverifiedLegacy && incompleteIntents.isNotEmpty)) {
+        throw GcmException(
+          GcmErrorCode.conflict,
+          '管理目录仍有未完成的创建意图，请等待完成或恢复后再移除登记。',
+          hint: !hasVerifiedIncomplete && incompleteIntents.isNotEmpty
+              ? '未完成意图缺少目录身份记录，若确认来自旧版迁移，可传 forceUnverifiedLegacy: true 清除。'
+              : null,
+        );
+      }
+      final removedNamespaces = <(String, String)>{
+        for (final entry in data.kubernetes.entries)
+          for (final ns in entry.value.entries)
+            if (ns.value == target) (entry.key, ns.key),
+      };
+      final matchingRuns = data.testRuns.entries
+          .where(
+            (entry) =>
+                entry.value.workspace == target ||
+                removedNamespaces.contains((
+                  entry.value.targetId,
+                  entry.value.namespaceUid,
+                )),
+          )
+          .toList(growable: false);
+      if (matchingRuns.any((entry) => entry.value.isActive)) {
+        throw const GcmException(
+          GcmErrorCode.conflict,
+          '管理目录仍有活跃的 Kubernetes 测试轮次，请先完成、取消或放弃后再移除登记。',
+        );
+      }
+      final matchingCleanup = data.retainedCleanup.entries
+          .where((entry) => entry.value.path == target)
+          .toList(growable: false);
+      if (matchingCleanup.any(
+        (entry) => entry.value.outcome.status.needsReadback,
       )) {
         throw const GcmException(
           GcmErrorCode.conflict,
-          '管理目录仍有未完成的创建意图，请等待完成或恢复后再移除登记。',
+          '管理目录仍有待确认的回收记录，请等待确认后再移除登记。',
         );
       }
       var removed = false;
@@ -1351,7 +1513,10 @@ class DirectoryRegistry {
           final containerId = _resourceContainerId(resource);
           if (containerId != null) {
             data.retained.remove(containerId);
-            data.composeSources.remove(containerId);
+          }
+          final sourceId = _composeSourceId(resource);
+          if (sourceId != null) {
+            data.composeSources.remove(sourceId);
           }
         }
       }
@@ -1370,37 +1535,20 @@ class DirectoryRegistry {
         data.directoryIdentities.remove(_intentKey(operationId));
         removed = true;
       }
-      final removedNamespaces = <(String, String)>{};
       final emptyTargets = <String>[];
-      for (final entry in data.kubernetes.entries) {
-        final uids = entry.value.entries
-            .where((ns) => ns.value == target)
-            .map((ns) => ns.key)
-            .toList(growable: false);
-        for (final uid in uids) {
-          entry.value.remove(uid);
-          data.directoryIdentities.remove(_namespaceKey(entry.key, uid));
-          removedNamespaces.add((entry.key, uid));
-          removed = true;
-        }
-        if (entry.value.isEmpty) emptyTargets.add(entry.key);
+      for (final (nsTargetId, uid) in removedNamespaces) {
+        final namespaces = data.kubernetes[nsTargetId];
+        if (namespaces == null) continue;
+        namespaces.remove(uid);
+        data.directoryIdentities.remove(_namespaceKey(nsTargetId, uid));
+        removed = true;
+        if (namespaces.isEmpty) emptyTargets.add(nsTargetId);
       }
       for (final emptyTarget in emptyTargets) {
         data.kubernetes.remove(emptyTarget);
       }
-      final runIds = data.testRuns.entries
-          .where(
-            (entry) =>
-                entry.value.workspace == target ||
-                removedNamespaces.contains((
-                  entry.value.targetId,
-                  entry.value.namespaceUid,
-                )),
-          )
-          .map((entry) => entry.key)
-          .toList(growable: false);
-      for (final runId in runIds) {
-        data.testRuns.remove(runId);
+      for (final entry in matchingRuns) {
+        data.testRuns.remove(entry.key);
         removed = true;
       }
       if (removedNamespaces.isNotEmpty) {
@@ -1414,6 +1562,22 @@ class DirectoryRegistry {
         if (data.kubernetesServices.length != beforeServices) {
           removed = true;
         }
+      }
+      for (final entry in matchingCleanup) {
+        data.retainedCleanup.remove(entry.key);
+        removed = true;
+      }
+      if (_removeJointTestMembers(
+        data,
+        (group, member) =>
+            member.directory == target ||
+            (member.namespaceUid != null &&
+                removedNamespaces.contains((
+                  group.targetId,
+                  member.namespaceUid!,
+                ))),
+      )) {
+        removed = true;
       }
       if (!removed) return false;
       await _write(data);

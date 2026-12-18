@@ -413,7 +413,9 @@ class _KubernetesReleaseInspection {
     final target = session.target.id;
     final registrations = {
       for (final record in ownerships)
-        if (record.targetId == target && record.namespaceUid == namespace.uid)
+        if (record.targetId == target &&
+            record.namespaceUid == namespace.uid &&
+            (record.kind == 'Deployment' || record.kind == 'Service'))
           (record.kind, record.name, record.uid): record,
     };
     final registered = objects

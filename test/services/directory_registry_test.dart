@@ -1,8 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
+import 'package:ghost_container_manager/services/compose_project_input.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
@@ -718,6 +720,19 @@ void main() {
 
       await registry.register(pathB, 'container:${'c' * 64}');
 
+      // Active test run blocks unregisterDirectory until finished.
+      await expectLater(
+        registry.unregisterDirectory(pathA),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+      await registry.recordKubernetesTestSubmission('1' * 32, finished: true);
+
       expect(await registry.unregisterDirectory(pathA), isTrue);
       expect(await registry.unregisterDirectory(pathA), isFalse);
       expect(await marker.exists(), isTrue);
@@ -760,4 +775,526 @@ void main() {
       );
     },
   );
+
+  test(
+    'P0-4: KubernetesServiceOwnership.fromJson supports all 10 manifest kinds',
+    () {
+      for (final kind in const [
+        'Deployment',
+        'Service',
+        'ConfigMap',
+        'Secret',
+        'PersistentVolumeClaim',
+        'Ingress',
+        'StatefulSet',
+        'DaemonSet',
+        'CronJob',
+        'HorizontalPodAutoscaler',
+      ]) {
+        final record = KubernetesServiceOwnership(
+          targetId: 't1',
+          namespaceUid: 'ns-uid',
+          kind: kind,
+          name: 'item',
+          uid: 'uid-$kind',
+          files: const ['/workspace/manifest.yaml'],
+        );
+        final decoded = KubernetesServiceOwnership.fromJson(record.toJson());
+        expect(decoded.kind, kind);
+        expect(decoded.uid, 'uid-$kind');
+      }
+      for (final badKind in const ['ClusterRole', 'Pod', 'Node', '']) {
+        expect(
+          () => KubernetesServiceOwnership.fromJson({
+            'targetId': 't1',
+            'namespaceUid': 'ns-uid',
+            'kind': badKind,
+            'name': 'item',
+            'uid': 'uid-1',
+            'files': ['/workspace/manifest.yaml'],
+          }),
+          throwsFormatException,
+        );
+      }
+    },
+  );
+
+  test('P0-5: unregisterStaleKubernetesNamespace blocks active testRuns and cleans testRuns, services, and jointTests', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-p05-');
+    addTearDown(() => root.delete(recursive: true));
+    final work = await Directory('${root.path}/work').create();
+    final other = await Directory('${root.path}/other').create();
+    final workPath = await work.resolveSymbolicLinks();
+    final otherPath = await other.resolveSymbolicLinks();
+    final storage = File('${root.path}/registry.json');
+    final registry = DirectoryRegistry(storage);
+
+    await registry.registerKubernetesNamespace(workPath, 't1', 'uid-stale');
+    await registry.registerKubernetesNamespace(otherPath, 't1', 'uid-keep');
+    await registry.registerKubernetesServiceOwnership(
+      workPath,
+      KubernetesServiceOwnership(
+        targetId: 't1',
+        namespaceUid: 'uid-stale',
+        kind: 'ConfigMap',
+        name: 'cfg',
+        uid: 'cm-uid',
+        files: ['$workPath/cm.yaml'],
+      ),
+    );
+    await registry.registerKubernetesServiceOwnership(
+      otherPath,
+      KubernetesServiceOwnership(
+        targetId: 't1',
+        namespaceUid: 'uid-keep',
+        kind: 'Service',
+        name: 'svc',
+        uid: 'svc-uid',
+        files: ['$otherPath/svc.yaml'],
+      ),
+    );
+    const runId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    await registry.reserveKubernetesTestRun(
+      KubernetesTestRun(
+        id: runId,
+        workspace: workPath,
+        targetId: 't1',
+        namespace: 'ns-stale',
+        namespaceUid: 'uid-stale',
+        jobName: 'gcm-test-$runId',
+      ),
+    );
+    await registry.bindKubernetesJointTestMember(
+      'solo-group',
+      't1',
+      JointTestMember(
+        namespace: 'ns-stale',
+        service: 'api',
+        ownership: JointTestOwnership.workspace,
+        directory: workPath,
+        namespaceUid: 'uid-stale',
+      ),
+    );
+    await registry.bindKubernetesJointTestMember(
+      'shared-group',
+      't1',
+      JointTestMember(
+        namespace: 'ns-stale',
+        service: 'api',
+        ownership: JointTestOwnership.workspace,
+        directory: workPath,
+        namespaceUid: 'uid-stale',
+      ),
+    );
+    await registry.bindKubernetesJointTestMember(
+      'shared-group',
+      't1',
+      JointTestMember(
+        namespace: 'ns-keep',
+        service: 'db',
+        ownership: JointTestOwnership.workspace,
+        directory: otherPath,
+        namespaceUid: 'uid-keep',
+      ),
+    );
+
+    // Active test run must block without modifying the registry.
+    await expectLater(
+      registry.unregisterStaleKubernetesNamespace(
+        workPath,
+        targetId: 't1',
+        namespaceUid: 'uid-stale',
+      ),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+    expect(
+      await registry.kubernetesNamespaceOwner('t1', 'uid-stale'),
+      workPath,
+    );
+
+    await registry.recordKubernetesTestSubmission(runId, finished: true);
+    expect(
+      await registry.unregisterStaleKubernetesNamespace(
+        workPath,
+        targetId: 't1',
+        namespaceUid: 'uid-stale',
+      ),
+      isTrue,
+    );
+
+    // Fresh instance (bypassing cache) reads and writes cleanly.
+    final fresh = DirectoryRegistry(storage);
+    expect(await fresh.kubernetesNamespaceOwner('t1', 'uid-stale'), isNull);
+    expect(
+      await fresh.kubernetesTestRuns(workPath, includeHistory: true),
+      isEmpty,
+    );
+    expect(await fresh.kubernetesServiceOwnerships(workPath), isEmpty);
+    expect(await fresh.kubernetesJointTestGroup('solo-group'), isNull);
+    final shared = await fresh.kubernetesJointTestGroup('shared-group');
+    expect(shared?.members.single.namespaceUid, 'uid-keep');
+    expect(await fresh.kubernetesNamespaceOwner('t1', 'uid-keep'), otherPath);
+    expect(await fresh.kubernetesServiceOwnerships(otherPath), hasLength(1));
+    await fresh.register(otherPath, 'container:post-check');
+    expect(await fresh.query(otherPath), ['container:post-check']);
+  });
+
+  test('P1-3: unregisterDirectory forceUnverifiedLegacy clears legacy unverified intents only', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-p13-');
+    addTearDown(() => root.delete(recursive: true));
+    final work = await Directory('${root.path}/work').create();
+    final path = await work.resolveSymbolicLinks();
+    final storage = File('${root.path}/registry.json');
+    final cid = 'd' * 64;
+    final legacyJson = jsonEncode({
+      'version': 1,
+      'entries': {
+        path: ['container:$cid'],
+      },
+      'intents': {
+        'legacy-op': {
+          'operationId': 'legacy-op',
+          'directory': path,
+          'businessName': 'b',
+          'runtimeName': 'r',
+          'phase': 'created',
+          'shouldStart': false,
+          'containerId': cid,
+        },
+      },
+    });
+    await storage.writeAsString(legacyJson);
+    final registry = DirectoryRegistry(storage);
+
+    // Blocked by default and file stays unmodified (no auto-backfill).
+    await expectLater(
+      registry.unregisterDirectory(path),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+    expect(await storage.readAsString(), legacyJson);
+
+    // Adding a verified incomplete intent keeps forceUnverifiedLegacy blocked.
+    await registry.createIntent(
+      operationId: 'verified-op',
+      directory: path,
+      businessName: 'v',
+      runtimeName: 'v',
+    );
+    await expectLater(
+      registry.unregisterDirectory(path, forceUnverifiedLegacy: true),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+
+    // Reset to legacy-only unverified intent and clear with opt-in flag.
+    await storage.writeAsString(legacyJson);
+    final fresh = DirectoryRegistry(storage);
+    expect(
+      await fresh.unregisterDirectory(path, forceUnverifiedLegacy: true),
+      isTrue,
+    );
+    expect(await DirectoryRegistry(storage).registeredDirectories(), isEmpty);
+    expect(await DirectoryRegistry(storage).pendingIntents(), isEmpty);
+  });
+
+  test('P1-12: failed policy write preserves cache, schema error clears cache, and corrupt types throw FormatException', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-p112-cache-');
+    addTearDown(() async {
+      await Process.run('chmod', ['700', root.path]);
+      await root.delete(recursive: true);
+    });
+    final work = await Directory('${root.path}/work').create();
+    final storage = File('${root.path}/registry.json');
+    final registry = DirectoryRegistry(storage);
+
+    await registry.setCleanupPolicy(
+      work.path,
+      workspacePreauthorization: false,
+      longTermRetention: false,
+    );
+    expect(
+      (await registry.cleanupPolicy(work.path)).workspacePreauthorization,
+      isFalse,
+    );
+
+    // Force _write to fail after mutating cloned _StoredCleanupPolicy.
+    expect((await Process.run('chmod', ['500', root.path])).exitCode, 0);
+    await expectLater(
+      registry.setCleanupPolicy(
+        work.path,
+        workspacePreauthorization: true,
+        longTermRetention: true,
+      ),
+      throwsA(isA<FileSystemException>()),
+    );
+    // Cached read must still reflect persisted policy.
+    final policy = await registry.cleanupPolicy(work.path);
+    expect(policy.workspacePreauthorization, isFalse);
+    expect(policy.longTermRetention, isFalse);
+    expect((await Process.run('chmod', ['700', root.path])).exitCode, 0);
+
+    // Schema validation errors throw FormatException (never TypeError) and clear cache.
+    final validCid = 'e' * 64;
+    for (final corrupt in <Map<String, Object?>>[
+      {
+        'version': 1,
+        'entries': <String, Object?>{},
+        'intents': <String, Object?>{},
+        'composeSources': {
+          validCid: {
+            'project': 'demo',
+            'files': [123],
+            'envFiles': <String>[],
+          },
+        },
+      },
+      {
+        'version': 1,
+        'entries': <String, Object?>{},
+        'intents': <String, Object?>{},
+        'composeSources': {
+          validCid: {
+            'project': 'demo',
+            'files': <String>[],
+            'envFiles': [false],
+          },
+        },
+      },
+      {
+        'version': 1,
+        'entries': <String, Object?>{},
+        'intents': <String, Object?>{},
+        'retainedCleanup': {
+          'plan:$validCid': {
+            'planId': 'plan',
+            'path': '/work',
+            'id': validCid,
+            'reference': 'gcm-task-${'0' * 32}',
+            'source': 'manual',
+            'time': '2026-12-01T00:00:00Z',
+            'status': 'deleted',
+            'reason': 'ok',
+            'directoryIdentity': 42,
+          },
+        },
+      },
+      {
+        'version': 1,
+        'entries': <String, Object?>{},
+        'intents': <String, Object?>{},
+        'retainedCleanup': {
+          'plan:$validCid': {
+            'planId': 'plan',
+            'path': '/work',
+            'id': validCid,
+            'reference': 'gcm-task-${'0' * 32}',
+            'source': 'manual',
+            'time': '2026-12-01T00:00:00Z',
+            'status': 'deleted',
+            'reason': 'ok',
+            'workspaceVolumes': ['not-a-map'],
+          },
+        },
+      },
+      {
+        'version': 1,
+        'entries': <String, Object?>{},
+        'intents': <String, Object?>{},
+        'retainedCleanup': {
+          'plan:$validCid': {
+            'planId': 'plan',
+            'path': '/work',
+            'id': validCid,
+            'reference': 'gcm-task-${'0' * 32}',
+            'source': 'manual',
+            'time': '2026-12-01T00:00:00Z',
+            'status': 'deleted',
+            'reason': 'ok',
+            'volumeTarget': 'not-a-map',
+          },
+        },
+      },
+      {
+        'version': 1,
+        'entries': <String, Object?>{},
+        'intents': <String, Object?>{},
+        'retainedCleanup': {
+          'plan:$validCid': {
+            'planId': 'plan',
+            'path': '/work',
+            'id': validCid,
+            'reference': 'gcm-task-${'0' * 32}',
+            'source': 'unknown-source',
+            'time': '2026-12-01T00:00:00Z',
+            'status': 'deleted',
+            'reason': 'ok',
+          },
+        },
+      },
+    ]) {
+      final raw = jsonEncode(corrupt);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await storage.writeAsString(raw);
+      await expectLater(registry.query(work.path), throwsFormatException);
+      // Corrupt file must never be wiped or rewritten.
+      expect(await storage.readAsString(), raw);
+    }
+  });
+
+  test('P1-12: unregisterDirectory cleans compose-source, blocks pending retainedCleanup, cleans finished cleanup/jointTests, and resolves deleted symlink ancestor', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-p112-unreg-');
+    addTearDown(() => root.delete(recursive: true));
+    final realParent = await Directory('${root.path}/real').create();
+    final alias = await Link('${root.path}/alias').create(realParent.path);
+    final work = await Directory('${realParent.path}/work').create();
+    final other = await Directory('${realParent.path}/other').create();
+    final workPath = await work.resolveSymbolicLinks();
+    final otherPath = await other.resolveSymbolicLinks();
+    final storage = File('${root.path}/registry.json');
+    final registry = DirectoryRegistry(storage);
+
+    final cid = 'f' * 64;
+    await registry.registerContainers(
+      workPath,
+      [cid],
+      composeSources: {
+        cid: ComposeProjectInput(
+          projectName: 'demo',
+          files: ['$workPath/compose.yaml'],
+          envFiles: const [],
+        ),
+      },
+    );
+    await registry.bindKubernetesJointTestMember(
+      'grp-drop',
+      't1',
+      JointTestMember(
+        namespace: 'ns-w',
+        service: 'api',
+        ownership: JointTestOwnership.workspace,
+        directory: workPath,
+      ),
+    );
+    await registry.bindKubernetesJointTestMember(
+      'grp-keep',
+      't1',
+      JointTestMember(
+        namespace: 'ns-w',
+        service: 'api',
+        ownership: JointTestOwnership.workspace,
+        directory: workPath,
+      ),
+    );
+    await registry.bindKubernetesJointTestMember(
+      'grp-keep',
+      't1',
+      JointTestMember(
+        namespace: 'ns-o',
+        service: 'db',
+        ownership: JointTestOwnership.workspace,
+        directory: otherPath,
+      ),
+    );
+
+    // Reclaim container via workspace cleanup to turn container:<id> into compose-source:<id>
+    // and leave a retainedCleanup record.
+    final identity = (await registry.directoryIdentity(workPath))!;
+    final pendingCid = '9' * 64;
+    await registry.reclaimRetainedContainer(
+      workPath,
+      cid,
+      planId: 'plan-done',
+      reference: 'web',
+      source: RetainedCleanupSource.manual,
+      time: DateTime.utc(2026, 12, 1),
+      expectedDirectoryIdentity: identity,
+      workspaceKind: 'container',
+      reclaim: (_, _, _) async =>
+          (status: RetainedCleanupStatus.deleted, reason: 'absenceVerified'),
+    );
+    expect(await registry.composeSources(workPath), contains(cid));
+
+    // Inject a submitted retainedCleanup record (blocks unregisterDirectory).
+    final raw =
+        jsonDecode(await storage.readAsString()) as Map<String, dynamic>;
+    final cleanupMap = Map<String, dynamic>.from(raw['retainedCleanup'] as Map);
+    cleanupMap['plan-sub:$pendingCid'] = {
+      'planId': 'plan-sub',
+      'path': workPath,
+      'id': pendingCid,
+      'reference': 'gcm-task-${'1' * 32}',
+      'source': 'manual',
+      'time': '2026-12-02T00:00:00Z',
+      'status': 'submitted',
+      'reason': 'eligible',
+    };
+    raw['retainedCleanup'] = cleanupMap;
+    await storage.writeAsString(jsonEncode(raw));
+
+    await expectLater(
+      registry.unregisterDirectory(workPath),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+
+    // Transition to pending -> still blocks.
+    cleanupMap['plan-sub:$pendingCid']['status'] = 'pending';
+    await storage.writeAsString(jsonEncode(raw));
+    await expectLater(
+      registry.unregisterDirectory(workPath),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+
+    // Transition to failed -> allowed.
+    cleanupMap['plan-sub:$pendingCid']['status'] = 'failed';
+    await storage.writeAsString(jsonEncode(raw));
+
+    // Delete directory on disk and unregister through the symlinked parent alias!
+    await work.delete(recursive: true);
+    expect(await registry.unregisterDirectory('${alias.path}/work'), isTrue);
+
+    final fresh = DirectoryRegistry(storage);
+    expect(await fresh.registeredDirectories(), isEmpty);
+    expect(await fresh.retainedCleanupRecords(workPath), isEmpty);
+    expect(await fresh.kubernetesJointTestGroup('grp-drop'), isNull);
+    expect(
+      (await fresh.kubernetesJointTestGroup('grp-keep'))
+          ?.members
+          .single
+          .directory,
+      otherPath,
+    );
+    final persisted =
+        jsonDecode(await storage.readAsString()) as Map<String, dynamic>;
+    expect(persisted.containsKey('composeSources'), isFalse);
+    expect(persisted.containsKey('retainedCleanup'), isFalse);
+  });
 }

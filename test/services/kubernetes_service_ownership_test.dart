@@ -79,6 +79,116 @@ void main() {
     );
     expect(await registry.kubernetesServiceOwnerships(root.path), isEmpty);
   });
+
+  test('P0-4: startWorkspaceServices registers all 10 supported kinds and persists cleanly', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-all-kinds-');
+    addTearDown(() => root.delete(recursive: true));
+    final manifest = File('${root.path}/all.yaml');
+    await manifest.writeAsString('''
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: cfg, namespace: demo}
+data: {a: b}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: sec, namespace: demo}
+stringData: {k: v}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data, namespace: demo}
+spec: {}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: api, namespace: demo}
+spec: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: demo}
+spec: {}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: db, namespace: demo}
+spec: {}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: agent, namespace: demo}
+spec: {}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: nightly, namespace: demo}
+spec: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: edge, namespace: demo}
+spec: {}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: web-hpa, namespace: demo}
+spec: {}
+''');
+    final storage = File('${root.path}/registry.json');
+    final registry = DirectoryRegistry(storage);
+    final cluster = _GenericCluster()..namespace('demo', 'namespace-uid');
+    final service = KubernetesService(
+      open: () async => cluster,
+      directoryRegistry: registry,
+    );
+    final started = await service.startWorkspaceServices(
+      directory: root.path,
+      files: [manifest.path],
+    );
+    expect(started.resources, hasLength(10));
+
+    final reloaded = DirectoryRegistry(storage);
+    final ownerships = await reloaded.kubernetesServiceOwnerships(root.path);
+    expect(
+      ownerships.map((r) => r.kind),
+      unorderedEquals(KubernetesServiceOwnership.supportedKinds),
+    );
+  });
+}
+
+class _GenericCluster extends JointTestCluster {
+  final Map<String, Map<String, dynamic>> created = {};
+  var _seq = 0;
+
+  @override
+  Future<Map<String, dynamic>> get(String path) async {
+    final clean = Uri.parse(path).path;
+    if (created.containsKey(clean)) return created[clean]!;
+    return super.get(path);
+  }
+
+  @override
+  Future<Map<String, dynamic>> apply(
+    String path,
+    Map<String, dynamic> body,
+  ) async => body;
+
+  @override
+  Future<Map<String, dynamic>> post(
+    String path,
+    Map<String, dynamic> body,
+  ) async {
+    final clean = Uri.parse(path).path;
+    if (clean == '/api/v1/namespaces') return super.post(path, body);
+    final meta = Map<String, dynamic>.from(body['metadata'] as Map);
+    final name = meta['name'] as String;
+    meta['uid'] = 'uid-${++_seq}';
+    meta['resourceVersion'] = '$_seq';
+    final obj = {...body, 'metadata': meta};
+    created['$clean/$name'] = obj;
+    return obj;
+  }
 }
 
 class _Cluster extends JointTestCluster {

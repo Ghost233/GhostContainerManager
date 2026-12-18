@@ -21,15 +21,14 @@ extension KubernetesJointTests on KubernetesService {
   }) async {
     _checkJointGroupName(group);
     final registry = _jointRegistry;
-    final workspace = await KubernetesService._canonicalWorkspace(
+    final workspace = await KubernetesService._canonicalWorkspaceOrMissing(
       registry,
       directory,
     );
-    // Calls DirectoryRegistry method added by w1-docker-bridge.
-    final removed = await (registry as dynamic).removeJointTestMember(
+    final removed = await registry.removeJointTestMember(
       group: group,
       directory: workspace,
-    ) as bool;
+    );
     if (removed) _notifyChanged();
     return removed;
   }
@@ -37,9 +36,7 @@ extension KubernetesJointTests on KubernetesService {
   Future<bool> deleteJointTest(String group) async {
     _checkJointGroupName(group);
     final registry = _jointRegistry;
-    // Calls DirectoryRegistry method added by w1-docker-bridge.
-    final removed =
-        await (registry as dynamic).deleteJointTestGroup(group) as bool;
+    final removed = await registry.deleteJointTestGroup(group);
     if (removed) _notifyChanged();
     return removed;
   }
