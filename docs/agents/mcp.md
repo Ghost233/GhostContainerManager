@@ -15,14 +15,14 @@ Ghost Container Manager（GCM）内嵌 MCP server，把 Docker、Compose 与本�
 ~/Library/Application Support/com.ghost233.ghostcontainermanager/mcp-endpoint.json
 ```
 
-stdio 代理支持 `mcp-session-id` 透传、SSE 解包、并发请求及 EOF 时发送 `DELETE` 关闭会话。端点解析优先级：`--port` → `--endpoint-file`（未传时读取默认 `mcp-endpoint.json`）→ `GCM_MCP_PORT` → `http://127.0.0.1:35731/mcp`。
+stdio 代理（`gcm-mcp-proxy` / `stdio_proxy.dart`）支持 `mcp-session-id` 透传、SSE 解包、并发请求、遇到 `404` 会话失效或应用重启时自动恢复，以及 EOF 时发送 `DELETE` 关闭会话。端点解析优先级：`--port` → `--endpoint-file`（未传时读取默认 `mcp-endpoint.json`）→ `GCM_MCP_PORT` → `http://127.0.0.1:35731/mcp`。
 
 ### 安全与限额
 
 - **`Origin` 头默认拒绝**：服务端默认不配置 `allowedOrigins`，携带任意 `Origin` 头的 HTTP 请求均返回 `403`（不做任意回环 `Origin` 反射），并剥离 `access-control-*` 响应头。
 - **`Host` 头校验**：仅接受 `127.0.0.1`、`localhost`、`::1`（含 `[::1]`）或绑定地址，其余返回 `403`。
 - **限额**：请求体上限 4 MiB（`413`），读取超时 30 秒（`408`），并发会话上限 64（LRU 淘汰，空闲 TTL 30 分钟）。
-- **Secret 脱敏**：`kubernetes_resource_get` 默认将 `Secret` 的 `data`/`stringData` 脱敏为 `[REDACTED]` 并移除 `last-applied-configuration` 注解；仅传 `includeSecretData: true` 时返回原始值。
+- **Secret 脱敏**：`kubernetes_resource_get` 默认将 `Secret` 的 `data`/`stringData` 脱敏为 `[REDACTED]` 并移除 `last-applied-configuration` 注解；仅传 `includeSecretData: true` 时返回原始值。`gcm_query` 会拒绝 `kubernetes_resource_get(includeSecretData: true)`，读取明文必须改用 `gcm_call`。
 
 ## 项目脚本接入
 
@@ -86,7 +86,7 @@ const status = gcm(["call", "system_status"]);
 
 ## 工具调用：`gcm_query` 与 `gcm_call`
 
-- **`gcm_query({"tool": "<只读工具名>", "arguments": {...}})`**：增量只读入口，外层标记 `readOnlyHint: true`。服务端在分发前强制检查 `readOnlyHint == true`；传入非只读工具会返回 `INVALID_ARGUMENT` 并提示改用 `gcm_call`，处理函数不执行。只读查询（例如 `system_status`、`project_cleanup_preview`、`image_deletion_audit`、`kubernetes_resource_get`）应优先使用 `gcm_query`，减少宿主的破坏性审批提示。
+- **`gcm_query({"tool": "<只读工具名>", "arguments": {...}})`**：增量只读入口，外层标记 `readOnlyHint: true`。服务端在分发前强制检查 `readOnlyHint == true`；传入非只读工具会返回 `INVALID_ARGUMENT` 并提示改用 `gcm_call`，处理函数不执行。`gcm_query` 同样拒绝 `kubernetes_resource_get(includeSecretData: true)`，读取明文 `Secret` 须改用 `gcm_call`。只读查询（例如 `system_status`、`project_cleanup_preview`、`image_deletion_audit`、`kubernetes_resource_get`）应优先使用 `gcm_query`，减少宿主的破坏性审批提示。
 - **`gcm_call({"tool": "<工具名>", "arguments": {...}})`**：通用入口，用于全部写/变更与破坏性操作，同时对只读工具保持向后兼容。外层保守标记 `destructiveHint: true`（见 [ADR-0003](../adr/0003-conservative-gcm-call-annotation.md)）。
 
 两者在调用处理函数前均用 `mcp_dart` 内建 JSON Schema 校验器校验 `arguments`；非法或未知字段返回 `isError: true` 与 `INVALID_ARGUMENT`，处理函数不执行。
