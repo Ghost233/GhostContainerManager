@@ -29,6 +29,10 @@ Future<String?> readDockerEngineId(ContainerBridge bridge) async {
       return null;
     }
     final data = jsonDecode(result.stdout);
+    if (data is Map && dockerServerErrorsFromMap(data).isNotEmpty) {
+      _engineIdCache[bridge] = null;
+      return null;
+    }
     final id = data is Map ? data['ID'] : null;
     if (id is String && id.isNotEmpty && id == id.trim()) {
       _engineIdCache[bridge] = (id: id, expiresAt: now.add(_engineIdCacheTtl));
@@ -149,6 +153,29 @@ class SystemStatusData {
   bool get running => status == 'running';
 }
 
+/// Extracts non-empty entries from `docker info` JSON `ServerErrors`.
+List<String> dockerServerErrorsFromMap(Map<Object?, Object?> decoded) {
+  final raw = decoded['ServerErrors'];
+  if (raw is! List) return const <String>[];
+  return raw
+      .whereType<String>()
+      .map((entry) => entry.trim())
+      .where((entry) => entry.isNotEmpty)
+      .toList(growable: false);
+}
+
+/// Returns non-empty `ServerErrors` entries from `docker info` JSON output,
+/// or an empty list when absent or when [stdout] is not a JSON object.
+List<String> dockerInfoServerErrors(String stdout) {
+  try {
+    final decoded = jsonDecode(stdout);
+    if (decoded is Map) return dockerServerErrorsFromMap(decoded);
+  } on FormatException {
+    // Non-JSON payloads are handled by callers' own parsers.
+  }
+  return const <String>[];
+}
+
 SystemStatusData parseSystemStatus(String stdout) {
   final Object? decoded;
   try {
@@ -158,6 +185,12 @@ SystemStatusData parseSystemStatus(String stdout) {
   }
   if (decoded is! Map) {
     throw const FormatException('system status output is not a JSON object');
+  }
+  final errors = dockerServerErrorsFromMap(decoded);
+  if (errors.isNotEmpty) {
+    throw FormatException(
+      'Docker daemon reported server errors: ${errors.join('; ')}',
+    );
   }
   return SystemStatusData(
     status: 'running',
@@ -380,8 +413,13 @@ DockerPruneSummary parseDockerPruneOutput(String stdout) {
   final items = <String>[];
   final sections = <String, List<String>>{};
   String? currentSection;
+  var inBuildxTable = false;
   int? reclaimedBytes;
   final headerPattern = RegExp(r'^Deleted\s+(.+):\s*$', caseSensitive: false);
+  final buildxHeaderPattern = RegExp(
+    r'^ID\s+RECLAIMABLE\s+SIZE\s+LAST\s+ACCESSED(?:\s+.*)?$',
+    caseSensitive: false,
+  );
   final totalPattern = RegExp(
     r'^Total(?:\s+reclaimed\s+space)?:\s*(.+)$',
     caseSensitive: false,
@@ -390,11 +428,19 @@ DockerPruneSummary parseDockerPruneOutput(String stdout) {
     final value = line.trim();
     if (value.isEmpty) {
       currentSection = null;
+      inBuildxTable = false;
       continue;
     }
     final header = headerPattern.firstMatch(value);
     if (header != null) {
       currentSection = header.group(1)!.trim().toLowerCase();
+      inBuildxTable = false;
+      sections.putIfAbsent(currentSection, () => <String>[]);
+      continue;
+    }
+    if (buildxHeaderPattern.hasMatch(value)) {
+      currentSection = 'build cache objects';
+      inBuildxTable = true;
       sections.putIfAbsent(currentSection, () => <String>[]);
       continue;
     }
@@ -402,6 +448,15 @@ DockerPruneSummary parseDockerPruneOutput(String stdout) {
     if (total != null) {
       reclaimedBytes = parseDockerByteSize(total.group(1)!.trim());
       currentSection = null;
+      inBuildxTable = false;
+      continue;
+    }
+    if (inBuildxTable && currentSection != null) {
+      final id = value.split(RegExp(r'\s+')).first;
+      if (id.isNotEmpty) {
+        items.add(id);
+        sections[currentSection]!.add(id);
+      }
       continue;
     }
     if (currentSection != null) {

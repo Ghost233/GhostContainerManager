@@ -410,6 +410,7 @@ abstract interface class ContainerBridge {
     List<String> arguments, {
     String? stdin,
     int? timeoutSeconds = 60,
+    bool keepTail = false,
   });
 
   Future<List<Map<String, Object?>>> imageList();
@@ -452,6 +453,7 @@ abstract interface class ContainerBridge {
     required String pullId,
     required String reference,
     String? platform,
+    Duration? timeout,
   });
 
   /// Cancels the local wait for [pullId]; the pending [imagePull] resolves

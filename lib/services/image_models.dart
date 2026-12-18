@@ -16,6 +16,9 @@ bool isFullImageId(String value) => _fullImageId.hasMatch(value);
   if (input.isEmpty) {
     throw GcmException(GcmErrorCode.invalidArgument, '镜像引用不能为空');
   }
+  if (raw.contains('\u0000') || RegExp(r'[\x00-\x1f\x7f]').hasMatch(raw)) {
+    throw GcmException(GcmErrorCode.invalidArgument, '非法镜像引用：$input');
+  }
   if (RegExp(r'^(sha256:)?[0-9a-f]{12,64}$').hasMatch(input) ||
       RegExp(r'^[^-@\s][^@\s]*@sha256:[0-9a-f]{64}$').hasMatch(input)) {
     return (reference: input, defaultedTag: false);

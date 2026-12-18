@@ -4,6 +4,7 @@ import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/network_service.dart';
+import 'package:ghost_container_manager/services/resource_protection.dart';
 
 import 'container_service_test.dart' show snapshotPayload;
 
@@ -197,6 +198,121 @@ void main() {
       final pruned = await service.pruneNetworks();
       expect(pruned.deletedNetworks, ['temp-net']);
       expect(changes, 1);
+    });
+
+    test('validates getNetwork id and enforces builtinRoleLabel, short IDs, and readProtection', () async {
+      final bridgeId = '1' * 64;
+      final roleId = '2' * 64;
+      final bridge = FakeContainerBridge()
+        ..networkListResult = BridgeCommandResult(
+          exitCode: 0,
+          stdout:
+              '[{"Name":"bridge","Id":"$bridgeId","Scope":"local","Driver":"bridge","Labels":{},"IPAM":{"Config":[]}},'
+              '{"Name":"sys-net","Id":"$roleId","Scope":"local","Driver":"bridge","Labels":{"com.ghost233.resource.role":"system"},"IPAM":{"Config":[]}}]',
+          stderr: '',
+        );
+      final service = NetworkService(
+        bridge: bridge,
+        containerService: ContainerService(bridge: bridge),
+      );
+
+      await expectLater(
+        service.getNetwork('--format=json'),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.invalidArgument,
+          ),
+        ),
+      );
+
+      // Short ID matching builtin bridge is blocked.
+      await expectLater(
+        service.deleteNetwork(bridgeId.substring(0, 12)),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+      // builtinRoleLabel is blocked in delete and prune.
+      await expectLater(
+        service.deleteNetwork('sys-net'),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+      await expectLater(
+        service.pruneNetworks(),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+
+      // Predefined bridge/host/none builtin protection does not block pruneNetworks,
+      // while protected/incomplete user networks do.
+      final customBridge = FakeContainerBridge()
+        ..networkListResult = BridgeCommandResult(
+          exitCode: 0,
+          stdout:
+              '[{"Name":"bridge","Id":"$bridgeId","Scope":"local","Driver":"bridge","Labels":{},"IPAM":{"Config":[]}}]',
+          stderr: '',
+        );
+      final guarded = NetworkService(
+        bridge: customBridge,
+        containerService: ContainerService(bridge: customBridge),
+        readProtection: (_) async => {
+          (kind: 'network', identity: bridgeId): const ResourceProtection(
+            builtin: true,
+            reasons: {'builtin'},
+          ),
+        },
+      );
+      final created = await guarded.createNetwork(name: 'user-net');
+      await expectLater(
+        guarded.deleteNetwork(
+          'user-net',
+          readProtection: (_) async => {
+            (kind: 'network', identity: created.nativeId!):
+                const ResourceProtection(incomplete: true),
+          },
+        ),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+      await expectLater(
+        guarded.pruneNetworks(
+          readProtection: (_) async => {
+            (kind: 'network', identity: created.nativeId!):
+                const ResourceProtection(retained: true),
+          },
+        ),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+      final okPrune = await guarded.pruneNetworks();
+      expect(okPrune.deletedNetworks, ['user-net']);
     });
   });
 }

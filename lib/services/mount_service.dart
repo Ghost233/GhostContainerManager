@@ -157,6 +157,36 @@ class MountService {
   final ReadResourceProtection? _readProtection;
 
   static const int _inspectBatchSize = 100;
+  static const String builtinRoleLabel = 'com.ghost233.resource.role';
+  static final RegExp _allFilterPattern = RegExp(
+    r'^all=',
+    caseSensitive: false,
+  );
+  static final RegExp _anonymousHexName = RegExp(r'^[0-9a-f]{64}$');
+
+  static Future<BridgeCommandResult> Function(List<String>)
+  _completeVolumeRunner(ContainerBridge bridge) =>
+      bridge is CompleteOutputContainerBridge
+      ? (bridge as CompleteOutputContainerBridge).cliRunForIdentity
+      : (List<String> args) => bridge.cliRun(args);
+
+  static bool _isBlockingVolumeProtection(ResourceProtection protection) {
+    if (protection.builtin || protection.inUse || protection.incomplete) {
+      return true;
+    }
+    if (protection.reasons.any((reason) => reason != 'persistentData')) {
+      return true;
+    }
+    return protection.retained && protection.reasons.isEmpty;
+  }
+
+  static bool _isAnonymousVolume(Map<String, dynamic> row) {
+    final labels = row['Labels'];
+    if (labels is! Map) return true;
+    if (labels.containsKey('com.docker.volume.anonymous')) return true;
+    final name = row['Name'];
+    return labels.isEmpty && name is String && _anonymousHexName.hasMatch(name);
+  }
 
   /// Desktop volume inventory includes volumes with no current mounts.
   Future<List<MountInfo>> listVolumes(List<MountInfo> mounts) async {
@@ -165,12 +195,13 @@ class MountService {
       return mounts.where((row) => row.type == 'volume').toList();
     }
     final engine = await _containerService.readEngineId();
-    final names = (await readDockerVolumeNames(bridge.cliRun)).toList();
+    final run = _completeVolumeRunner(bridge);
+    final names = (await readDockerVolumeNames(run)).toList();
     final volumeMounts = {
       for (final mount in mounts)
         if (mount.type == 'volume') mount.name: mount,
     };
-    final inspected = await _inspectDockerVolumes(bridge.cliRun, names);
+    final inspected = await _inspectDockerVolumes(run, names);
     final volumes = <MountInfo>[];
     for (final name in names) {
       final row = inspected[name]!;
@@ -308,7 +339,7 @@ class MountService {
         hint: 'Stop and remove referencing containers before deleting the volume.',
       );
     }
-    if (volume.labels['com.ghost233.resource.role']?.isNotEmpty == true) {
+    if (volume.labels[builtinRoleLabel]?.isNotEmpty == true) {
       throw GcmException(
         GcmErrorCode.conflict,
         'Volume "$validName" is marked as a built-in/protected resource.',
@@ -316,17 +347,27 @@ class MountService {
     }
     final reader = readProtection ?? _readProtection;
     if (reader != null) {
+      final engineId = await _containerService.readEngineId();
+      if (engineId == null) {
+        throw const GcmException(
+          GcmErrorCode.runtimeUnavailable,
+          'Unable to verify Docker engine identity before deleting volume.',
+          hint: 'Check Docker connection and retry.',
+        );
+      }
       final protections = await reader('volume');
       final protection =
           (volume.nativeId == null
               ? null
               : protections[(kind: 'volume', identity: volume.nativeId!)]) ??
           protections[(kind: 'volume', identity: validName)];
-      if (protection != null &&
-          (protection.builtin || protection.inUse || protection.retained)) {
-        final reasons = protection.reasons.isEmpty
+      if (protection != null && _isBlockingVolumeProtection(protection)) {
+        final blockingReasons = protection.reasons
+            .where((reason) => reason != 'persistentData')
+            .toList(growable: false);
+        final reasons = blockingReasons.isEmpty
             ? protection.group.label
-            : protection.reasons.join(', ');
+            : blockingReasons.join(', ');
         throw GcmException(
           GcmErrorCode.conflict,
           'Volume "$validName" is protected ($reasons).',
@@ -348,17 +389,87 @@ class MountService {
   }) async {
     final bridge = _requireBridge();
     final normalizedFilters = validateDockerFilters(filters);
+    if (!all && normalizedFilters.any(_allFilterPattern.hasMatch)) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Filter "all=" is not allowed when pruneVolumes(all: false).',
+        hint: 'Pass all: true explicitly to prune named volumes.',
+      );
+    }
     final reader = readProtection ?? _readProtection;
+    String? engineId;
+    if (reader != null) {
+      engineId = await _containerService.readEngineId();
+      if (engineId == null) {
+        throw const GcmException(
+          GcmErrorCode.runtimeUnavailable,
+          'Unable to verify Docker engine identity before pruning volumes.',
+          hint: 'Check Docker connection and retry.',
+        );
+      }
+    }
+    final Map<String, Map<String, dynamic>> inspected;
+    try {
+      final run = _completeVolumeRunner(bridge);
+      final names = (await readDockerVolumeNames(run)).toList(growable: false);
+      inspected = await _inspectDockerVolumes(run, names);
+    } on FormatException catch (error) {
+      throw GcmException(
+        GcmErrorCode.runtimeUnavailable,
+        'Unable to verify Docker volume inventory before pruning.',
+        source: 'cli',
+        cause: error,
+      );
+    }
+    final inspectedByIdentity = <String, Map<String, dynamic>>{};
+    final builtinCandidates = <String>[];
+    for (final entry in inspected.entries) {
+      final row = entry.value;
+      if (engineId != null) {
+        final identity = dockerVolumeIdentity(row, engineId);
+        if (identity != null) inspectedByIdentity[identity] = row;
+      }
+      if (!all && !_isAnonymousVolume(row)) continue;
+      final rawLabels = row['Labels'];
+      if (rawLabels is Map &&
+          rawLabels[builtinRoleLabel] is String &&
+          (rawLabels[builtinRoleLabel] as String).isNotEmpty) {
+        builtinCandidates.add(entry.key);
+      }
+    }
+    if (builtinCandidates.isNotEmpty) {
+      final mounts = await listMounts();
+      final usedNames = <String>{
+        for (final mount in mounts)
+          if (mount.type == 'volume' && mount.usedBy.isNotEmpty) mount.name,
+      };
+      final unusedBuiltins = builtinCandidates
+          .where((name) => !usedNames.contains(name))
+          .toList(growable: false);
+      if (unusedBuiltins.isNotEmpty) {
+        throw GcmException(
+          GcmErrorCode.conflict,
+          'Built-in or protected unused volumes exist (${unusedBuiltins.length}); refusing blind volume prune.',
+          hint: 'Release or delete specific unprotected volumes instead.',
+        );
+      }
+    }
     if (reader != null) {
       final protections = await reader('volume');
-      final blocked = protections.entries
-          .where(
-            (entry) =>
-                !entry.value.inUse &&
-                (entry.value.retained || entry.value.builtin),
-          )
-          .map((entry) => entry.key.identity)
-          .toList(growable: false);
+      final blocked = <String>[];
+      for (final entry in protections.entries) {
+        final protection = entry.value;
+        if (protection.inUse || !_isBlockingVolumeProtection(protection)) {
+          continue;
+        }
+        final row =
+            inspectedByIdentity[entry.key.identity] ??
+            inspected[entry.key.identity];
+        if (!all && row != null && !_isAnonymousVolume(row)) {
+          continue;
+        }
+        blocked.add(entry.key.identity);
+      }
       if (blocked.isNotEmpty) {
         throw GcmException(
           GcmErrorCode.conflict,

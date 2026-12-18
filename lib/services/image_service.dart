@@ -18,6 +18,7 @@ import 'errors.dart';
 import 'image_archive.dart';
 import 'image_deletion_audit.dart';
 import 'image_models.dart';
+import 'resource_protection.dart';
 import 'system_parser.dart';
 
 /// A verified reason that GCM retained a local image reference.
@@ -41,14 +42,17 @@ class ImageService {
     required ContainerBridge bridge,
     this.deletionAudit,
     void Function()? onChanged,
+    ReadResourceProtection? readProtection,
   }) : _bridge = bridge,
        _onChanged = onChanged,
+       _readProtection = readProtection,
        archives = ImageArchiveService(bridge, onChanged: onChanged);
 
   final ContainerBridge _bridge;
   final ImageArchiveService archives;
   final ImageDeletionAudit? deletionAudit;
   final void Function()? _onChanged;
+  final ReadResourceProtection? _readProtection;
 
   Future<({bool keep, String? project})> Function(
     String reference,
@@ -238,17 +242,35 @@ class ImageService {
         'contextDir 必须为绝对本地路径。',
       );
     }
-    final normalizedDockerfile = dockerfile?.trim();
-    if (dockerfile != null &&
-        (normalizedDockerfile!.isEmpty ||
-            normalizedDockerfile.startsWith('-') ||
-            normalizedDockerfile.contains('\u0000') ||
-            normalizedDockerfile.contains('\r') ||
-            normalizedDockerfile.contains('\n'))) {
-      throw const GcmException(
-        GcmErrorCode.invalidArgument,
-        '非法的 dockerfile 路径。',
-      );
+    String? resolvedDockerfile;
+    if (dockerfile != null) {
+      final normalizedDockerfile = dockerfile.trim();
+      if (dockerfile.contains('\u0000') ||
+          normalizedDockerfile.isEmpty ||
+          normalizedDockerfile.startsWith('-') ||
+          normalizedDockerfile.contains('\u0000') ||
+          normalizedDockerfile.contains('\r') ||
+          normalizedDockerfile.contains('\n')) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          '非法的 dockerfile 路径。',
+        );
+      }
+      if (normalizedDockerfile.startsWith('/')) {
+        resolvedDockerfile = normalizedDockerfile;
+      } else {
+        final normalizedContext = _normalizeAbsolutePosixPath(context);
+        final resolved = normalizedContext == null
+            ? null
+            : _resolveWithinDirectory(normalizedContext, normalizedDockerfile);
+        if (resolved == null) {
+          throw const GcmException(
+            GcmErrorCode.invalidArgument,
+            '非法的 dockerfile 路径：相对路径不能越出 contextDir。',
+          );
+        }
+        resolvedDockerfile = resolved;
+      }
     }
     String? normalizedTag;
     if (tag != null) {
@@ -259,12 +281,12 @@ class ImageService {
       kind: 'buildArg',
     );
     final normalizedTarget = _validateOptionalFlagValue(target, 'target');
-    final normalizedPlatform = _validateOptionalFlagValue(platform, 'platform');
+    final normalizedPlatform = _validatePlatform(platform);
     final BridgeCommandResult result;
     try {
       result = await _bridge.imageBuild(
         contextDir: context,
-        dockerfile: normalizedDockerfile,
+        dockerfile: resolvedDockerfile,
         tag: normalizedTag,
         buildArgs: normalizedArgs,
         target: normalizedTarget,
@@ -282,7 +304,7 @@ class ImageService {
       tag: normalizedTag,
       exitCode: result.exitCode,
       output: tailed.value,
-      truncated: tailed.truncated,
+      truncated: result.outputMayBeIncomplete || tailed.truncated,
     );
   }
 
@@ -316,32 +338,79 @@ class ImageService {
       reference: normalized,
       exitCode: result.exitCode,
       output: tailed.value,
-      truncated: tailed.truncated,
+      truncated: result.outputMayBeIncomplete || tailed.truncated,
     );
+  }
+
+  static const Set<String> _pruneBlockingProtectionReasons = <String>{
+    'keep',
+    'kubernetesPodImageId',
+    'composeImageReference',
+    'longTermRetention',
+    'deletePending',
+    'projectReference',
+    'pausedThisRun',
+    'operationPending',
+  };
+
+  static String? _blockingProtectionReason(ResourceProtection protection) {
+    if (protection.builtin) return 'builtin';
+    for (final reason in protection.reasons) {
+      if (_pruneBlockingProtectionReasons.contains(reason)) return reason;
+      if (reason.startsWith('kubernetes') &&
+          !reason.endsWith('Incomplete') &&
+          !reason.endsWith('Unverified')) {
+        return reason;
+      }
+    }
+    if (protection.retained && protection.reasons.isEmpty) return 'retained';
+    return null;
   }
 
   /// Prunes unused images (`all: false` removes dangling images only).
   ///
-  /// When project retention is bound, refuses to run if any candidate image is
-  /// protected by `keep`.
+  /// When project retention or [readProtection] is bound, refuses to run if
+  /// any candidate image is protected or lacks a verified full 64-hex digest.
   Future<ImagePruneResult> pruneImages({
     bool all = false,
     List<String> filters = const <String>[],
+    ReadResourceProtection? readProtection,
   }) => serializeImageRetention(() async {
     final normalizedFilters = validateDockerFilters(filters);
     final retention = _retention;
-    if (retention != null) {
+    final reader = readProtection ?? _readProtection;
+    if (retention != null || reader != null) {
       final images = await listImages();
       final candidates = all
           ? images
           : images.where((image) => image.isDangling);
+      final protections = reader == null ? null : await reader('image');
       final kept = <String>{};
+      final protectedRefs = <String>{};
+      String? protectedReason;
       for (final image in candidates) {
         final imageId = image.digest;
-        if (imageId == null || !isFullImageId(imageId)) continue;
-        final decision = await retention(image.reference, imageId);
-        if (decision.keep) {
-          kept.add(image.displayReference);
+        if (imageId == null || !isFullImageId(imageId)) {
+          throw ImageDeletionBlocked(
+            'identityUnknown',
+            '无法核实镜像 ${image.displayReference} 的完整 ID，已阻止批量清理。',
+          );
+        }
+        if (retention != null) {
+          final decision = await retention(image.reference, imageId);
+          if (decision.keep) {
+            kept.add(image.displayReference);
+          }
+        }
+        if (protections != null) {
+          final protection = protections[(kind: 'image', identity: imageId)];
+          final reason = protection == null
+              ? null
+              : _blockingProtectionReason(protection);
+          if (reason != null) {
+            protectedRefs.add(image.displayReference);
+            protectedReason ??= reason;
+          }
         }
       }
       if (kept.isNotEmpty) {
@@ -349,6 +418,13 @@ class ImageService {
           'keep',
           '镜像 ${kept.join('、')} 受项目保留记录保护，已阻止批量清理。',
           hint: '请先解除保留，或逐个删除未受保护的镜像。',
+        );
+      }
+      if (protectedRefs.isNotEmpty) {
+        throw ImageDeletionBlocked(
+          protectedReason!,
+          '镜像 ${protectedRefs.join('、')} 受保护（$protectedReason），已阻止批量清理。',
+          hint: '请先解除引用或保护，或逐个删除未受保护的镜像。',
         );
       }
     }
@@ -370,6 +446,32 @@ class ImageService {
         deleted.add(item.substring(8).trim());
       } else {
         deleted.add(item);
+      }
+    }
+    final audit = deletionAudit;
+    if (audit != null && (untagged.isNotEmpty || deleted.isNotEmpty)) {
+      final engineId = await readDockerEngineId(_bridge);
+      for (final reference in untagged) {
+        audit.record(
+          source: ImageDeletionSource.service,
+          project: null,
+          reference: reference,
+          imageId: isFullImageId(reference) ? reference : null,
+          reason: 'prune',
+          result: ImageDeletionResult.tagRemoved,
+          engineId: engineId,
+        );
+      }
+      for (final reference in deleted) {
+        audit.record(
+          source: ImageDeletionSource.service,
+          project: null,
+          reference: reference,
+          imageId: isFullImageId(reference) ? reference : null,
+          reason: 'prune',
+          result: ImageDeletionResult.deleted,
+          engineId: engineId,
+        );
       }
     }
     return ImagePruneResult(
@@ -440,12 +542,53 @@ class ImageService {
     final trimmed = raw.trim();
     if (trimmed.isEmpty ||
         trimmed.startsWith('-') ||
-        trimmed.contains('\u0000') ||
-        trimmed.contains('\r') ||
-        trimmed.contains('\n')) {
+        raw.contains('\u0000') ||
+        RegExp(r'[\x00-\x1f\x7f]').hasMatch(raw)) {
       throw GcmException(GcmErrorCode.invalidArgument, '非法的 $field 参数：$raw');
     }
     return trimmed;
+  }
+
+  static String? _validatePlatform(String? raw) {
+    final trimmed = _validateOptionalFlagValue(raw, 'platform');
+    if (trimmed == null) return null;
+    if (RegExp(r'\s').hasMatch(trimmed)) {
+      throw GcmException(GcmErrorCode.invalidArgument, '非法的 platform 参数：$raw');
+    }
+    return trimmed;
+  }
+
+  static String? _normalizeAbsolutePosixPath(String path) {
+    if (!path.startsWith('/')) return null;
+    final parts = <String>[];
+    for (final segment in path.split('/')) {
+      if (segment.isEmpty || segment == '.') continue;
+      if (segment == '..') {
+        if (parts.isEmpty) return null;
+        parts.removeLast();
+        continue;
+      }
+      parts.add(segment);
+    }
+    return parts.isEmpty ? '/' : '/${parts.join('/')}';
+  }
+
+  static String? _resolveWithinDirectory(String baseDir, String relativePath) {
+    final baseParts = baseDir == '/'
+        ? <String>[]
+        : baseDir.substring(1).split('/');
+    final parts = List<String>.of(baseParts);
+    for (final segment in relativePath.split('/')) {
+      if (segment.isEmpty || segment == '.') continue;
+      if (segment == '..') {
+        if (parts.length <= baseParts.length) return null;
+        parts.removeLast();
+        continue;
+      }
+      parts.add(segment);
+    }
+    if (parts.length <= baseParts.length) return null;
+    return '/${parts.join('/')}';
   }
 
   static void _ensureImageCommandOk(
@@ -943,6 +1086,7 @@ class ImageService {
     void Function(ImagePullProgress progress)? onProgress,
   }) async {
     final parsed = validateImageReference(reference);
+    final normalizedPlatform = _validatePlatform(platform);
     final id = pullId ?? newPullId();
     StreamSubscription<BridgeImagePullEvent>? sub;
     if (onProgress != null) {
@@ -965,7 +1109,7 @@ class ImageService {
       final result = await _bridge.imagePull(
         pullId: id,
         reference: parsed.reference,
-        platform: platform,
+        platform: normalizedPlatform,
       );
       if (result['cancelled'] == true) {
         return const ImagePullCancelled();

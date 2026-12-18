@@ -248,7 +248,13 @@ extension ResourceProtectionInventory on ProjectCleanup {
         final name = native['Name'];
         if (name is! String) continue;
         final row = result[id] = _ResourceEvidence();
-        row.builtin = const {'bridge', 'host', 'none'}.contains(name);
+        final rawLabels = native['Labels'];
+        final hasBuiltinRole =
+            rawLabels is Map &&
+            rawLabels['com.ghost233.resource.role'] is String &&
+            (rawLabels['com.ghost233.resource.role'] as String).isNotEmpty;
+        row.builtin =
+            const {'bridge', 'host', 'none'}.contains(name) || hasBuiltinRole;
         if (row.builtin) row.reasons.add('builtin');
         try {
           row.addUsers(_networkContainerIds(native, containers), owners);
@@ -323,9 +329,27 @@ extension ResourceProtectionInventory on ProjectCleanup {
       for (final entry in volumes.entries) {
         final name = entry.key;
         final native = entry.value;
-        if (native == null) continue;
+        if (native == null) {
+          result[name] = _ResourceEvidence()..reasons.add('identityUnverified');
+          continue;
+        }
         final id = dockerVolumeIdentity(native, engine);
-        if (id == null) continue;
+        if (id == null) {
+          final row = result[name] = _ResourceEvidence()
+            ..reasons.add('identityUnverified');
+          row.addUsers(
+            _volumeUsers(mounts, name, native['Mountpoint']),
+            owners,
+          );
+          final rawLabels = native['Labels'];
+          if (rawLabels is Map &&
+              rawLabels['com.ghost233.resource.role'] is String &&
+              (rawLabels['com.ghost233.resource.role'] as String).isNotEmpty) {
+            row.builtin = true;
+            row.reasons.add('builtin');
+          }
+          continue;
+        }
         final row = result[id] = _ResourceEvidence();
         row.addUsers(_volumeUsers(mounts, name, native['Mountpoint']), owners);
         final paths = registered.entries
@@ -333,6 +357,11 @@ extension ResourceProtectionInventory on ProjectCleanup {
             .map((entry) => entry.key);
         row.paths.addAll(paths);
         final labels = native['Labels'] as Map;
+        if (labels['com.ghost233.resource.role'] is String &&
+            (labels['com.ghost233.resource.role'] as String).isNotEmpty) {
+          row.builtin = true;
+          row.reasons.add('builtin');
+        }
         final project = labels[_workspaceComposeProject];
         final role = labels[composeVolumeRole];
         row.addStatic(
