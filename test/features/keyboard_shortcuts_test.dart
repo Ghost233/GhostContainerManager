@@ -74,6 +74,11 @@ void main() {
     await tester.pump();
     expect(escapeCount, 1);
     expect(parentSawEscapeDown, 2);
+
+    // KeyRepeatEvent for Escape (e.g. holding Escape past IME cancel) is ignored.
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(escapeCount, 1);
   });
 
   testWidgets('EscapeShortcut 在 onEscape 为 null 时不吞 Escape', (tester) async {

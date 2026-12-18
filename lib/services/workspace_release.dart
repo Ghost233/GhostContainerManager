@@ -62,7 +62,9 @@ extension WorkspaceRelease on ProjectCleanup {
         : await _assessWorkspace(
             registry,
             path,
-            readKubernetesImages: kubernetes?.readImageReferences,
+            readKubernetesImages: kubernetes == null
+                ? null
+                : () => kubernetes.readImageReferences(registry: registry),
             containersOnly: workspaceAction != null,
             workspaceAction: workspaceAction,
             preauthorized: preauthorized,

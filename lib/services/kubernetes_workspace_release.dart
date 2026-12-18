@@ -104,7 +104,10 @@ extension KubernetesWorkspaceRelease on KubernetesService {
           final id = row['id'];
           if (!possible.contains(id)) continue;
           final dependsOn = (row['dependsOn'] as List).cast<String>();
-          if (!dependsOn.every(possible.contains)) {
+          final requiredTargets = inspection.coRetainTargets[id];
+          if (!dependsOn.every(possible.contains) ||
+              (requiredTargets != null &&
+                  !requiredTargets.every(possible.contains))) {
             possible.remove(id);
             changed = true;
           }
@@ -429,6 +432,7 @@ class _KubernetesReleaseInspection {
   final WorkspacePowerAction? workspaceAction;
   final bool preauthorized;
   final rows = <Map<String, Object?>>[];
+  final coRetainTargets = <String, Set<String>>{};
 
   Future<void> considerNamespace(
     KubernetesReadSession session,
@@ -740,6 +744,7 @@ class _KubernetesReleaseInspection {
         }
         switch (item.kind) {
           case 'Service':
+            var hasSelectedWorkload = false;
             for (final consumer in objects) {
               if (consumer == item || children.contains(consumer)) continue;
               if (consumer.references.contains(('Service', item.name))) {
@@ -762,6 +767,7 @@ class _KubernetesReleaseInspection {
               if (root == null || !registered.contains(root)) {
                 reasons.add('sharedService');
               } else {
+                hasSelectedWorkload = true;
                 dependsOn.add('kubernetes:${root.uid}');
               }
             }
@@ -776,7 +782,7 @@ class _KubernetesReleaseInspection {
             if (slices.any((slice) => !children.contains(slice))) {
               reasons.add('sharedService');
             }
-            if (dependsOn.isEmpty &&
+            if (!hasSelectedWorkload &&
                 (slices.any(
                       (slice) =>
                           _array(slice.raw['endpoints'] ?? const []).isNotEmpty,
@@ -808,8 +814,14 @@ class _KubernetesReleaseInspection {
               final service = objects
                   .where((row) => row.kind == 'Service' && row.name == refName)
                   .singleOrNull;
-              if (service != null && !registered.contains(service)) {
-                reasons.add('sharedService');
+              if (service != null) {
+                if (!registered.contains(service)) {
+                  reasons.add('sharedService');
+                } else if (workspaceAction == null) {
+                  coRetainTargets
+                      .putIfAbsent('kubernetes:${item.uid}', () => <String>{})
+                      .add('kubernetes:${service.uid}');
+                }
               }
             }
           case 'HorizontalPodAutoscaler':
@@ -824,9 +836,19 @@ class _KubernetesReleaseInspection {
                     (row) => row.kind == targetKind && row.name == targetName,
                   )
                   .singleOrNull;
-              if (targetObject != null &&
-                  _registeredRoot(targetObject, objects, registered) == null) {
-                reasons.add('externalController');
+              if (targetObject != null) {
+                final targetRoot = _registeredRoot(
+                  targetObject,
+                  objects,
+                  registered,
+                );
+                if (targetRoot == null) {
+                  reasons.add('externalController');
+                } else if (workspaceAction == null) {
+                  coRetainTargets
+                      .putIfAbsent('kubernetes:${item.uid}', () => <String>{})
+                      .add('kubernetes:${targetRoot.uid}');
+                }
               }
             }
           default:

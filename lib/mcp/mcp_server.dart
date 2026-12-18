@@ -167,6 +167,7 @@ class GcmMcpServer {
   Zone? _serverZone;
   bool _starting = false;
   Future<void>? _startFuture;
+  Future<void>? _stopFuture;
   int _lifecycleEpoch = 0;
   ToolCallbackRegistry? _cachedAuditedRegistry;
   final LinkedHashMap<String, _McpSession> _sessions =
@@ -400,15 +401,17 @@ class GcmMcpServer {
     );
 
     HttpServer? server;
+    Zone? serverZone;
     try {
       final result = await bound.future;
       server = result.server;
+      serverZone = result.zone;
       if (_lifecycleEpoch != epoch) {
         throw StateError('MCP server stopped while starting');
       }
       _httpServer = server;
-      _serverZone = result.zone;
-      result.zone.run(() {
+      _serverZone = serverZone;
+      serverZone.run(() {
         server!.listen((request) {
           unawaited(_handleHttpRequest(request, epoch));
         }, onError: (Object _, StackTrace _) {});
@@ -418,60 +421,86 @@ class GcmMcpServer {
         _httpServer = null;
         _serverZone = null;
       }
-      try {
-        await server?.close(force: true);
-      } on Object catch (_) {}
+      final toClose = server;
+      if (toClose != null) {
+        await _runInServerZone(serverZone, () async {
+          try {
+            await toClose.close(force: true);
+          } on Object catch (_) {}
+        });
+      }
       rethrow;
     }
   }
 
-  Future<void> stop() async {
-    _lifecycleEpoch++;
-    final pendingStart = _startFuture;
-    if (pendingStart != null) {
-      try {
-        await pendingStart;
-      } on Object catch (_) {}
-    }
-
-    final server = _httpServer;
-    final serverZone = _serverZone;
-    _httpServer = null;
-    _serverZone = null;
-    _pendingSessionInitializations = 0;
-
-    final sessions = _sessions.values.toList(growable: false);
-    _sessions.clear();
-    for (final session in sessions) {
-      session.idleTimer?.cancel();
-      session.idleTimer = null;
-      session.closed = true;
-    }
-
-    final stateless = _activeStatelessSessions.toList(growable: false);
-    _activeStatelessSessions.clear();
-
-    Future<void> closeAll() async {
-      try {
-        await server?.close(force: true);
-      } on Object catch (_) {}
-      await Future.wait(<Future<void>>[
-        for (final session in sessions) _closeSession(session),
-        for (final entry in stateless) _closeStatelessSession(entry),
-      ]);
-    }
-
+  Future<void> _runInServerZone(
+    Zone? serverZone,
+    Future<void> Function() action,
+  ) async {
     if (serverZone != null && !Zone.current.inSameErrorZone(serverZone)) {
       final done = Completer<void>();
       serverZone.run(() {
-        closeAll().whenComplete(() {
+        action().whenComplete(() {
           if (!done.isCompleted) done.complete();
         });
       });
       await done.future;
     } else {
-      await closeAll();
+      await action();
     }
+  }
+
+  Future<void> stop() {
+    _lifecycleEpoch++;
+    final previous = _stopFuture;
+    late final Future<void> current;
+    current =
+        () async {
+          if (previous != null) {
+            try {
+              await previous;
+            } on Object catch (_) {}
+          }
+          final pendingStart = _startFuture;
+          if (pendingStart != null) {
+            try {
+              await pendingStart;
+            } on Object catch (_) {}
+          }
+
+          final server = _httpServer;
+          final serverZone = _serverZone;
+          _httpServer = null;
+          _serverZone = null;
+          _pendingSessionInitializations = 0;
+
+          final sessions = _sessions.values.toList(growable: false);
+          _sessions.clear();
+          for (final session in sessions) {
+            session.idleTimer?.cancel();
+            session.idleTimer = null;
+            session.closed = true;
+          }
+
+          final stateless = _activeStatelessSessions.toList(growable: false);
+          _activeStatelessSessions.clear();
+
+          await _runInServerZone(serverZone, () async {
+            try {
+              await server?.close(force: true);
+            } on Object catch (_) {}
+            await Future.wait(<Future<void>>[
+              for (final session in sessions) _closeSession(session),
+              for (final entry in stateless) _closeStatelessSession(entry),
+            ]);
+          });
+        }().whenComplete(() {
+          if (identical(_stopFuture, current)) {
+            _stopFuture = null;
+          }
+        });
+    _stopFuture = current;
+    return current;
   }
 
   bool _isActiveEpoch(int epoch) =>
@@ -906,17 +935,8 @@ class GcmMcpServer {
       return;
     }
 
-    if (!_tryReserveSessionSlot()) {
-      await _writeJsonRpcErrorResponse(
-        request.response,
-        httpStatus: HttpStatus.serviceUnavailable,
-        errorCode: ErrorCode.connectionClosed,
-        id: requestId,
-        message: 'Service Unavailable: maximum concurrent sessions reached',
-      );
-      return;
-    }
-
+    // Construct server & transport before reserving a slot or evicting an LRU
+    // session so a synchronous throw from buildServer() cannot leak a slot.
     var slotConsumed = false;
     var registered = false;
     final mcpServer = buildServer();
@@ -981,6 +1001,17 @@ class GcmMcpServer {
         handleClosed();
       }
     };
+
+    if (!_tryReserveSessionSlot()) {
+      await _writeJsonRpcErrorResponse(
+        request.response,
+        httpStatus: HttpStatus.serviceUnavailable,
+        errorCode: ErrorCode.connectionClosed,
+        id: requestId,
+        message: 'Service Unavailable: maximum concurrent sessions reached',
+      );
+      return;
+    }
 
     try {
       await mcpServer.connect(transport);

@@ -72,6 +72,10 @@ SystemPruneGuard buildSystemPruneGuard({
     await images.ensurePruneImagesAllowed(
       all: all,
       readProtection: readProtection,
+      // `docker system prune -a` deletes newly-stopped containers before
+      // pruning images, so do not skip running-container images across that
+      // TOCTOU window.
+      skipRunning: false,
     );
   } else if (readProtection != null) {
     throw const GcmException(

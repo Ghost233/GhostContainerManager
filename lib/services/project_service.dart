@@ -1307,7 +1307,9 @@ class ProjectService {
       directoryRegistry,
       canonical,
       mode,
-      readKubernetesImages: kubernetes?.readImageReferences,
+      readKubernetesImages: kubernetes == null
+          ? null
+          : () => kubernetes.readImageReferences(registry: directoryRegistry),
       directoryIdentity: identity,
       directoryMissing: !available,
       retained: retained,
@@ -1322,7 +1324,9 @@ class ProjectService {
         retained,
         confirmationRequired,
         unavailable,
-        readKubernetesImages: kubernetes?.readImageReferences,
+        readKubernetesImages: kubernetes == null
+            ? null
+            : () => kubernetes.readImageReferences(registry: directoryRegistry),
       );
     }
     if (kubernetes == null) {

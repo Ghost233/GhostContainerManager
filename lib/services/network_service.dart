@@ -431,7 +431,7 @@ class NetworkService {
         );
       }
     }
-    final nativeId = match.nativeId;
+    final nativeId = match.nativeId?.trim();
     final deleteTarget = nativeId != null && nativeId.isNotEmpty
         ? nativeId
         : validId;

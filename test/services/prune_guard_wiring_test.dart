@@ -415,15 +415,21 @@ void main() {
       guardedImg(all: true, volumes: false),
       throwsA(isA<ImageDeletionBlocked>()),
     );
+    // `docker system prune -a` removes newly-stopped containers before pruning
+    // images, so running-container images remain blocked to prevent TOCTOU loss.
     final runningRow = snapshotPayload(id: 'img-running', status: 'running');
     (runningRow['configuration']!
         as Map<String, Object?>)['docker'] = <String, Object?>{
       'Id': '2' * 64,
       'Image': digest,
       'State': const <String, Object?>{'Status': 'running', 'Running': true},
+      'HostConfig': const <String, Object?>{'AutoRemove': false},
     };
     bridge.containers = <Map<String, Object?>>[runningRow];
-    await guardedImg(all: true, volumes: false);
+    await expectLater(
+      guardedImg(all: true, volumes: false),
+      throwsA(isA<ImageDeletionBlocked>()),
+    );
     bridge.containers = const <Map<String, Object?>>[];
     // Clean system prune passes when nothing is protected.
     await system.pruneSystem(all: false, volumes: false);

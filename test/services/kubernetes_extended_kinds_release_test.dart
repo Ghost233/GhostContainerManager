@@ -586,6 +586,44 @@ spec: {replicas: 1}
 apiVersion: v1
 kind: ConfigMap
 metadata: {name: chain-cm, namespace: work}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: db-vct-hpa, namespace: work}
+spec:
+  scaleTargetRef: {kind: StatefulSet, name: db-vct}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: shared-svc, namespace: work}
+spec:
+  selector: {app: shared}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: shared-ing, namespace: work}
+spec:
+  tls:
+    - secretName: shared-tls
+  defaultBackend:
+    service: {name: shared-svc, port: {number: 80}}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: shared-tls, namespace: work}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: manual-ep-svc, namespace: work}
+spec:
+  selector: {app: manual}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: manual-ep-ing, namespace: work}
+spec:
+  defaultBackend:
+    service: {name: manual-ep-svc, port: {number: 80}}
 ''');
 
     session.put('/apis/apps/v1/namespaces/work/statefulsets/db-vct', {
@@ -772,6 +810,92 @@ metadata: {name: chain-cm, namespace: work}
     session.put('/api/v1/namespaces/work/configmaps/chain-cm', {
       'metadata': _meta('chain-cm', 'cm-chain'),
     });
+    // Co-retention: HPA targeting retained StatefulSet, Ingress + TLS Secret
+    // targeting shared Service, and Ingress targeting Service with manual Endpoints.
+    session.put(
+      '/apis/autoscaling/v2/namespaces/work/horizontalpodautoscalers/db-vct-hpa',
+      {
+        'metadata': _meta('db-vct-hpa', 'hpa-db-vct'),
+        'spec': {
+          'scaleTargetRef': {'kind': 'StatefulSet', 'name': 'db-vct'},
+        },
+      },
+    );
+    session.put('/api/v1/namespaces/work/pods/unreg-shared-pod', {
+      'metadata': {
+        ..._meta('unreg-shared-pod', 'pod-unreg-shared'),
+        'labels': {'app': 'shared'},
+      },
+    });
+    session.put('/api/v1/namespaces/work/services/shared-svc', {
+      'metadata': _meta('shared-svc', 'svc-shared'),
+      'spec': {
+        'selector': {'app': 'shared'},
+      },
+    });
+    session.put(
+      '/apis/networking.k8s.io/v1/namespaces/work/ingresses/shared-ing',
+      {
+        'metadata': _meta('shared-ing', 'ing-shared'),
+        'spec': {
+          'tls': [
+            {'secretName': 'shared-tls'},
+          ],
+          'defaultBackend': {
+            'service': {
+              'name': 'shared-svc',
+              'port': {'number': 80},
+            },
+          },
+        },
+      },
+    );
+    session.put('/api/v1/namespaces/work/secrets/shared-tls', {
+      'metadata': {
+        ..._meta('shared-tls', 'sec-shared-tls'),
+        'annotations': {
+          'kubectl.kubernetes.io/last-applied-configuration':
+              '{"data":{"tls.key":"TOPSECRET"}}',
+        },
+      },
+      'data': {'tls.key': 'TOPSECRET'},
+    });
+    session.put('/api/v1/namespaces/work/services/manual-ep-svc', {
+      'metadata': _meta('manual-ep-svc', 'svc-manual-ep'),
+      'spec': {
+        'selector': {'app': 'manual'},
+      },
+    });
+    session.coreResources.add({
+      'name': 'endpoints',
+      'kind': 'Endpoints',
+      'namespaced': true,
+      'verbs': ['list', 'get'],
+    });
+    session.put('/api/v1/namespaces/work/endpoints/manual-ep-svc', {
+      'metadata': _meta('manual-ep-svc', 'ep-manual'),
+      'subsets': [
+        {
+          'addresses': [
+            {'ip': '10.0.0.9'},
+          ],
+        },
+      ],
+    });
+    session.put(
+      '/apis/networking.k8s.io/v1/namespaces/work/ingresses/manual-ep-ing',
+      {
+        'metadata': _meta('manual-ep-ing', 'ing-manual-ep'),
+        'spec': {
+          'defaultBackend': {
+            'service': {
+              'name': 'manual-ep-svc',
+              'port': {'number': 80},
+            },
+          },
+        },
+      },
+    );
 
     for (final (kind, name, uid) in const [
       ('StatefulSet', 'db-vct', 'sts-vct'),
@@ -787,6 +911,12 @@ metadata: {name: chain-cm, namespace: work}
       ('HorizontalPodAutoscaler', 'blocked-hpa', 'hpa-blocked'),
       ('Deployment', 'chain-dep', 'dep-chain'),
       ('ConfigMap', 'chain-cm', 'cm-chain'),
+      ('HorizontalPodAutoscaler', 'db-vct-hpa', 'hpa-db-vct'),
+      ('Service', 'shared-svc', 'svc-shared'),
+      ('Ingress', 'shared-ing', 'ing-shared'),
+      ('Secret', 'shared-tls', 'sec-shared-tls'),
+      ('Service', 'manual-ep-svc', 'svc-manual-ep'),
+      ('Ingress', 'manual-ep-ing', 'ing-manual-ep'),
     ]) {
       await own(kind, name, uid, manifest.path);
     }
@@ -813,6 +943,13 @@ metadata: {name: chain-cm, namespace: work}
     expect(reasonsOf('hpa-blocked'), contains('terminating'));
     expect(reasonsOf('dep-chain'), contains('dependentKubernetesObject'));
     expect(reasonsOf('cm-chain'), contains('dependentKubernetesObject'));
+    expect(reasonsOf('hpa-db-vct'), contains('dependentKubernetesObject'));
+    expect(reasonsOf('svc-shared'), contains('sharedService'));
+    expect(reasonsOf('ing-shared'), contains('dependentKubernetesObject'));
+    expect(reasonsOf('sec-shared-tls'), contains('dependentKubernetesObject'));
+    expect(reasonsOf('svc-manual-ep'), contains('dependentEndpoints'));
+    expect(reasonsOf('ing-manual-ep'), contains('dependentKubernetesObject'));
+    expect(jsonEncode(report.retained), isNot(contains('TOPSECRET')));
   });
 
   test('pauses and resumes StatefulSet (scale-to-0) and CronJob (suspend), skips DaemonSet', () async {

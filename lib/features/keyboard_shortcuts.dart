@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 
 const SingleActivator _escapeActivator = SingleActivator(
   LogicalKeyboardKey.escape,
+  includeRepeats: false,
 );
 
 /// Returns whether [controller] or the currently focused [EditableText] has an

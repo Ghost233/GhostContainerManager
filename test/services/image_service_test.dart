@@ -656,11 +656,16 @@ void main() {
           'Restarting': false,
         },
         bool includeDocker = true,
+        bool includeHostConfig = true,
+        bool autoRemove = false,
       }) {
         final row = snapshotPayload(id: name, status: status);
         if (includeDocker) {
           final docker = <String, Object?>{'Id': id, 'Image': imageId};
           if (state != null) docker['State'] = state;
+          if (includeHostConfig) {
+            docker['HostConfig'] = <String, Object?>{'AutoRemove': autoRemove};
+          }
           (row['configuration']! as Map<String, Object?>)['docker'] = docker;
         }
         return row;
@@ -889,6 +894,35 @@ void main() {
           ),
         ),
       );
+
+      // 6b. AutoRemove containers and missing HostConfig must NOT be skipped.
+      bridge.images = [description('app:live', digest: runningImg)];
+      for (final container in [
+        dockerContainer(
+          name: 'ephem',
+          id: cid1,
+          imageId: runningImg,
+          autoRemove: true,
+        ),
+        dockerContainer(
+          name: 'no-host-cfg',
+          id: cid1,
+          imageId: runningImg,
+          includeHostConfig: false,
+        ),
+      ]) {
+        bridge.containers = [container];
+        await expectLater(
+          guarded.pruneImages(all: true),
+          throwsA(
+            isA<ImageDeletionBlocked>().having(
+              (e) => e.reason,
+              'reason',
+              'keep',
+            ),
+          ),
+        );
+      }
 
       // 7. No containerList call when no candidate is kept or protected.
       bridge.calls.clear();

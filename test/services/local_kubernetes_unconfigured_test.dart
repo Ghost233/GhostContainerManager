@@ -29,13 +29,24 @@ void main() {
       for (final env in [
         {'HOME': home.path},
         {'HOME': home.path, 'KUBECONFIG': ''},
-        {'HOME': home.path, 'KUBECONFIG': '   '},
       ]) {
         await expectLater(
           LocalKubernetes(environment: env).open(),
           throwsA(isA<LocalKubernetesUnconfiguredException>()),
         );
       }
+
+      // Whitespace-only KUBECONFIG -> fail-closed (plain GcmException).
+      await expectLater(
+        LocalKubernetes(environment: {'HOME': home.path, 'KUBECONFIG': '   '})
+            .open(),
+        throwsA(
+          allOf(
+            isA<GcmException>(),
+            isNot(isA<LocalKubernetesUnconfiguredException>()),
+          ),
+        ),
+      );
 
       // Missing HOME -> fail-closed (plain GcmException, not unconfigured).
       await expectLater(
@@ -246,6 +257,26 @@ void main() {
     expect(
       missingEnvProtection[(kind: 'image', identity: imageId)]?.reasons,
       contains('kubernetesImageInventoryIncomplete'),
+    );
+
+    // 2b. Whitespace-only KUBECONFIG is treated as explicit (fail-closed).
+    final wsEnvKube = makeKube({'HOME': home.path, 'KUBECONFIG': '   '});
+    await expectLater(
+      () => wsEnvKube.readImageReferences(registry: registry),
+      throwsA(isA<GcmException>()),
+    );
+
+    // 2c. Explicit empty kubeconfigPath is treated as explicit (fail-closed).
+    final emptyExplicitKube = KubernetesService(
+      open: LocalKubernetes(
+        kubeconfigPath: '',
+        environment: {'HOME': home.path},
+      ).open,
+      directoryRegistry: registry,
+    );
+    await expectLater(
+      () => emptyExplicitKube.readImageReferences(registry: registry),
+      throwsA(isA<GcmException>()),
     );
 
     // 3. Default ~/.kube/config exists but is invalid -> still incomplete.

@@ -388,6 +388,7 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
                     service: widget.service,
                     containerId: _reference,
                     active: _currentTab == 1,
+                    running: running,
                   ),
                 ],
               ),
@@ -1021,11 +1022,13 @@ class _StatsChartsCard extends StatefulWidget {
     required this.service,
     required this.containerId,
     this.active = true,
+    this.running = true,
   });
 
   final ContainerService service;
   final String containerId;
   final bool active;
+  final bool running;
 
   @override
   State<_StatsChartsCard> createState() => _StatsChartsCardState();
@@ -1042,7 +1045,9 @@ class _StatsChartsCardState extends State<_StatsChartsCard> {
   @override
   void initState() {
     super.initState();
-    _history = widget.service.statsHistoryFor(widget.containerId);
+    _history = widget.running
+        ? widget.service.statsHistoryFor(widget.containerId)
+        : const [];
   }
 
   @override
@@ -1062,7 +1067,11 @@ class _StatsChartsCardState extends State<_StatsChartsCard> {
         oldWidget.containerId != widget.containerId) {
       _cancelSubscription();
       _effectiveActive = false;
-      _history = widget.service.statsHistoryFor(widget.containerId);
+      _history = widget.running
+          ? widget.service.statsHistoryFor(widget.containerId)
+          : const [];
+    } else if (oldWidget.running && !widget.running) {
+      _history = const [];
     }
     _syncSubscription();
   }
@@ -1072,12 +1081,16 @@ class _StatsChartsCardState extends State<_StatsChartsCard> {
     if (nextActive == _effectiveActive) return;
     _effectiveActive = nextActive;
     if (nextActive) {
-      final latest = widget.service.statsHistoryFor(widget.containerId);
-      if (latest.isNotEmpty) {
-        _history = latest;
+      if (!widget.running) {
+        _history = const [];
+      } else {
+        final latest = widget.service.statsHistoryFor(widget.containerId);
+        if (latest.isNotEmpty) {
+          _history = latest;
+        }
       }
       _sub = widget.service.statsHistoryChanges.listen((samples) {
-        if (!mounted || samples.isEmpty) return;
+        if (!mounted || !widget.running || samples.isEmpty) return;
         setState(() => _history = samples);
       });
     } else {

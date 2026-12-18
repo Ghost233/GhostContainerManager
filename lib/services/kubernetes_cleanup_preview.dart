@@ -651,21 +651,46 @@ Map<String, dynamic> _sanitizeCleanupObject(
   String kind,
   Map<String, dynamic> raw,
 ) {
-  if (kind != 'Secret' ||
-      (!raw.containsKey('data') && !raw.containsKey('stringData'))) {
+  if (kind != 'Secret') return raw;
+  final rawMeta = raw['metadata'];
+  final rawAnnotations = rawMeta is Map ? rawMeta['annotations'] : null;
+  final hasLastApplied =
+      rawAnnotations is Map &&
+      rawAnnotations.containsKey(
+        'kubectl.kubernetes.io/last-applied-configuration',
+      );
+  if (!raw.containsKey('data') &&
+      !raw.containsKey('stringData') &&
+      !hasLastApplied) {
     return raw;
   }
   return <String, dynamic>{
     for (final entry in raw.entries)
-      if (entry.key != 'data' && entry.key != 'stringData')
+      if (entry.key == 'metadata' && hasLastApplied)
+        'metadata': <String, dynamic>{
+          for (final metaEntry in rawMeta.entries)
+            if (metaEntry.key == 'annotations')
+              'annotations': <String, dynamic>{
+                for (final ann in rawAnnotations.entries)
+                  if (ann.key !=
+                          'kubectl.kubernetes.io/last-applied-configuration' &&
+                      ann.key is String)
+                    ann.key as String: ann.value,
+              }
+            else if (metaEntry.key is String)
+              metaEntry.key as String: metaEntry.value,
+        }
+      else if (entry.key != 'data' && entry.key != 'stringData')
         entry.key: entry.value,
   };
 }
 
 class _CleanupKubeObject {
-  _CleanupKubeObject(this.kind, Map<String, dynamic> raw)
-    : raw = _sanitizeCleanupObject(kind, raw),
-      metadata = _object(raw['metadata']),
+  factory _CleanupKubeObject(String kind, Map<String, dynamic> raw) =>
+      _CleanupKubeObject._(kind, _sanitizeCleanupObject(kind, raw));
+
+  _CleanupKubeObject._(this.kind, this.raw)
+    : metadata = _object(raw['metadata']),
       name = _text(_object(raw['metadata'])['name']),
       uid = _text(_object(raw['metadata'])['uid']);
 

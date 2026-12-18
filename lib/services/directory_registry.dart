@@ -1565,6 +1565,9 @@ class DirectoryRegistry {
                 )),
           )
           .toList(growable: false);
+      final matchingCleanup = data.retainedCleanup.entries
+          .where((entry) => entry.value.path == target)
+          .toList(growable: false);
       final namespaceLocks = <(String, String)>{
         for (final (nsTargetId, uid) in removedNamespaces) ...[
           (nsTargetId, uid),
@@ -1582,6 +1585,14 @@ class DirectoryRegistry {
                       member.namespaceUid!,
                     ))))
               (group.targetId, member.namespace),
+        for (final entry in matchingCleanup)
+          if (entry.value.kubernetesTarget
+              case {
+                'targetId': final String nsTargetId,
+                'namespace': final String namespace,
+              }
+              when nsTargetId.isNotEmpty && namespace.isNotEmpty)
+            (nsTargetId, namespace),
       };
       for (final (nsTargetId, namespace) in namespaceLocks) {
         if (await _isLockBusy(_kubernetesLockSuffix(nsTargetId, namespace))) {
@@ -1595,6 +1606,12 @@ class DirectoryRegistry {
         for (final resource in data.entries[target] ?? const <String>[])
           if (_composeSourceId(resource) case final sourceId?)
             if (data.composeSources[sourceId]?.projectName case final project?
+                when project.isNotEmpty)
+              project,
+        for (final entry in matchingCleanup)
+          for (final volume
+              in entry.value.workspaceVolumes ?? const <Map<String, Object?>>[])
+            if (volume['composeProject'] case final String project
                 when project.isNotEmpty)
               project,
       };
@@ -1612,9 +1629,6 @@ class DirectoryRegistry {
           '管理目录仍有活跃的 Kubernetes 测试轮次，请先完成、取消或放弃后再移除登记。',
         );
       }
-      final matchingCleanup = data.retainedCleanup.entries
-          .where((entry) => entry.value.path == target)
-          .toList(growable: false);
       if (matchingCleanup.any(
         (entry) => entry.value.outcome.status.needsReadback,
       )) {

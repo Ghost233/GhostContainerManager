@@ -214,7 +214,8 @@ class LocalKubernetes {
     Map<String, String> env,
   ) async {
     final rawExplicit = explicitPath ?? env['KUBECONFIG'];
-    final hasExplicit = rawExplicit != null && rawExplicit.trim().isNotEmpty;
+    final hasExplicit =
+        explicitPath != null || (rawExplicit != null && rawExplicit.isNotEmpty);
     final paths = _candidateKubeconfigPaths(explicitPath, env);
     if (paths.isEmpty) {
       throw const GcmException(
@@ -228,10 +229,24 @@ class LocalKubernetes {
     var defaultEntryPresent = false;
     for (final path in paths) {
       final file = File(path);
-      if (!hasExplicit &&
-          await FileSystemEntity.type(path, followLinks: false) !=
-              FileSystemEntityType.notFound) {
-        defaultEntryPresent = true;
+      if (!hasExplicit) {
+        if (await FileSystemEntity.type(path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          defaultEntryPresent = true;
+        } else {
+          try {
+            final handle = await file.open(mode: FileMode.read);
+            await handle.close();
+            defaultEntryPresent = true;
+          } on FileSystemException catch (error) {
+            final code = error.osError?.errorCode;
+            // Only ENOENT (2) and ENOTDIR (20) prove genuine absence; EACCES,
+            // ELOOP, etc. stay fail-closed.
+            if (code != 2 && code != 20) {
+              defaultEntryPresent = true;
+            }
+          }
+        }
       }
       final stat = await file.stat();
       if (stat.type == FileSystemEntityType.notFound ||
@@ -392,7 +407,7 @@ class LocalKubernetes {
     Map<String, String> env,
   ) {
     final raw = explicitPath ?? env['KUBECONFIG'];
-    if (raw != null && raw.trim().isNotEmpty) {
+    if (raw != null && (explicitPath != null || raw.isNotEmpty)) {
       return raw
           .split(':')
           .map((p) => p.trim())

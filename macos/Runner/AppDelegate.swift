@@ -46,9 +46,9 @@ class AppDelegate: FlutterAppDelegate {
       .appendingPathComponent("mcp-endpoint.json", isDirectory: false),
     pid: pid_t = ProcessInfo.processInfo.processIdentifier
   ) {
-    guard url.isFileURL else { return }
+    guard pid > 0, url.isFileURL, !url.hasDirectoryPath else { return }
     let filePath = url.path
-    guard !filePath.isEmpty else { return }
+    guard !filePath.isEmpty, !filePath.contains("\0") else { return }
     let fileName = (filePath as NSString).lastPathComponent
     let parentPath = (filePath as NSString).deletingLastPathComponent
     guard !fileName.isEmpty, fileName != ".", fileName != "..", fileName != "/",

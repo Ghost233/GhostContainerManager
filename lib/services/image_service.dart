@@ -391,6 +391,7 @@ class ImageService {
       final dockerId = container.dockerId;
       final state = container.dockerState;
       final imageId = docker is Map ? docker['Image'] : null;
+      final hostConfig = docker is Map ? docker['HostConfig'] : null;
       if (docker is! Map ||
           state == null ||
           dockerId == null ||
@@ -405,7 +406,9 @@ class ImageService {
           state['Running'] == true &&
           state['Status'] == 'running' &&
           state['Paused'] != true &&
-          state['Restarting'] != true) {
+          state['Restarting'] != true &&
+          hostConfig is Map &&
+          hostConfig['AutoRemove'] == false) {
         imageIds.add(imageId);
       }
     }
@@ -415,6 +418,7 @@ class ImageService {
   Future<void> _checkPruneImagesLocked({
     required bool all,
     required Map<ResourceKey, ResourceProtection>? protections,
+    bool skipRunning = true,
   }) async {
     final retention = _retention;
     if (retention == null && protections == null) return;
@@ -440,7 +444,7 @@ class ImageService {
           ? null
           : _blockingProtectionReason(protection);
       if (!isKept && reason == null) continue;
-      if (all) {
+      if (all && skipRunning) {
         runningImageIds ??= await _readRunningDockerImageIds();
         if (runningImageIds.contains(imageId)) continue;
       }
@@ -474,12 +478,17 @@ class ImageService {
   Future<void> ensurePruneImagesAllowed({
     bool all = false,
     ReadResourceProtection? readProtection,
+    bool skipRunning = true,
   }) async {
     final reader = readProtection ?? _readProtection;
     final protections = reader == null ? null : await reader('image');
     if (_retention == null && protections == null) return;
     await serializeImageRetention(
-      () => _checkPruneImagesLocked(all: all, protections: protections),
+      () => _checkPruneImagesLocked(
+        all: all,
+        protections: protections,
+        skipRunning: skipRunning,
+      ),
     );
   }
 
