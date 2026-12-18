@@ -213,7 +213,9 @@ class ImageDeletionAudit {
         } on Object {
           try {
             db.execute('ROLLBACK');
-          } on Object catch (_) {}
+          } on Object catch (_) {
+            close();
+          }
           rethrow;
         }
       }, readOnly: true);
@@ -247,7 +249,9 @@ class ImageDeletionAudit {
       } on Object {
         try {
           db.execute('ROLLBACK');
-        } on Object catch (_) {}
+        } on Object catch (_) {
+          close();
+        }
         rethrow;
       }
     });
@@ -312,7 +316,9 @@ class ImageDeletionAudit {
       } on Object {
         try {
           db.execute('ROLLBACK');
-        } on Object catch (_) {}
+        } on Object catch (_) {
+          close();
+        }
         rethrow;
       }
     }

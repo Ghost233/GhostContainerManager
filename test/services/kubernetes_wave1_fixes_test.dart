@@ -1323,6 +1323,96 @@ users:
     );
   });
 
+  test('A-P1-3: cleanupTerminalPods protects runs with unverified directory identity and unpersisted podUids', () async {
+    final dir = await Directory.systemTemp.createTemp('gcm-ap13-');
+    addTearDown(() => dir.delete(recursive: true));
+    final registryFile = File('${dir.path}/registry.json');
+    final registry = DirectoryRegistry(registryFile);
+    final workspace = await registry.canonicalPath(dir.path);
+    final session = _FakeManageSession(targetId: 'cluster-1');
+    session.objects['/api/v1/namespaces/work'] = {
+      'metadata': {'name': 'work', 'uid': 'work-uid'},
+      'status': {'phase': 'Active'},
+    };
+    await registry.registerKubernetesNamespace(
+      workspace,
+      'cluster-1',
+      'work-uid',
+      name: 'work',
+    );
+    const keepId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const noUidId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    await registry.reserveKubernetesTestRun(
+      KubernetesTestRun(
+        id: keepId,
+        workspace: workspace,
+        targetId: 'cluster-1',
+        namespace: 'work',
+        namespaceUid: 'work-uid',
+        jobName: 'gcm-test-$keepId',
+        finished: true,
+        keep: true,
+        podUids: const {'keep-pod': 'uid-keep'},
+      ),
+    );
+    await registry.reserveKubernetesTestRun(
+      KubernetesTestRun(
+        id: noUidId,
+        workspace: workspace,
+        targetId: 'cluster-1',
+        namespace: 'work',
+        namespaceUid: 'work-uid',
+        jobName: 'gcm-test-$noUidId',
+        podUids: null,
+      ),
+    );
+    // Strip directoryIdentities to simulate a legacy v1.1.9 unverified record.
+    final raw = jsonDecode(await registryFile.readAsString()) as Map;
+    raw.remove('directoryIdentities');
+    await registryFile.writeAsString(jsonEncode(raw));
+    final freshRegistry = DirectoryRegistry(registryFile);
+    final freshService = KubernetesService(
+      open: () async => session,
+      directoryRegistry: freshRegistry,
+    );
+    session.lists['/api/v1/namespaces/work/pods'] = [
+      {
+        'metadata': {
+          'name': 'keep-pod',
+          'uid': 'uid-keep',
+          'namespace': 'work',
+          'resourceVersion': '1',
+        },
+        'status': {'phase': 'Succeeded'},
+      },
+      {
+        'metadata': {
+          'name': 'nouid-pod',
+          'uid': 'uid-nouid',
+          'namespace': 'work',
+          'resourceVersion': '1',
+          'labels': {KubernetesTestRun.label: noUidId},
+        },
+        'status': {'phase': 'Succeeded'},
+      },
+      {
+        'metadata': {
+          'name': 'stray-pod',
+          'uid': 'uid-stray',
+          'namespace': 'work',
+          'resourceVersion': '1',
+        },
+        'status': {'phase': 'Succeeded'},
+      },
+    ];
+    final preview = await freshService.cleanupTerminalPods(namespace: 'work');
+    expect(preview.candidates.map((c) => c.uid), ['uid-stray']);
+    expect(
+      preview.skipped.map((s) => s['uid']),
+      unorderedEquals(['uid-keep', 'uid-nouid']),
+    );
+  });
+
   test('P2: verifyCluster does not swallow runtimeUnavailable, and stale unbind/unregister works on deleted symlinked paths', () async {
     final root = await Directory.systemTemp.createTemp('gcm-p2-deleted-');
     addTearDown(() => root.delete(recursive: true));

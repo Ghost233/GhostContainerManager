@@ -450,12 +450,25 @@ Future<CallToolResult> _dispatchToolCall(
       );
     }
   }
-  final normalizedArgs = _normalizeWholeNumberDoublesMap(toolArgs);
+  final Map<String, dynamic> normalizedArgs;
+  try {
+    normalizedArgs = _normalizeWholeNumberDoublesMap(toolArgs);
+  } on _IntegerRangeException catch (error) {
+    return _catalogError(
+      GcmErrorCode.invalidArgument,
+      '工具 $tool 的整数参数超出 64 位有符号整数范围：${error.value}',
+    );
+  }
   return definition.callback(normalizedArgs, extra);
 }
 
 const double _minInt64AsDouble = -9223372036854775808.0;
 const double _maxInt64ExclusiveAsDouble = 9223372036854775808.0;
+
+class _IntegerRangeException implements Exception {
+  const _IntegerRangeException(this.value);
+  final double value;
+}
 
 Map<String, dynamic> _normalizeWholeNumberDoublesMap(
   Map<String, dynamic> map,
@@ -466,11 +479,11 @@ Map<String, dynamic> _normalizeWholeNumberDoublesMap(
 
 Object? _normalizeWholeNumberDoubles(Object? value) {
   if (value is double) {
-    if (value.isFinite &&
-        value == value.truncateToDouble() &&
-        value >= _minInt64AsDouble &&
-        value < _maxInt64ExclusiveAsDouble) {
-      return value.toInt();
+    if (value.isFinite && value == value.truncateToDouble()) {
+      if (value >= _minInt64AsDouble && value < _maxInt64ExclusiveAsDouble) {
+        return value.toInt();
+      }
+      throw _IntegerRangeException(value);
     }
     return value;
   }

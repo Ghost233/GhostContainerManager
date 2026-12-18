@@ -75,6 +75,7 @@ class _ReclamationPageState extends State<ReclamationPage>
     ResourceDomain.directories,
     ResourceDomain.containers,
     ResourceDomain.images,
+    ResourceDomain.system,
   };
 
   @override

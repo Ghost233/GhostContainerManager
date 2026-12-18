@@ -1,16 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ghost_container_manager/app/refresh_scope.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/features/containers/container_detail.dart';
 import 'package:ghost_container_manager/features/containers/containers_page.dart';
 import 'package:ghost_container_manager/features/system/readiness_controller.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
+import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/resource_events.dart';
 import 'package:ghost_container_manager/services/system_service.dart';
 import 'package:ghost_container_manager/ui/colors.dart';
 import 'package:ghost_container_manager/ui/components.dart';
@@ -1496,6 +1500,71 @@ void main() {
     await tester.pump();
     expect(find.text('已选 1 项'), findsOneWidget);
   });
+
+  testWidgets('收到 projects/containers 刷新事件时重新加载目录归属并裁剪批量选择', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final dockerId = 'a' * 64;
+    final alpha = snapshotPayload(id: 'alpha-run');
+    (alpha['configuration']! as Map<String, Object?>)['docker'] = {
+      'Id': dockerId,
+    };
+    final fake = FakeContainerBridge()
+      ..images = [imagePayload('docker.io/library/nginx:latest')]
+      ..containers = [alpha, snapshotPayload(id: 'beta-run')];
+    final readiness = ReadinessController(
+      systemService: SystemService(bridge: fake),
+      bridge: fake,
+    );
+    await readiness.refresh();
+    addTearDown(readiness.dispose);
+    final service = ContainerService(bridge: fake);
+    addTearDown(service.dispose);
+    final registry = _MutableOwnersRegistry();
+    final bus = ResourceRefreshBus();
+    addTearDown(bus.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AppRefreshScope(
+          bus: bus,
+          child: Scaffold(
+            body: ContainersPage(
+              service: service,
+              controller: readiness,
+              directoryRegistry: registry,
+              onOpenRuntime: () {},
+              managePolling: true,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('containers-toolbar-more')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('批量选择'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('全选可选'));
+    await tester.pump();
+    expect(find.text('已选 2 项'), findsOneWidget);
+
+    // Register alpha-run to a directory and emit projects refresh.
+    registry.owners = {dockerId: '/tmp/workspace'};
+    bus.bump(ResourceDomain.projects);
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 项'), findsOneWidget);
+  });
+}
+
+class _MutableOwnersRegistry extends DirectoryRegistry {
+  _MutableOwnersRegistry() : super(File('/nonexistent/gcm-test-registry.json'));
+  Map<String, String> owners = const {};
+
+  @override
+  Future<Map<String, String>> containerOwners() async => owners;
 }
 
 class _StreamLogBridge extends FakeContainerBridge {

@@ -170,11 +170,21 @@ class MountService {
       ? (bridge as CompleteOutputContainerBridge).cliRunForIdentity
       : (List<String> args) => bridge.cliRun(args);
 
-  static bool _isBlockingVolumeProtection(ResourceProtection protection) {
-    if (protection.builtin || protection.inUse || protection.incomplete) {
+  static bool _isBlockingVolumeProtection(
+    ResourceProtection protection, {
+    bool ignoreInUse = false,
+  }) {
+    if (protection.builtin || protection.incomplete) {
       return true;
     }
-    if (protection.reasons.any((reason) => reason != 'persistentData')) {
+    if (!ignoreInUse && protection.inUse) {
+      return true;
+    }
+    if (protection.reasons.any(
+      (reason) =>
+          reason != 'persistentData' &&
+          (!ignoreInUse || reason != 'containerReference'),
+    )) {
       return true;
     }
     return protection.retained && protection.reasons.isEmpty;
@@ -382,16 +392,23 @@ class MountService {
 
   /// Validates that pruning unused Docker volumes is allowed under built-in
   /// role labels and [readProtection].
+  ///
+  /// When [ignoreContainerIds] is non-empty (used by `system_prune` for
+  /// stopped containers about to be deleted in the same command), mounts
+  /// belonging solely to those containers do not count as keeping a volume
+  /// in use.
   Future<void> ensurePruneVolumesAllowed({
     bool all = false,
     List<String> filters = const <String>[],
     ReadResourceProtection? readProtection,
+    Set<String> ignoreContainerIds = const <String>{},
   }) async {
     await _preparePruneVolumes(
       bridge: _requireBridge(),
       all: all,
       filters: filters,
       readProtection: readProtection,
+      ignoreContainerIds: ignoreContainerIds,
     );
   }
 
@@ -400,6 +417,7 @@ class MountService {
     required bool all,
     required List<String> filters,
     required ReadResourceProtection? readProtection,
+    Set<String> ignoreContainerIds = const <String>{},
   }) async {
     final normalizedFilters = validateDockerFilters(filters);
     if (!all && normalizedFilters.any(_allFilterPattern.hasMatch)) {
@@ -450,14 +468,22 @@ class MountService {
         builtinCandidates.add(entry.key);
       }
     }
-    if (builtinCandidates.isNotEmpty) {
+    Set<String>? survivingUsedNames;
+    if (builtinCandidates.isNotEmpty ||
+        (reader != null && ignoreContainerIds.isNotEmpty)) {
       final mounts = await listMounts();
-      final usedNames = <String>{
+      survivingUsedNames = <String>{
         for (final mount in mounts)
-          if (mount.type == 'volume' && mount.usedBy.isNotEmpty) mount.name,
+          if (mount.type == 'volume' &&
+              mount.usedBy.any(
+                (usage) => !ignoreContainerIds.contains(usage.containerId),
+              ))
+            mount.name,
       };
+    }
+    if (builtinCandidates.isNotEmpty) {
       final unusedBuiltins = builtinCandidates
-          .where((name) => !usedNames.contains(name))
+          .where((name) => !survivingUsedNames!.contains(name))
           .toList(growable: false);
       if (unusedBuiltins.isNotEmpty) {
         throw GcmException(
@@ -472,12 +498,20 @@ class MountService {
       final blocked = <String>[];
       for (final entry in protections.entries) {
         final protection = entry.value;
-        if (protection.inUse || !_isBlockingVolumeProtection(protection)) {
-          continue;
-        }
         final row =
             inspectedByIdentity[entry.key.identity] ??
             inspected[entry.key.identity];
+        final volumeName = row?['Name'] as String? ?? entry.key.identity;
+        final stillUsed = ignoreContainerIds.isEmpty
+            ? protection.inUse
+            : survivingUsedNames!.contains(volumeName);
+        if (stillUsed ||
+            !_isBlockingVolumeProtection(
+              protection,
+              ignoreInUse: protection.inUse,
+            )) {
+          continue;
+        }
         if (!all && row != null && !_isAnonymousVolume(row)) {
           continue;
         }

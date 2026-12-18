@@ -139,6 +139,9 @@ class _ImagesPageState extends State<ImagesPage>
   Set<ResourceDomain> get refreshDomains => const {
     ResourceDomain.images,
     ResourceDomain.projects,
+    ResourceDomain.containers,
+    ResourceDomain.compose,
+    ResourceDomain.system,
   };
 
   @override
@@ -1385,7 +1388,7 @@ class _PullDialogState extends State<_PullDialog> {
     final pull = _pull;
     if (pull == null) return;
     pull.inBackground = true;
-    pull.removeListener(_onPullChanged);
+    if (!pull.isDisposed) pull.removeListener(_onPullChanged);
     Navigator.of(context).pop('background');
   }
 

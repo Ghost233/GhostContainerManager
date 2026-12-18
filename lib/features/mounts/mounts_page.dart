@@ -113,6 +113,8 @@ class _MountsPageState extends State<MountsPage>
     ResourceDomain.mounts,
     ResourceDomain.containers,
     ResourceDomain.compose,
+    ResourceDomain.projects,
+    ResourceDomain.system,
   };
 
   @override

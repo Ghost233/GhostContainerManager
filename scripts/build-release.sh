@@ -206,7 +206,7 @@ ${APP_NAME} ${VERSION}
   旧版将无法读取）：
     ~/Library/Application Support/com.ghost233.ghostcontainermanager/directory-registry.json
     ~/Library/Application Support/com.ghost233.ghostcontainermanager/image-deletion-audit.sqlite3
-- v1.1.9 遗留目录若显示「身份未核实」，可在「管理目录」点击
+- v1.1.9 遗留目录若显示「目录身份待核实」，可在「管理目录」点击
   「移除登记」后重新登记。
 
 首次打开

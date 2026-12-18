@@ -12,11 +12,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../app/placeholders.dart';
+import '../../app/refresh_scope.dart';
 import '../../services/compose_service.dart';
 import '../../services/container_models.dart';
 import '../../services/directory_registry.dart';
 import '../../services/container_service.dart';
 import '../../services/errors.dart';
+import '../../services/resource_events.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/desktop_layout.dart';
@@ -72,7 +74,8 @@ class ContainersPage extends StatefulWidget {
   State<ContainersPage> createState() => _ContainersPageState();
 }
 
-class _ContainersPageState extends State<ContainersPage> {
+class _ContainersPageState extends State<ContainersPage>
+    with AppRefreshSubscriber<ContainersPage> {
   List<ContainerSnapshotInfo> _snapshot = const [];
   bool _loading = true;
   Object? _error;
@@ -88,6 +91,7 @@ class _ContainersPageState extends State<ContainersPage> {
   int _detailRequest = 0;
   bool _rawView = false;
   Map<String, String> _owners = const {};
+  int _ownersGeneration = 0;
   late bool _ownersLoaded = widget.directoryRegistry == null;
   bool _ownershipError = false;
   bool _multiSelect = false;
@@ -105,6 +109,22 @@ class _ContainersPageState extends State<ContainersPage> {
   Map<String, ContainerActivity> _activities = const {};
 
   bool get _ready => widget.controller.readiness?.ready ?? false;
+
+  @override
+  Set<ResourceDomain> get refreshDomains => const {
+    ResourceDomain.containers,
+    ResourceDomain.projects,
+    ResourceDomain.directories,
+    ResourceDomain.system,
+  };
+
+  @override
+  void onAppRefresh(Set<ResourceDomain> domains) {
+    if (!_ready) return;
+    if (widget.directoryRegistry != null) {
+      unawaited(_loadOwners());
+    }
+  }
 
   @override
   void initState() {
@@ -134,6 +154,7 @@ class _ContainersPageState extends State<ContainersPage> {
       _handleSelectContainerRequest();
     }
     if (oldWidget.directoryRegistry != widget.directoryRegistry) {
+      _ownersGeneration++;
       _owners = const {};
       _ownershipError = false;
       _ownersLoaded = widget.directoryRegistry == null;
@@ -289,9 +310,10 @@ class _ContainersPageState extends State<ContainersPage> {
   Future<void> _loadOwners() async {
     final registry = widget.directoryRegistry;
     if (registry == null) return;
+    final generation = ++_ownersGeneration;
     try {
       final owners = await registry.containerOwners();
-      if (!mounted) return;
+      if (!mounted || generation != _ownersGeneration) return;
       setState(() {
         _owners = owners;
         _ownersLoaded = true;
@@ -299,7 +321,7 @@ class _ContainersPageState extends State<ContainersPage> {
         _pruneBatchSelection();
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || generation != _ownersGeneration) return;
       setState(() {
         _owners = const {};
         _ownersLoaded = true;
@@ -532,6 +554,7 @@ class _ContainersPageState extends State<ContainersPage> {
         .where(
           (row) =>
               _selectedBatchIds.contains(_identity(row)) &&
+              _isRowVisible(row) &&
               _isBatchEligible(row),
         )
         .toList(growable: false);
@@ -682,11 +705,15 @@ class _ContainersPageState extends State<ContainersPage> {
       _selectedIdentity = toggle && _selectedIdentity == identity
           ? null
           : identity;
+      _pruneBatchSelection();
     });
   }
 
   void _closeDetail() {
-    setState(() => _selectedIdentity = null);
+    setState(() {
+      _selectedIdentity = null;
+      _pruneBatchSelection();
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         (_searchVisible ? _searchFocus : _searchButtonFocus).requestFocus();

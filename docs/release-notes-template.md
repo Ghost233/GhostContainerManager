@@ -38,7 +38,7 @@
 
 - **全新安装**：下载 `GhostContainerManager-{{VERSION}}.dmg`，打开后将 `Ghost Container Manager.app` 拖入 `Applications`。
 - **从旧版升级**：若本机正在运行旧版 GCM（含常驻菜单栏），请先通过 `⌘Q` 或菜单栏退出旧版，再将新版拖入 `Applications` 覆盖原应用并打开（单实例锁会唤醒旧进程并退出新进程）。
-- **从 `v1.1.9` 或更早版本升级**：升级前建议先备份 `~/Library/Application Support/com.ghost233.ghostcontainermanager/directory-registry.json` 与 `image-deletion-audit.sqlite3`（新版本首次写入后旧版将无法读取）。`v1.1.9` 遗留目录若显示「身份未核实」，可在「管理目录」点击「移除登记」后重新登记。
+- **从 `v1.1.9` 或更早版本升级**：升级前建议先备份 `~/Library/Application Support/com.ghost233.ghostcontainermanager/directory-registry.json` 与 `image-deletion-audit.sqlite3`（新版本首次写入后旧版将无法读取）。`v1.1.9` 遗留目录若显示「目录身份待核实」，可在「管理目录」点击「移除登记」后重新登记。
 
 运行环境要求 macOS 26 或更新版本（Apple Silicon），以及已安装的 Docker 兼容端点。
 

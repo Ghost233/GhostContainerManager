@@ -711,6 +711,129 @@ void main() {
       );
     });
 
+    test('downProject blocks mounted anonymous volumes lacking project label and build-only/profiled keep images', () async {
+      final root = await Directory.systemTemp.createTemp('gcm-compose-ap12-');
+      addTearDown(() => root.delete(recursive: true));
+      final base = await root.resolveSymbolicLinks();
+      final composeFile = File('$base/compose.yaml')
+        ..writeAsStringSync('name: shop\nservices:\n  worker:\n    build: .\n');
+      final registry = DirectoryRegistry(File('$base/registry.json'));
+      final downBridge = _ComposeGuardBridge();
+      final containers = ContainerService(bridge: downBridge);
+      addTearDown(containers.dispose);
+      final images = ImageService(bridge: downBridge);
+      final staticVolRefs = <String, List<String>>{};
+      final projects = ProjectService(
+        cli: BridgeProjectCli(downBridge),
+        containerService: containers,
+        imageService: images,
+        directoryRegistry: registry,
+        resourceDirectory: '$base/resources',
+        readComposeVolumeReferences: (_, _, _, volume) async =>
+            staticVolRefs[volume] ?? const <String>[],
+      );
+      final svc = ComposeService(
+        bridge: downBridge,
+        containerService: containers,
+        directoryRegistry: registry,
+        projectService: projects,
+      );
+      final input = ComposeProjectInput(
+        files: [composeFile.path],
+        projectName: 'shop',
+      );
+      final anon = 'c' * 64;
+      downBridge.volumes[anon] = <String, Object?>{
+        'Name': anon,
+        'Driver': 'local',
+        'Scope': 'local',
+        'Mountpoint': '/var/lib/docker/volumes/$anon/_data',
+        'CreatedAt': '2026-12-01T00:00:00Z',
+        'Labels': const <String, String>{'com.docker.volume.anonymous': ''},
+        'Options': null,
+      };
+      staticVolRefs[anon] = const <String>['other/ref'];
+      final cRow = snapshotPayload(
+        id: 'shop-worker-1',
+        image: 'shop-worker:latest',
+        labels: const {'com.docker.compose.project': 'shop'},
+      );
+      (cRow['configuration']! as Map<String, Object?>)['mounts'] = <Object?>[
+        <String, Object?>{
+          'destination': '/var/lib/data',
+          'source': anon,
+          'type': <String, Object?>{'volume': <String, Object?>{}},
+        },
+      ];
+      downBridge.containers = [cRow];
+      await expectLater(
+        svc.downProject(input, removeVolumes: true),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+
+      // With zero containers running, build-only service image shop-worker:latest is still matched via --profile * config.
+      downBridge.containers = const [];
+      final keptId = 'sha256:${'e' * 64}';
+      downBridge.images = [
+        <String, Object?>{
+          'reference': 'shop-worker:latest',
+          'digest': keptId,
+          'repoDigests': <String>[],
+        },
+      ];
+      downBridge.imageInspectResponses['shop-worker:latest'] =
+          <String, Object?>{
+            ...downBridge.images.single,
+            'config': <String, Object?>{
+              'labels': const {'com.ghost233.project': 'shop'},
+            },
+          };
+      await projects.recordProjectResource(
+        project: 'shop',
+        kind: 'image',
+        reference: 'shop-worker:latest',
+        purpose: 'keep worker image',
+        keep: true,
+      );
+      downBridge.composeRunScript = <BridgeCommandResult>[
+        BridgeCommandResult(
+          exitCode: 0,
+          stdout: jsonEncode(<String, Object?>{
+            'name': 'shop',
+            'services': <String, Object?>{
+              'worker': <String, Object?>{
+                'build': <String, Object?>{'context': base},
+              },
+            },
+          }),
+          stderr: '',
+        ),
+      ];
+      await expectLater(
+        svc.downProject(input, removeImages: 'local'),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+      expect(
+        downBridge.calls.any(
+          (call) =>
+              call.startsWith('composeRun ') && call.contains('--profile *'),
+        ),
+        isTrue,
+      );
+    });
+
     test('static snapshot evicts failed cache entries and marks deleted compose files incomplete', () async {
       final root = await Directory.systemTemp.createTemp('gcm-compose-snap-');
       addTearDown(() => root.delete(recursive: true));

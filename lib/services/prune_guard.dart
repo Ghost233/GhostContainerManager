@@ -26,19 +26,12 @@ ReadResourceProtection buildFailClosedProtectionReader({
   required ContainerService Function() containerService,
   required ProjectService Function() projectService,
   KubernetesService? Function()? kubernetesService,
-}) => (kind) async {
-  if (await containerService().readEngineId() == null) {
-    throw const GcmException(
-      GcmErrorCode.runtimeUnavailable,
-      'Unable to verify Docker engine identity before checking resource protection.',
-      hint: 'Check Docker connection and retry.',
+}) =>
+    (kind) => projectService().readResourceProtection(
+      kind,
+      kubernetes: kubernetesService?.call(),
+      failClosed: true,
     );
-  }
-  return projectService().readResourceProtection(
-    kind,
-    kubernetes: kubernetesService?.call(),
-  );
-};
 
 /// Returns all full Docker container IDs registered to any management
 /// directory.
@@ -59,12 +52,15 @@ SystemPruneGuard buildSystemPruneGuard({
   ReadResourceProtection? readProtection,
   Future<Set<String>> Function()? readProtectedContainerIds,
 }) => ({required bool all, required bool volumes}) async {
-  await containerService().ensurePruneStoppedAllowed(
+  final prunedContainerIds = await containerService().ensurePruneStoppedAllowed(
     readProtectedContainerIds: readProtectedContainerIds,
   );
   final networks = networkService?.call();
   if (networks != null) {
-    await networks.ensurePruneNetworksAllowed(readProtection: readProtection);
+    await networks.ensurePruneNetworksAllowed(
+      readProtection: readProtection,
+      ignoreContainerIds: prunedContainerIds,
+    );
   } else if (readProtection != null) {
     throw const GcmException(
       GcmErrorCode.conflict,
@@ -89,6 +85,7 @@ SystemPruneGuard buildSystemPruneGuard({
       await mounts.ensurePruneVolumesAllowed(
         all: false,
         readProtection: readProtection,
+        ignoreContainerIds: prunedContainerIds,
       );
     } else if (readProtection != null) {
       throw const GcmException(

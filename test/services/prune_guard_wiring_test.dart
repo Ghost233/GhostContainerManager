@@ -9,6 +9,7 @@ import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/bridge/project_cli_adapter.dart';
 import 'package:ghost_container_manager/features/system/readiness_controller.dart';
 import 'package:ghost_container_manager/mcp/tools/catalog_tools.dart';
+import 'package:ghost_container_manager/mcp/tools/pagination.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
@@ -514,5 +515,167 @@ void main() {
     expect(controller.readiness?.level, ReadinessLevel.serviceNotRunning);
     expect(controller.statusData, isNull);
     expect(controller.lastError, isNull);
+  });
+
+  test('ReadinessController leaves readiness null on cold boot when exit-0 docker info is malformed JSON', () async {
+    final bridge = FakeContainerBridge()
+      ..statusResult = const BridgeCommandResult(
+        exitCode: 0,
+        stdout: 'not-json',
+        stderr: '',
+      );
+    final controller = ReadinessController(
+      systemService: SystemService(bridge: bridge),
+      bridge: bridge,
+    );
+    addTearDown(controller.dispose);
+    await controller.refresh();
+    expect(controller.readiness, isNull);
+    expect(controller.statusData, isNull);
+    expect(controller.lastError?.code, GcmErrorCode.internal);
+  });
+
+  test('system_prune blocks cross-resource cascade via unprotected stopped container', () async {
+    final bridge = _InventoryBridge();
+    final netId = '9' * 64;
+    bridge.addNetwork(
+      'protected-net',
+      id: netId,
+      labels: const <String, String>{'com.ghost233.resource.role': 'system'},
+    );
+    void attachNetwork(Map<String, Object?> row, String name, String id) {
+      row['networks'] = <Object?>[
+        <String, Object?>{'network': name, 'ipv4Address': '172.18.0.2/24'},
+      ];
+      final cfg = row['configuration']! as Map<String, Object?>;
+      cfg['docker'] = <String, Object?>{
+        'NetworkSettings': <String, Object?>{
+          'Networks': <String, Object?>{
+            name: <String, Object?>{'NetworkID': id},
+          },
+        },
+      };
+    }
+
+    final stopped = snapshotPayload(id: 'ephemeral-stopped', status: 'stopped');
+    attachNetwork(stopped, 'protected-net', netId);
+    bridge.containers = <Map<String, Object?>>[stopped];
+
+    final containers = ContainerService(bridge: bridge);
+    addTearDown(containers.dispose);
+    final images = ImageService(bridge: bridge);
+    final mounts = MountService(containerService: containers, bridge: bridge);
+    final networks = NetworkService(
+      bridge: bridge,
+      containerService: containers,
+    );
+    final guard = buildSystemPruneGuard(
+      containerService: () => containers,
+      imageService: () => images,
+      mountService: () => mounts,
+      networkService: () => networks,
+      readProtection: (kind) async => kind == 'network'
+          ? <ResourceKey, ResourceProtection>{
+              (kind: 'network', identity: netId): const ResourceProtection(
+                builtin: true,
+                inUse: true,
+                reasons: <String>{'builtin', 'containerReference'},
+              ),
+            }
+          : const {},
+      readProtectedContainerIds: () async => const <String>{},
+    );
+
+    // Only the about-to-be-pruned stopped container references protected-net -> must block.
+    await expectLater(
+      guard(all: false, volumes: false),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+
+    // Adding a surviving running container keeps protected-net in use -> allowed.
+    final running = snapshotPayload(id: 'keeper-running', status: 'running');
+    attachNetwork(running, 'protected-net', netId);
+    bridge.containers = <Map<String, Object?>>[stopped, running];
+    await guard(all: false, volumes: false);
+
+    // Protected anonymous volume mounted only by the stopped container -> blocked when volumes: true.
+    final anonVol = '8' * 64;
+    bridge.addVolume(
+      anonVol,
+      labels: const <String, String>{'com.docker.volume.anonymous': ''},
+    );
+    (stopped['configuration']! as Map<String, Object?>)['mounts'] = <Object?>[
+      <String, Object?>{
+        'destination': '/data',
+        'source': anonVol,
+        'type': <String, Object?>{'volume': <String, Object?>{}},
+      },
+    ];
+    final volGuard = buildSystemPruneGuard(
+      containerService: () => containers,
+      imageService: () => images,
+      mountService: () => mounts,
+      networkService: () => networks,
+      readProtection: (kind) async => kind == 'volume'
+          ? <ResourceKey, ResourceProtection>{
+              (kind: 'volume', identity: anonVol): const ResourceProtection(
+                inUse: true,
+                retained: true,
+                reasons: <String>{'containerReference', 'longTermRetention'},
+              ),
+            }
+          : const {},
+      readProtectedContainerIds: () async => const <String>{},
+    );
+    await expectLater(
+      volGuard(all: false, volumes: true),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+
+    // Unprotected custom network used only by the stopped container -> allowed.
+    final plainNetId = '7' * 64;
+    bridge.rawNetworks.clear();
+    bridge.addNetwork('plain-net', id: plainNetId);
+    final plainStopped = snapshotPayload(id: 'tmp-stopped', status: 'stopped');
+    attachNetwork(plainStopped, 'plain-net', plainNetId);
+    bridge.containers = <Map<String, Object?>>[plainStopped];
+    final plainGuard = buildSystemPruneGuard(
+      containerService: () => containers,
+      imageService: () => images,
+      mountService: () => mounts,
+      networkService: () => networks,
+      readProtection: (kind) async => kind == 'network'
+          ? <ResourceKey, ResourceProtection>{
+              (kind: 'network', identity: plainNetId): const ResourceProtection(
+                inUse: true,
+                incomplete: true,
+                reasons: <String>{'containerReference', 'ownershipUnverified'},
+              ),
+            }
+          : const {},
+      readProtectedContainerIds: () async => const <String>{},
+    );
+    await plainGuard(all: false, volumes: false);
+  });
+
+  test('listPageArguments saturates out-of-int64 whole-number doubles instead of resetting to 0', () {
+    final page = listPageArguments(<String, Object?>{
+      'limit': 1e20,
+      'offset': 9223372036854775808.0,
+    });
+    expect(page.limit, listMaxLimit);
+    expect(page.offset, 0x7fffffffffffffff);
   });
 }

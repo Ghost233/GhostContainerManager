@@ -45,7 +45,7 @@ Ghost Container Manager（GCM）内嵌 MCP server，与桌面 UI 共用同一服
 ### HTTP 安全边界与限额
 
 - **`Origin` 校验**：默认 `allowedOrigins` 为空集合。携带**任意** `Origin` 头的 HTTP 请求都会被直接拒绝并返回 `403`（`Forbidden: origin not allowed`），不做任意回环 `Origin` 反射；未在白名单内的请求响应会剥离 `access-control-*` 头。
-- **`Host` 校验（DNS 重绑定防护）**：仅允许 `127.0.0.1`、`localhost`、`::1`（含 `[::1]`）或当前绑定的 `host`（可带端口）；缺失或其他 `Host` 返回 `403`。
+- **`Host` 校验（DNS 重绑定防护）**：仅允许 `127.0.0.1`、`localhost`、`[::1]` 或当前绑定的 `host`（可带端口）；缺失、未加方括号的 `::1` 或其他 `Host` 返回 `403`（注：受 `dart:io` `HttpServer` 解析实现限制，重复 `Host` 头按最后一个生效）。
 - **请求体与会话限额**：`POST`/`PUT` 请求体默认上限 4 MiB（超限返回 `413`）；请求体读取超时默认 30 秒（超时返回 `408`）；并发 HTTP 会话默认上限 64（超出按 LRU 淘汰），空闲 TTL 默认 30 分钟。
 - **Secret 脱敏**：`kubernetes_resource_get` 读取 `Secret` 时，默认将 `data` 与 `stringData` 脱敏为 `[REDACTED]`，并移除 `kubectl.kubernetes.io/last-applied-configuration` 注解；`includeSecretData: true` 必须经 `gcm_call` 调用（`gcm_query` 会返回 `INVALID_ARGUMENT` 拒绝），且禁止用于系统命名空间（`kube-system`、`kube-public`、`kube-node-lease`）。
 - **错误与结构化输出**：协议错误留在 JSON-RPC；业务失败返回 `isError: true`，同时在 `content`（JSON 文本）和 `structuredContent` 中给出结构化错误（`code`、`message`、`hint`、`source`）。

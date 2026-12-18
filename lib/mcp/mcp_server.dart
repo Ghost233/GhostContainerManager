@@ -167,6 +167,7 @@ class GcmMcpServer {
   StreamableMcpServer? _backendTransport;
   String? _internalAuthToken;
   bool _starting = false;
+  Future<void>? _startFuture;
   int _lifecycleEpoch = 0;
   ToolCallbackRegistry? _cachedAuditedRegistry;
   final LinkedHashMap<String, Timer> _sessionTimers =
@@ -345,12 +346,24 @@ class GcmMcpServer {
 
   /// Starts the Streamable HTTP transport on [host]:[port] behind a security
   /// and session-management HTTP front-end.
-  Future<void> start() async {
+  Future<void> start() {
     if (_starting || _frontendServer != null || _backendTransport != null) {
-      throw StateError('MCP server already started');
+      return Future<void>.error(StateError('MCP server already started'));
     }
     _starting = true;
     final epoch = ++_lifecycleEpoch;
+    late final Future<void> tracked;
+    tracked = _startInternal(epoch).whenComplete(() {
+      if (identical(_startFuture, tracked)) {
+        _startFuture = null;
+      }
+      _starting = false;
+    });
+    _startFuture = tracked;
+    return tracked;
+  }
+
+  Future<void> _startInternal(int epoch) async {
     final token = _generateInternalAuthToken();
     StreamableMcpServer? backend;
     HttpServer? frontend;
@@ -365,7 +378,31 @@ class GcmMcpServer {
         allowedOrigins: _backendNoOriginAllowlist,
         authenticator: (request) => _hasValidInternalAuth(request, token),
       );
-      await backend.start();
+      final backendStart = Completer<void>();
+      runZonedGuarded(
+        () {
+          backend!.start().then(
+            (_) {
+              if (!backendStart.isCompleted) backendStart.complete();
+            },
+            onError: (Object error, StackTrace stack) {
+              if (!backendStart.isCompleted) {
+                backendStart.completeError(error, stack);
+              }
+            },
+          );
+        },
+        (Object error, StackTrace stack) {
+          if (!backendStart.isCompleted) {
+            backendStart.completeError(error, stack);
+          }
+          // Trap post-start unhandled async errors inside mcp_dart's internal
+          // HttpServer.listen (e.g. duplicate Origin /
+          // Access-Control-Request-Headers on direct loopback hits before
+          // authenticator runs) so they cannot crash the root zone.
+        },
+      );
+      await backendStart.future;
       if (_lifecycleEpoch != epoch) {
         throw StateError('MCP server stopped while starting');
       }
@@ -379,16 +416,24 @@ class GcmMcpServer {
       _proxyClient = HttpClient()..findProxy = (_) => 'DIRECT';
       frontend.listen(_handleHttpRequest, onError: (Object _, StackTrace _) {});
     } catch (_) {
-      await frontend?.close(force: true);
-      await backend?.stop();
+      try {
+        await frontend?.close(force: true);
+      } on Object catch (_) {}
+      try {
+        await backend?.stop();
+      } on Object catch (_) {}
       rethrow;
-    } finally {
-      _starting = false;
     }
   }
 
   Future<void> stop() async {
     _lifecycleEpoch++;
+    final pendingStart = _startFuture;
+    if (pendingStart != null) {
+      try {
+        await pendingStart;
+      } on Object catch (_) {}
+    }
     _internalAuthToken = null;
     for (final timer in _sessionTimers.values) {
       timer.cancel();
@@ -397,15 +442,21 @@ class GcmMcpServer {
 
     final frontend = _frontendServer;
     _frontendServer = null;
-    await frontend?.close(force: true);
+    try {
+      await frontend?.close(force: true);
+    } on Object catch (_) {}
 
     final client = _proxyClient;
     _proxyClient = null;
-    client?.close(force: true);
+    try {
+      client?.close(force: true);
+    } on Object catch (_) {}
 
     final backend = _backendTransport;
     _backendTransport = null;
-    await backend?.stop();
+    try {
+      await backend?.stop();
+    } on Object catch (_) {}
   }
 
   Future<void> _handleHttpRequest(HttpRequest request) async {
@@ -428,6 +479,9 @@ class GcmMcpServer {
       final String? origin;
       final String? incomingSessionId;
       try {
+        // Note: dart:io HttpServer uses last-Host-wins while parsing (so
+        // request.headers['host'] has length 1 even when multiple Host lines
+        // are sent); duplicate Origin and Mcp-Session-Id are rejected below.
         hostHeader = _singleHeaderValue(
           request.headers,
           HttpHeaders.hostHeader,
@@ -522,6 +576,18 @@ class GcmMcpServer {
         }
       }
 
+      final requestHopByHop = _connectionHeaderTokens(request.headers);
+      if (requestHopByHop.contains('mcp-session-id') ||
+          requestHopByHop.contains('mcp-protocol-version')) {
+        headersCommitted = true;
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.badRequest,
+          'Bad Request: Connection header must not strip MCP headers',
+        );
+        return;
+      }
+
       if (incomingSessionId != null &&
           _sessionTimers.containsKey(incomingSessionId)) {
         _touchSession(incomingSessionId);
@@ -531,24 +597,25 @@ class GcmMcpServer {
         backend.boundPort,
         query: request.uri.hasQuery ? request.uri.query : null,
       );
-      final requestHopByHop = _connectionHeaderTokens(request.headers);
       HttpClientRequest? backendReq;
+      StreamIterator<List<int>>? backendIter;
       var proxyCompleted = false;
       var clientDisconnected = false;
+      void handleClientDisconnect() {
+        if (!proxyCompleted) {
+          clientDisconnected = true;
+          backendReq?.abort();
+          final iter = backendIter;
+          if (iter != null) {
+            unawaited(iter.cancel().catchError((Object _, StackTrace _) {}));
+          }
+        }
+      }
+
       unawaited(
         request.response.done.then(
-          (_) {
-            if (!proxyCompleted) {
-              clientDisconnected = true;
-              backendReq?.abort();
-            }
-          },
-          onError: (Object _, StackTrace _) {
-            if (!proxyCompleted) {
-              clientDisconnected = true;
-              backendReq?.abort();
-            }
-          },
+          (_) => handleClientDisconnect(),
+          onError: (Object _, StackTrace _) => handleClientDisconnect(),
         ),
       );
       try {
@@ -581,7 +648,12 @@ class GcmMcpServer {
 
         final backendRes = await backendReq.close();
         if (clientDisconnected) {
-          backendReq.abort();
+          unawaited(
+            backendRes
+                .listen((_) {}, onError: (Object _, StackTrace _) {})
+                .cancel()
+                .catchError((Object _, StackTrace _) {}),
+          );
           return;
         }
         final responseSessionId = _singleHeaderValueOrFirst(
@@ -590,7 +662,9 @@ class GcmMcpServer {
         );
         if (responseSessionId != null &&
             request.method == 'POST' &&
-            incomingSessionId == null) {
+            backendRes.statusCode < 400 &&
+            (incomingSessionId == null ||
+                !_sessionTimers.containsKey(responseSessionId))) {
           _registerSession(responseSessionId);
         } else if (request.method == 'DELETE' &&
             incomingSessionId != null &&
@@ -634,16 +708,25 @@ class GcmMcpServer {
           request.response.bufferOutput = false;
         }
 
-        await for (final chunk in backendRes) {
+        final iter = StreamIterator<List<int>>(backendRes);
+        backendIter = iter;
+        try {
           if (clientDisconnected) {
-            backendReq.abort();
             return;
           }
-          headersCommitted = true;
-          request.response.add(chunk);
-          if (isSse) {
-            await request.response.flush();
+          while (await iter.moveNext()) {
+            if (clientDisconnected) {
+              return;
+            }
+            headersCommitted = true;
+            request.response.add(iter.current);
+            if (isSse) {
+              await request.response.flush();
+            }
           }
+        } finally {
+          backendIter = null;
+          unawaited(iter.cancel().catchError((Object _, StackTrace _) {}));
         }
         proxyCompleted = true;
         headersCommitted = true;

@@ -624,7 +624,7 @@ class _McpSection extends StatelessWidget {
                       if (mcp.enabled && !mcp.running && !mcp.busy) ...[
                         const SizedBox(width: 8),
                         OutlinedButton(
-                          onPressed: () => unawaited(mcp.setEnabled(true)),
+                          onPressed: () => unawaited(mcp.sync()),
                           child: const Text('重试启动'),
                         ),
                       ],

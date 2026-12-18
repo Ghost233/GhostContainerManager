@@ -5,10 +5,20 @@ extension ResourceProtectionInventory on ProjectCleanup {
   Future<Map<ResourceKey, ResourceProtection>> readResourceProtection(
     DirectoryRegistry registry,
     String kind,
-    KubernetesService? kubernetes,
-  ) async {
+    KubernetesService? kubernetes, {
+    bool failClosed = false,
+  }) async {
     final engine = await _containers.readEngineId();
-    if (engine == null) return {};
+    if (engine == null) {
+      if (failClosed) {
+        throw const GcmException(
+          GcmErrorCode.runtimeUnavailable,
+          'Unable to verify Docker engine identity before checking resource protection.',
+          hint: 'Check Docker connection and retry.',
+        );
+      }
+      return {};
+    }
     final paths = await registry.registeredDirectories();
     final registered = <String, List<String>>{};
     final retained = <String>{};

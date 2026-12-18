@@ -118,6 +118,8 @@ class _NetworksPageState extends State<NetworksPage>
     ResourceDomain.networks,
     ResourceDomain.containers,
     ResourceDomain.compose,
+    ResourceDomain.projects,
+    ResourceDomain.system,
   };
 
   @override

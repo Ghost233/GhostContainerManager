@@ -208,9 +208,10 @@ extension _ComposeRollout on ComposeService {
       );
     }
 
-    final staging = await Directory.systemTemp.createTemp(
+    final rawStaging = await Directory.systemTemp.createTemp(
       'gcm-compose-rollout-',
     );
+    final staging = Directory(await rawStaging.resolveSymbolicLinks());
     try {
       final next = File('${staging.path}/next.json');
       final rollback = File('${staging.path}/rollback.json');

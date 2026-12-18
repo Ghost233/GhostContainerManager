@@ -152,6 +152,7 @@ class _AppShellState extends State<AppShell> {
   StreamSubscription<Set<ResourceDomain>>? _resourceEventsSubscription;
   bool _listeningRefreshSignal = false;
   bool _containerRefreshInFlight = false;
+  bool _containerRefreshPending = false;
   DateTime? _lastPollErrorRefresh;
   final ValueNotifier<String?> _selectContainerId = ValueNotifier<String?>(
     null,
@@ -238,9 +239,11 @@ class _AppShellState extends State<AppShell> {
   }
 
   void _refreshContainersIfReady() {
-    if (!mounted ||
-        _containerRefreshInFlight ||
-        widget.readiness.readiness?.level != ReadinessLevel.ready) {
+    if (!mounted || widget.readiness.readiness?.level != ReadinessLevel.ready) {
+      return;
+    }
+    if (_containerRefreshInFlight) {
+      _containerRefreshPending = true;
       return;
     }
     _containerRefreshInFlight = true;
@@ -254,6 +257,15 @@ class _AppShellState extends State<AppShell> {
       _handlePollingError(error);
     } finally {
       _containerRefreshInFlight = false;
+      if (_containerRefreshPending &&
+          mounted &&
+          widget.readiness.readiness?.level == ReadinessLevel.ready) {
+        _containerRefreshPending = false;
+        _containerRefreshInFlight = true;
+        unawaited(_runContainerRefresh());
+      } else {
+        _containerRefreshPending = false;
+      }
     }
   }
 

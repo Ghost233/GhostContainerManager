@@ -780,4 +780,80 @@ void main() {
     await input.close();
     await runFuture.timeout(const Duration(seconds: 2));
   });
+
+  test('does not retry after HTTP 200 SSE mid-stream reset', () async {
+    var toolCalls = 0;
+    var initCalls = 0;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    unawaited(
+      server.forEach((req) async {
+        if (req.method == 'DELETE') {
+          req.response.statusCode = HttpStatus.ok;
+          await req.response.close();
+          return;
+        }
+        final rawBody = await utf8.decoder.bind(req).join();
+        if (rawBody.trim().isEmpty) {
+          req.response.statusCode = HttpStatus.badRequest;
+          await req.response.close();
+          return;
+        }
+        final body = jsonDecode(rawBody) as Map;
+        final method = body['method'] as String?;
+        if (method == 'initialize') {
+          initCalls++;
+          req.response.headers.set('mcp-session-id', 's-$initCalls');
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'id': body['id'],
+              'result': {'protocolVersion': '2025-06-18'},
+            }),
+          );
+          await req.response.close();
+          return;
+        }
+        if (method == 'notifications/initialized') {
+          req.response.statusCode = HttpStatus.accepted;
+          await req.response.close();
+          return;
+        }
+        toolCalls++;
+        final socket = await req.response.detachSocket(writeHeaders: false);
+        final event =
+            'data: ${jsonEncode({'jsonrpc': '2.0', 'method': 'notifications/progress'})}\n\n';
+        socket.write(
+          'HTTP/1.1 200 OK\r\n'
+          'Content-Type: text/event-stream; charset=utf-8\r\n'
+          'Transfer-Encoding: chunked\r\n'
+          '\r\n'
+          '${event.length.toRadixString(16)}\r\n'
+          '$event\r\n',
+        );
+        await socket.flush();
+        socket.destroy();
+      }),
+    );
+
+    final proxy = McpStdioProxy(port: server.port);
+    addTearDown(proxy.close);
+    await proxy.forward(
+      jsonEncode({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'}),
+    );
+    await proxy.forward(
+      jsonEncode({'jsonrpc': '2.0', 'method': 'notifications/initialized'}),
+    );
+    await proxy.forward(
+      jsonEncode({
+        'jsonrpc': '2.0',
+        'id': 2,
+        'method': 'tools/call',
+        'params': {'name': 'gcm_call', 'arguments': <String, Object?>{}},
+      }),
+    );
+    expect(initCalls, 1);
+    expect(toolCalls, 1);
+  });
 }

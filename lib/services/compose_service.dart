@@ -1845,6 +1845,7 @@ class ComposeService {
       final protections = await projects.readResourceProtection(
         'volume',
         kubernetes: kubernetes,
+        failClosed: true,
       );
       final blocking = protections.entries
           .where((entry) => _isBlockingDownVolume(entry.value))
@@ -1852,7 +1853,41 @@ class ComposeService {
       if (blocking.isNotEmpty) {
         final byId = <String, Map<String, dynamic>>{};
         final byName = <String, Map<String, dynamic>>{};
+        final mountedVolumeNames = <String>{};
         if (targetProject != null) {
+          final projectContainers = await _containerService
+              .readRuntimeContainers(
+                labels: <String>['$projectLabel=$targetProject'],
+              );
+          for (final container in projectContainers) {
+            if (container.labels[projectLabel] != targetProject) continue;
+            final rawMounts = container.rawConfiguration['mounts'];
+            if (rawMounts is List) {
+              for (final entry in rawMounts) {
+                if (entry is! Map) continue;
+                final type = entry['type'];
+                final source = entry['source'];
+                if (type is Map &&
+                    type.containsKey('volume') &&
+                    source is String &&
+                    source.isNotEmpty) {
+                  mountedVolumeNames.add(source);
+                }
+              }
+            }
+            final dockerRaw = container.rawConfiguration['docker'];
+            final dockerMounts = dockerRaw is Map ? dockerRaw['Mounts'] : null;
+            if (dockerMounts is List) {
+              for (final entry in dockerMounts) {
+                if (entry is! Map) continue;
+                if (entry['Type'] == 'volume' &&
+                    entry['Name'] is String &&
+                    (entry['Name']! as String).isNotEmpty) {
+                  mountedVolumeNames.add(entry['Name']! as String);
+                }
+              }
+            }
+          }
           final names = await _volumeNames();
           if (names != null) {
             for (final name in names) {
@@ -1880,8 +1915,14 @@ class ComposeService {
             continue;
           }
           final row = byId[identity] ?? byName[identity];
+          final volumeName = row?['Name'] as String?;
+          final mountedByProject =
+              mountedVolumeNames.contains(identity) ||
+              (volumeName != null && mountedVolumeNames.contains(volumeName));
           final labels = row?['Labels'];
-          if (labels is Map && labels[projectLabel] != targetProject) {
+          if (!mountedByProject &&
+              labels is Map &&
+              labels[projectLabel] != targetProject) {
             continue;
           }
           inScope.add(identity);
@@ -1899,6 +1940,7 @@ class ComposeService {
       final protections = await projects.readResourceProtection(
         'image',
         kubernetes: kubernetes,
+        failClosed: true,
       );
       final blocking = protections.entries
           .where((entry) => _isBlockingDownImage(entry.value))
@@ -1921,25 +1963,59 @@ class ComposeService {
             scopeVerified = true;
           }
         }
-        if (input.files.isNotEmpty && await File(input.files.first).exists()) {
-          try {
-            final config = await _readConfig(input, nameOnly: true);
-            final services = config['services'];
-            if (services is Map) {
-              for (final spec in services.values) {
-                if (spec is Map && spec['image'] is String) {
-                  final ref = spec['image'] as String;
-                  if (isFullImageId(ref)) targetIds.add(ref);
-                  targetRefs.add(_normalizedReference(ref));
+        if (input.files.isNotEmpty) {
+          var allFilesExist = true;
+          for (final file in input.files) {
+            if (!await File(file).exists()) {
+              allFilesExist = false;
+              break;
+            }
+          }
+          if (!allFilesExist) {
+            scopeVerified = false;
+          } else {
+            try {
+              final configInput = ComposeProjectInput(
+                files: input.files,
+                envFiles: input.envFiles,
+                profiles: const <String>['*'],
+                projectName: input.projectName,
+              );
+              final config = await _readConfig(configInput, nameOnly: true);
+              final rawName = config['name'];
+              final resolvedProject = rawName is String && rawName.isNotEmpty
+                  ? rawName
+                  : targetProject;
+              final services = config['services'];
+              if (services is Map) {
+                var allResolved = true;
+                for (final entry in services.entries) {
+                  final spec = entry.value;
+                  if (spec is Map &&
+                      spec['image'] is String &&
+                      (spec['image']! as String).trim().isNotEmpty) {
+                    final ref = spec['image']! as String;
+                    if (isFullImageId(ref)) targetIds.add(ref);
+                    targetRefs.add(_normalizedReference(ref));
+                  } else if (resolvedProject != null &&
+                      resolvedProject.isNotEmpty) {
+                    targetRefs.add(
+                      _normalizedReference(
+                        '$resolvedProject-${entry.key}:latest',
+                      ),
+                    );
+                  } else {
+                    allResolved = false;
+                  }
                 }
+                scopeVerified = allResolved;
+              } else {
+                scopeVerified = false;
               }
-              scopeVerified = true;
-            } else {
+            } on Object {
+              // Unreadable config fails closed when checking image removal scope.
               scopeVerified = false;
             }
-          } on Object {
-            // Unreadable config fails closed when checking image removal scope.
-            scopeVerified = false;
           }
         }
         final aliasesById = <String, Set<String>>{};

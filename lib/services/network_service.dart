@@ -301,11 +301,21 @@ class NetworkService {
     );
   }
 
-  static bool _isBlockingNetworkProtection(ResourceProtection protection) {
-    if (protection.builtin || protection.inUse || protection.retained) {
+  static bool _isBlockingNetworkProtection(
+    ResourceProtection protection, {
+    bool ignoreInUse = false,
+  }) {
+    if (protection.builtin || protection.retained) {
       return true;
     }
-    if (protection.reasons.any((reason) => reason != 'ownershipUnverified')) {
+    if (!ignoreInUse && protection.inUse) {
+      return true;
+    }
+    if (protection.reasons.any(
+      (reason) =>
+          reason != 'ownershipUnverified' &&
+          (!ignoreInUse || reason != 'containerReference'),
+    )) {
       return true;
     }
     return protection.incomplete && protection.reasons.isEmpty;
@@ -475,8 +485,14 @@ class NetworkService {
 
   /// Validates that pruning unused user-defined networks will not remove any
   /// built-in-role or protected/retained network.
+  ///
+  /// When [ignoreContainerIds] is non-empty (used by `system_prune` for
+  /// stopped containers about to be deleted in the same command), attachments
+  /// belonging solely to those containers do not count as keeping a network
+  /// in use.
   Future<void> ensurePruneNetworksAllowed({
     ReadResourceProtection? readProtection,
+    Set<String> ignoreContainerIds = const <String>{},
   }) async {
     final rawList = await _bridge.networkList();
     _ensureMutationOk(rawList, 'network list');
@@ -495,18 +511,32 @@ class NetworkService {
               network.labels[builtinRoleLabel]?.isNotEmpty == true,
         )
         .toList(growable: false);
-    if (roleProtected.isNotEmpty) {
-      final containers = await _containerService.listContainers(
+    final reader = readProtection ?? _readProtection;
+    List<ContainerSnapshotInfo>? survivingContainers;
+    if (roleProtected.isNotEmpty ||
+        (reader != null && ignoreContainerIds.isNotEmpty)) {
+      final allContainers = await _containerService.listContainers(
         const ContainerQuery(),
       );
+      survivingContainers = ignoreContainerIds.isEmpty
+          ? allContainers
+          : allContainers
+                .where(
+                  (container) =>
+                      !ignoreContainerIds.contains(container.id) &&
+                      (container.dockerId == null ||
+                          !ignoreContainerIds.contains(container.dockerId)),
+                )
+                .toList(growable: false);
+    }
+    bool isUsedBySurviving(NetworkInfo network) => survivingContainers!.any(
+      (container) => container.networks.any(
+        (attachment) => _matchesNetwork(container, attachment, network),
+      ),
+    );
+    if (roleProtected.isNotEmpty) {
       final unusedProtected = roleProtected
-          .where(
-            (network) => !containers.any(
-              (container) => container.networks.any(
-                (attachment) => _matchesNetwork(container, attachment, network),
-              ),
-            ),
-          )
+          .where((network) => !isUsedBySurviving(network))
           .toList(growable: false);
       if (unusedProtected.isNotEmpty) {
         throw GcmException(
@@ -516,7 +546,6 @@ class NetworkService {
         );
       }
     }
-    final reader = readProtection ?? _readProtection;
     if (reader != null) {
       final protections = await reader('network');
       final blocked = <String>[];
@@ -528,7 +557,14 @@ class NetworkService {
           continue;
         }
         final protection = entry.value;
-        if (!protection.inUse && _isBlockingNetworkProtection(protection)) {
+        final stillUsed = ignoreContainerIds.isEmpty
+            ? protection.inUse
+            : (network != null && isUsedBySurviving(network));
+        if (!stillUsed &&
+            _isBlockingNetworkProtection(
+              protection,
+              ignoreInUse: protection.inUse,
+            )) {
           blocked.add(identity);
         }
       }

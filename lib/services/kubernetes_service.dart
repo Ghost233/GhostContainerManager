@@ -1562,7 +1562,10 @@ class KubernetesService {
         final workspace = ns.ownership.workspacePath;
         final runs = workspace == null
             ? const <KubernetesTestRun>[]
-            : await directoryRegistry?.kubernetesTestRuns(workspace) ??
+            : await directoryRegistry?.kubernetesTestRuns(
+                    workspace,
+                    includeHistory: true,
+                  ) ??
                   const [];
         final namespaceRuns = runs.where(
           (run) =>
@@ -1586,6 +1589,12 @@ class KubernetesService {
               ?run.finalPodUid,
             ],
         };
+        final protectedRunIds = <String>{
+          for (final run in namespaceRuns)
+            if ((run.keep || run.isActive || run.id == latestCompletedId) &&
+                (run.podUids == null || run.podUids!.isEmpty))
+              run.id,
+        };
         final pods = await _list(session, '/api/v1/namespaces/$namespace/pods');
         final candidates = <KubernetesResource>[];
         final candidateMeta = <String, ({String name, String rv})>{};
@@ -1604,7 +1613,12 @@ class KubernetesService {
             skipped.add({'uid': uid, 'name': name, 'reason': 'terminating'});
             continue;
           }
-          if (protectedPodUids.contains(uid)) {
+          final labels = metadata['labels'];
+          final runLabel = labels is Map
+              ? _optionalText(labels[KubernetesTestRun.label])
+              : null;
+          if (protectedPodUids.contains(uid) ||
+              (runLabel != null && protectedRunIds.contains(runLabel))) {
             skipped.add({
               'uid': uid,
               'name': name,

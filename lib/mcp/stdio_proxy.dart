@@ -415,6 +415,8 @@ class McpStdioProxy {
     required bool suppressErrorEmit,
   }) async {
     final requestId = _extractRequestId(line);
+    final mutating = _isPotentiallyMutatingToolCall(line);
+    var responseStarted = false;
     HttpClientRequest? request;
     void maybeEmitError(String message) {
       if (emit == null || requestId == null || _aborting || _closed) return;
@@ -475,6 +477,7 @@ class McpStdioProxy {
         return const _SendOutcome.failed();
       }
 
+      responseStarted = true;
       final contentType = response.headers.contentType?.mimeType ?? '';
       if (contentType == 'text/event-stream') {
         await _consumeSse(
@@ -500,7 +503,10 @@ class McpStdioProxy {
       final message =
           '无法连接到 GCM MCP 服务 ($_endpoint)：${error.message}。'
           '请确认 Ghost Container Manager 已启动。';
-      final recoverable = _isConnectionRefusedOrReset(error);
+      final recoverable =
+          !responseStarted &&
+          (_isConnectionRefused(error) ||
+              (!mutating && _isConnectionResetOrPipe(error)));
       if (suppressErrorEmit && recoverable) {
         return _SendOutcome.recoverableFailure(message);
       }
@@ -508,7 +514,7 @@ class McpStdioProxy {
       return const _SendOutcome.failed();
     } on HttpException catch (error) {
       final message = 'MCP HTTP 连接中断 ($_endpoint)：${error.message}';
-      final recoverable = _isStaleKeepAliveFailure(error);
+      final recoverable = !responseStarted && _isStaleKeepAliveFailure(error);
       if (suppressErrorEmit && recoverable) {
         return _SendOutcome.recoverableFailure(message);
       }
@@ -614,24 +620,47 @@ class McpStdioProxy {
     }
   }
 
+  static bool _isPotentiallyMutatingToolCall(String line) {
+    try {
+      final decoded = jsonDecode(line);
+      if (decoded is! Map) return true;
+      if (decoded['method'] != 'tools/call') return false;
+      final params = decoded['params'];
+      if (params is! Map) return true;
+      final name = params['name'];
+      return name != 'gcm_help' && name != 'gcm_query';
+    } on Object {
+      return true;
+    }
+  }
+
   static bool _isRecoverableHttpFailure(int statusCode, String body) {
     if (statusCode == HttpStatus.notFound) return true;
     if (statusCode == HttpStatus.badRequest) {
-      return body.toLowerCase().contains('session');
+      final lower = body.toLowerCase();
+      return lower.contains('session id') ||
+          lower.contains('no valid session') ||
+          lower.contains('missing session') ||
+          lower.contains('mcp-session-id');
     }
     return false;
   }
 
-  static bool _isConnectionRefusedOrReset(SocketException error) {
+  static bool _isConnectionRefused(SocketException error) {
     final code = error.osError?.errorCode;
-    if (code == 61 || code == 111 || code == 32 || code == 54 || code == 104) {
-      return true;
-    }
+    if (code == 61 || code == 111) return true;
     final message = error.message.toLowerCase();
     final osMessage = error.osError?.message.toLowerCase() ?? '';
     return message.contains('connection refused') ||
-        osMessage.contains('connection refused') ||
-        message.contains('connection reset') ||
+        osMessage.contains('connection refused');
+  }
+
+  static bool _isConnectionResetOrPipe(SocketException error) {
+    final code = error.osError?.errorCode;
+    if (code == 32 || code == 54 || code == 104) return true;
+    final message = error.message.toLowerCase();
+    final osMessage = error.osError?.message.toLowerCase() ?? '';
+    return message.contains('connection reset') ||
         osMessage.contains('connection reset') ||
         message.contains('broken pipe') ||
         osMessage.contains('broken pipe');

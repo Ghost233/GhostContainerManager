@@ -413,6 +413,7 @@ void main() {
           '\r\n{}',
         );
         expect(dupOrigin, startsWith('HTTP/1.1 400'));
+        expect(dupOrigin, contains('duplicate header origin'));
 
         final dupSession = await sendRawHttp(
           p,
@@ -425,16 +426,20 @@ void main() {
           '\r\n{}',
         );
         expect(dupSession, startsWith('HTTP/1.1 400'));
+        expect(dupSession, contains('duplicate header mcp-session-id'));
 
-        final dupHost = await sendRawHttp(
+        // dart:io HttpServer uses last-Host-wins during header parsing, so
+        // request.headers['host'] only exposes the final Host value; a trailing
+        // disallowed Host must still be rejected with 403.
+        final dupHostEvilLast = await sendRawHttp(
           p,
-          'GET /mcp HTTP/1.1\r\n'
+          'OPTIONS /mcp HTTP/1.1\r\n'
           'Host: 127.0.0.1:$p\r\n'
-          'Host: localhost:$p\r\n'
+          'Host: evil.example:$p\r\n'
           'Connection: close\r\n'
           '\r\n',
         );
-        expect(dupHost, startsWith('HTTP/1.1 400'));
+        expect(dupHostEvilLast, startsWith('HTTP/1.1 403'));
       }, (error, _) => zoneErrors.add(error));
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(zoneErrors, isEmpty);
@@ -819,5 +824,74 @@ void main() {
         }
       },
     );
+
+    test('rejects Connection header attempting to strip MCP headers, traps direct backend zone errors, and waits for in-flight start on stop()', () async {
+      final zoneErrors = <Object>[];
+      await runZonedGuarded(() async {
+        final server = GcmMcpServer(
+          systemService: SystemService(bridge: FakeContainerBridge()),
+          containerService: ContainerService(bridge: FakeContainerBridge()),
+          port: 0,
+          enableJsonResponse: true,
+        );
+        // Concurrent stop() while start() is in flight leaves server restartable.
+        final firstStartError = server.start().then<Object?>(
+          (_) => null,
+          onError: (Object error) => error,
+        );
+        await server.stop();
+        final startErr = await firstStartError;
+        if (startErr != null) {
+          expect(startErr, isA<StateError>());
+        }
+        expect(server.running, isFalse);
+
+        await server.start();
+        addTearDown(server.stop);
+        final p = server.boundPort;
+        final bp = server.debugBackendPort!;
+
+        final stripSession = await sendRawHttp(
+          p,
+          'POST /mcp HTTP/1.1\r\n'
+          'Host: 127.0.0.1:$p\r\n'
+          'Mcp-Session-Id: fake\r\n'
+          'Connection: mcp-session-id, close\r\n'
+          'Content-Length: 2\r\n'
+          '\r\n{}',
+        );
+        expect(stripSession, startsWith('HTTP/1.1 400'));
+        expect(stripSession, contains('Connection header'));
+
+        final stripProto = await sendRawHttp(
+          p,
+          'POST /mcp HTTP/1.1\r\n'
+          'Host: 127.0.0.1:$p\r\n'
+          'Connection: Mcp-Protocol-Version, close\r\n'
+          'Content-Length: 2\r\n'
+          '\r\n{}',
+        );
+        expect(stripProto, startsWith('HTTP/1.1 400'));
+
+        // Direct hit to backend with duplicate Origin must not escape to outer zone.
+        try {
+          final sock = await Socket.connect('127.0.0.1', bp);
+          sock.write(
+            'POST /mcp HTTP/1.1\r\n'
+            'Host: 127.0.0.1:$bp\r\n'
+            'Origin: http://a.example\r\n'
+            'Origin: http://b.example\r\n'
+            'Content-Length: 2\r\n'
+            'Connection: close\r\n'
+            '\r\n{}',
+          );
+          await sock.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          sock.destroy();
+        } on Object catch (_) {}
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }, (error, _) => zoneErrors.add(error));
+      expect(zoneErrors, isEmpty);
+    });
   });
 }

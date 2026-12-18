@@ -911,6 +911,16 @@ void main() {
       });
       expect(listed['isError'], isNot(true));
       expect((listed['structuredContent'] as Map)['returned'], 1);
+
+      final overflow = await callTool('gcm_query', <String, dynamic>{
+        'tool': 'container_list',
+        'arguments': <String, dynamic>{'limit': 1, 'offset': 1e20},
+      });
+      expect(overflow['isError'], isTrue);
+      expect(
+        ((overflow['structuredContent'] as Map)['error'] as Map)['code'],
+        'INVALID_ARGUMENT',
+      );
     });
   });
 }

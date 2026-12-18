@@ -1124,17 +1124,20 @@ class ContainerService {
 
   /// Validates that pruning stopped containers will not remove any built-in or
   /// protected container (or run concurrently with an active workspace release).
-  Future<void> ensurePruneStoppedAllowed({
+  ///
+  /// Returns the names and full Docker IDs of unprotected stopped containers
+  /// that would be removed, so `system_prune` can evaluate cascading network
+  /// and volume usage as if those containers were already gone.
+  Future<Set<String>> ensurePruneStoppedAllowed({
     String? labelFilter,
     Future<Set<String>> Function()? readProtectedContainerIds,
-  }) async {
-    await _preparePruneStopped(
-      labelFilter: labelFilter,
-      readProtectedContainerIds: readProtectedContainerIds,
-    );
-  }
+  }) async => (await _preparePruneStopped(
+    labelFilter: labelFilter,
+    readProtectedContainerIds: readProtectedContainerIds,
+  )).candidateIds;
 
-  Future<List<String>> _preparePruneStopped({
+  Future<({List<String> filters, Set<String> candidateIds})>
+  _preparePruneStopped({
     String? labelFilter,
     Future<Set<String>> Function()? readProtectedContainerIds,
   }) async {
@@ -1214,7 +1217,15 @@ class ContainerService {
         );
       }
     }
-    return filters;
+    return (
+      filters: filters,
+      candidateIds: <String>{
+        for (final container in candidates) ...<String>[
+          container.id,
+          ?container.dockerId,
+        ],
+      },
+    );
   }
 
   /// Explicitly destructive removal of stopped containers
@@ -1223,7 +1234,7 @@ class ContainerService {
     String? labelFilter,
     Future<Set<String>> Function()? readProtectedContainerIds,
   }) async {
-    final filters = await _preparePruneStopped(
+    final (:filters, candidateIds: _) = await _preparePruneStopped(
       labelFilter: labelFilter,
       readProtectedContainerIds: readProtectedContainerIds,
     );

@@ -15,7 +15,7 @@
 
 首次打开未公证包时，如 macOS 26 Gatekeeper 拦截，先关闭弹窗，再前往 **系统设置 → 隐私与安全性 → 仍要打开** 放行。
 
-升级前请先通过 `⌘Q` 或菜单栏退出正在运行的旧版 GCM（含常驻菜单栏），再拖入覆盖并打开新版，避免单实例锁唤醒旧进程并退出新进程。若从 `v1.1.9` 或更早版本升级，建议先备份 `~/Library/Application Support/com.ghost233.ghostcontainermanager/directory-registry.json` 与 `image-deletion-audit.sqlite3`（新版本首次写入后旧版将无法读取）；`v1.1.9` 遗留目录若显示「身份未核实」，可在「管理目录」点击「移除登记」后重新登记。
+升级前请先通过 `⌘Q` 或菜单栏退出正在运行的旧版 GCM（含常驻菜单栏），再拖入覆盖并打开新版，避免单实例锁唤醒旧进程并退出新进程。若从 `v1.1.9` 或更早版本升级，建议先备份 `~/Library/Application Support/com.ghost233.ghostcontainermanager/directory-registry.json` 与 `image-deletion-audit.sqlite3`（新版本首次写入后旧版将无法读取）；`v1.1.9` 遗留目录若显示「目录身份待核实」，可在「管理目录」点击「移除登记」后重新登记。
 
 ## MCP 快速开始
 

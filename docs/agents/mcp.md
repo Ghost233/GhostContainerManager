@@ -20,7 +20,7 @@ stdio 代理（`gcm-mcp-proxy` / `stdio_proxy.dart`）支持 `mcp-session-id` �
 ### 安全与限额
 
 - **`Origin` 头默认拒绝**：服务端默认不配置 `allowedOrigins`，携带任意 `Origin` 头的 HTTP 请求均返回 `403`（不做任意回环 `Origin` 反射），并剥离 `access-control-*` 响应头。
-- **`Host` 头校验**：仅接受 `127.0.0.1`、`localhost`、`::1`（含 `[::1]`）或绑定地址，其余返回 `403`。
+- **`Host` 头校验**：仅接受 `127.0.0.1`、`localhost`、`[::1]` 或绑定地址（可带端口），其余返回 `403`。
 - **限额**：请求体上限 4 MiB（`413`），读取超时 30 秒（`408`），并发会话上限 64（LRU 淘汰，空闲 TTL 30 分钟）。
 - **Secret 脱敏**：`kubernetes_resource_get` 默认将 `Secret` 的 `data`/`stringData` 脱敏为 `[REDACTED]` 并移除 `last-applied-configuration` 注解；仅传 `includeSecretData: true` 时返回原始值。`gcm_query` 会拒绝 `kubernetes_resource_get(includeSecretData: true)`，读取明文必须改用 `gcm_call`。
 

@@ -53,12 +53,14 @@ class ReadinessController extends ChangeNotifier {
   /// `docker info` invocation.
   Future<void> refresh() => _run(SystemAction.checking, () async {
     final path = await _bridge.locateBinary();
+    final ReadinessResult nextReadiness;
+    final SystemStatusData? nextStatusData;
     if (path == null) {
-      readiness = const ReadinessResult(
+      nextReadiness = const ReadinessResult(
         level: ReadinessLevel.notInstalled,
         detail: '未找到 Docker CLI，请安装并配置 Docker 兼容端点。',
       );
-      statusData = null;
+      nextStatusData = null;
     } else {
       final versionResult = await _bridge.systemVersion();
       RuntimeVersions? versions;
@@ -75,7 +77,21 @@ class ReadinessController extends ChangeNotifier {
       final failureDetail = serverErrors.isNotEmpty
           ? serverErrors.join('; ')
           : info.combinedOutput.trim();
-      readiness = ReadinessResult(
+      if (available) {
+        try {
+          nextStatusData = parseSystemStatus(info.stdout);
+        } on FormatException catch (e) {
+          statusData = null;
+          throw GcmException(
+            GcmErrorCode.internal,
+            '无法解析 Docker info',
+            cause: e,
+          );
+        }
+      } else {
+        nextStatusData = null;
+      }
+      nextReadiness = ReadinessResult(
         level: available
             ? ReadinessLevel.ready
             : ReadinessLevel.serviceNotRunning,
@@ -86,22 +102,11 @@ class ReadinessController extends ChangeNotifier {
             ? null
             : 'Docker 端点不可达：$failureDetail。请检查当前 context、DOCKER_HOST 和引擎状态。',
       );
-      if (available) {
-        try {
-          statusData = parseSystemStatus(info.stdout);
-        } on FormatException catch (e) {
-          throw GcmException(
-            GcmErrorCode.internal,
-            '无法解析 Docker info',
-            cause: e,
-          );
-        }
-      } else {
-        statusData = null;
-      }
     }
-    appRootLoaded = false;
-    savedAppRoot = await _systemService.getAppRoot();
+    final nextAppRoot = await _systemService.getAppRoot();
+    readiness = nextReadiness;
+    statusData = nextStatusData;
+    savedAppRoot = nextAppRoot;
     appRootLoaded = true;
   });
 
