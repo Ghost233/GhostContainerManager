@@ -100,23 +100,28 @@ void registerProjectTools(
             (key, value) => MapEntry(key as String, value as String),
           ) ??
           const <String, String>{};
-      final result = await _withCancellation(extra, (cancellation) {
+      final throttler = _ProgressThrottler(extra);
+      final result = await _withCancellation(extra, (cancellation) async {
         var lines = 0;
-        return projectService.buildProject(
-          project: args['project'] as String?,
-          path: args['path'] as String?,
-          name: args['name'] as String,
-          dockerfile: args['dockerfile'] as String?,
-          context: args['context'] as String?,
-          buildArgs: buildArgs,
-          skipTests: args['skipTests'] as bool? ?? true,
-          noCache: args['noCache'] as bool? ?? false,
-          cancellation: cancellation,
-          onProgress: (line) {
-            lines += 1;
-            _sendProgress(extra, lines.toDouble(), message: line);
-          },
-        );
+        try {
+          return await projectService.buildProject(
+            project: args['project'] as String?,
+            path: args['path'] as String?,
+            name: args['name'] as String,
+            dockerfile: args['dockerfile'] as String?,
+            context: args['context'] as String?,
+            buildArgs: buildArgs,
+            skipTests: args['skipTests'] as bool? ?? true,
+            noCache: args['noCache'] as bool? ?? false,
+            cancellation: cancellation,
+            onProgress: (line) {
+              lines += 1;
+              throttler.emit(lines.toDouble(), message: line);
+            },
+          );
+        } finally {
+          throttler.flush();
+        }
       });
       final data = result.toJson();
       if (result.failureLogPath != null) {
@@ -444,20 +449,25 @@ void registerProjectTools(
     service,
     'project_publish',
     callback: (args, extra) => guardToolCall(() async {
-      final result = await _withCancellation(extra, (cancellation) {
+      final throttler = _ProgressThrottler(extra);
+      final result = await _withCancellation(extra, (cancellation) async {
         var lines = 0;
-        return projectService.publishProject(
-          project: args['project'] as String?,
-          path: args['path'] as String?,
-          name: args['name'] as String,
-          deleteLocal: args['deleteLocal'] as bool? ?? false,
-          expectedImageId: args['expectedImageId'] as String?,
-          cancellation: cancellation,
-          onProgress: (line) {
-            lines += 1;
-            _sendProgress(extra, lines.toDouble(), message: line);
-          },
-        );
+        try {
+          return await projectService.publishProject(
+            project: args['project'] as String?,
+            path: args['path'] as String?,
+            name: args['name'] as String,
+            deleteLocal: args['deleteLocal'] as bool? ?? false,
+            expectedImageId: args['expectedImageId'] as String?,
+            cancellation: cancellation,
+            onProgress: (line) {
+              lines += 1;
+              throttler.emit(lines.toDouble(), message: line);
+            },
+          );
+        } finally {
+          throttler.flush();
+        }
       });
       return (
         data: result.toJson(),
@@ -470,18 +480,23 @@ void registerProjectTools(
     service,
     'project_restore',
     callback: (args, extra) => guardToolCall(() async {
-      final result = await _withCancellation(extra, (cancellation) {
+      final throttler = _ProgressThrottler(extra);
+      final result = await _withCancellation(extra, (cancellation) async {
         var lines = 0;
-        return projectService.restoreProject(
-          project: args['project'] as String?,
-          path: args['path'] as String?,
-          name: args['name'] as String,
-          cancellation: cancellation,
-          onProgress: (line) {
-            lines += 1;
-            _sendProgress(extra, lines.toDouble(), message: line);
-          },
-        );
+        try {
+          return await projectService.restoreProject(
+            project: args['project'] as String?,
+            path: args['path'] as String?,
+            name: args['name'] as String,
+            cancellation: cancellation,
+            onProgress: (line) {
+              lines += 1;
+              throttler.emit(lines.toDouble(), message: line);
+            },
+          );
+        } finally {
+          throttler.flush();
+        }
       });
       return (
         data: result.toJson(),
@@ -502,6 +517,197 @@ void registerProjectTools(
       return (data: result, summary: '已解除资源 ${result['id']} 的保留');
     }),
   );
+
+  registerCatalogTool(
+    service,
+    'project_cleanup_preview',
+    callback: (args, extra) => guardToolCall(() async {
+      final path = args['path'] as String;
+      final mode = args['mode'] as String;
+      final preview = await projectService.previewDirectoryCleanup(
+        path: path,
+        mode: CleanupPreviewMode.values.byName(mode),
+        kubernetes: kubernetes,
+      );
+      return (
+        data: preview,
+        summary:
+            '${preview['path']} · $mode，只读预览：'
+            '${(preview['candidates'] as List).length} 个候选，'
+            '${(preview['confirmationRequired'] as List).length} 项待确认，'
+            '${(preview['unavailable'] as List).length} 项无法读取',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'directory_list',
+    callback: (args, extra) => guardToolCall(() async {
+      final statuses = await projectService.managedDirectoryStatuses();
+      final sorted = statuses.entries.toList(growable: false)
+        ..sort((a, b) => a.key.compareTo(b.key));
+      final page = listPageArguments(args);
+      final slice = listPageSlice(
+        sorted,
+        limit: page.limit,
+        offset: page.offset,
+      );
+      return (
+        data: <String, Object?>{
+          'directories': slice
+              .map(
+                (entry) => <String, Object?>{
+                  'path': entry.key,
+                  'status': entry.value,
+                },
+              )
+              .toList(growable: false),
+          ...listPageEnvelope(
+            total: sorted.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary:
+            '共 ${sorted.length} 个已登记管理目录，本页 ${slice.length} 个'
+            '${listSummaryPreview(slice.map((e) => '${e.key}(${e.value})'))}',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'directory_register',
+    callback: (args, extra) => guardToolCall(() async {
+      final canonical = await projectService.registerDirectory(
+        args['path'] as String,
+      );
+      return (
+        data: <String, Object?>{'path': canonical, 'registered': true},
+        summary: '已登记管理目录 $canonical（仅写入元数据，未修改磁盘文件或认领任何运行时资源）。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'directory_unregister',
+    callback: (args, extra) => guardToolCall(() async {
+      final path = args['path'] as String;
+      final removed = await projectService.unregisterDirectory(path);
+      return (
+        data: <String, Object?>{'path': path, 'removed': removed},
+        summary: removed
+            ? '已取消登记管理目录 $path（仅移除元数据登记，未删除磁盘文件或 Docker/Kubernetes 对象）。'
+            : '管理目录 $path 未登记，无需取消。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'resource_protection_list',
+    callback: (args, extra) => guardToolCall(() async {
+      final kind = args['kind'] as String;
+      final protection = await projectService.readResourceProtection(
+        kind,
+        kubernetes: kubernetes,
+      );
+      final sorted = protection.entries.toList(growable: false)
+        ..sort((a, b) => a.key.identity.compareTo(b.key.identity));
+      final page = listPageArguments(args);
+      final slice = listPageSlice(
+        sorted,
+        limit: page.limit,
+        offset: page.offset,
+      );
+      return (
+        data: <String, Object?>{
+          'kind': kind,
+          'resources': slice
+              .map((entry) {
+                final value = entry.value;
+                return <String, Object?>{
+                  'kind': entry.key.kind,
+                  'identity': entry.key.identity,
+                  'group': value.group.name,
+                  'groupLabel': value.group.label,
+                  'builtin': value.builtin,
+                  'inUse': value.inUse,
+                  'retained': value.retained,
+                  'eligible': value.eligible,
+                  'incomplete': value.incomplete,
+                  'directoryKnown': value.directoryKnown,
+                  'directories': value.directories.toList()..sort(),
+                  'references': value.references.toList()..sort(),
+                  'reasons': value.reasons.toList()..sort(),
+                };
+              })
+              .toList(growable: false),
+          ...listPageEnvelope(
+            total: sorted.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary:
+            '共 ${sorted.length} 个 $kind 资源保护记录，本页 ${slice.length} 个'
+            '${listSummaryPreview(slice.map((e) => '${e.key.identity}(${e.value.group.name})'))}',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'project_image_history',
+    callback: (args, extra) => guardToolCall(() async {
+      final path = args['path'] as String;
+      final records = await projectService.imageHistoryRecords(path);
+      final page = listPageArguments(args);
+      final slice = listPageSlice(
+        records,
+        limit: page.limit,
+        offset: page.offset,
+      );
+      return (
+        data: <String, Object?>{
+          'path': path,
+          'records': slice,
+          ...listPageEnvelope(
+            total: records.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary: '目录 $path 共 ${records.length} 条历史镜像审计记录，本页 ${slice.length} 条。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'project_build_logs',
+    callback: (args, extra) => guardToolCall(() async {
+      final project = args['project'] as String;
+      final name = args['name'] as String;
+      final content = await projectService.buildLogStore.readLatest(
+        project: project,
+        imageName: name,
+      );
+      return (
+        data: <String, Object?>{
+          'project': project,
+          'name': name,
+          'found': content != null,
+          'content': ?content,
+        },
+        summary: content == null
+            ? '未找到项目 $project 镜像 $name 的构建失败日志。'
+            : '已读取项目 $project 镜像 $name 的最新构建失败日志（${content.length} 字符）。',
+      );
+    }),
+  );
 }
 
 Future<T> _withCancellation<T>(
@@ -519,6 +725,54 @@ Future<T> _withCancellation<T>(
     // StreamController.close() waits for a listener that may never have been
     // attached (short operations do not need to subscribe to cancellation).
     unawaited(cancellation.close());
+  }
+}
+
+class _ProgressThrottler {
+  _ProgressThrottler(this._extra);
+
+  static const Duration _minInterval = Duration(milliseconds: 100);
+
+  final RequestHandlerExtra _extra;
+  DateTime? _lastSentAt;
+  Timer? _timer;
+  double? _pendingProgress;
+  String? _pendingMessage;
+
+  void emit(double progress, {String? message}) {
+    if (_extra.meta?['progressToken'] == null) return;
+    _pendingProgress = progress;
+    _pendingMessage = message;
+    final now = DateTime.now();
+    final last = _lastSentAt;
+    if (last == null || now.difference(last) >= _minInterval) {
+      _sendNow(now);
+    } else {
+      _timer ??= Timer(_minInterval - now.difference(last), () {
+        _timer = null;
+        if (_pendingProgress != null) {
+          _sendNow(DateTime.now());
+        }
+      });
+    }
+  }
+
+  void flush() {
+    _timer?.cancel();
+    _timer = null;
+    if (_pendingProgress != null) {
+      _sendNow(DateTime.now());
+    }
+  }
+
+  void _sendNow(DateTime now) {
+    final progress = _pendingProgress;
+    if (progress == null) return;
+    final message = _pendingMessage;
+    _pendingProgress = null;
+    _pendingMessage = null;
+    _lastSentAt = now;
+    _sendProgress(_extra, progress, message: message);
   }
 }
 

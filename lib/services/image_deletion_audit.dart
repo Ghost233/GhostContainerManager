@@ -41,6 +41,9 @@ class ImageDeletionAudit {
   final File _file;
   final DateTime Function() _clock;
   Timer? _midnight;
+  Database? _db;
+  bool _dbReadOnly = false;
+  bool _schemaInitialized = false;
 
   /// Check at startup and schedule the next local calendar midnight.
   /// The app also calls this on resume to account for sleep or a zone change.
@@ -58,6 +61,18 @@ class ImageDeletionAudit {
   }
 
   void stopMaintenance() => _midnight?.cancel();
+
+  /// Closes the cached SQLite connection and stops scheduled maintenance.
+  void close() {
+    stopMaintenance();
+    _db?.dispose();
+    _db = null;
+    _dbReadOnly = false;
+    _schemaInitialized = false;
+  }
+
+  /// Alias for [close] matching standard Dart service lifecycle.
+  void dispose() => close();
 
   ImageDeletionAuditStatus record({
     required ImageDeletionSource source,
@@ -225,18 +240,38 @@ class ImageDeletionAudit {
   }
 
   T _withDatabase<T>(T Function(Database) use, {bool readOnly = false}) {
-    if (!readOnly) _file.parent.createSync(recursive: true);
-    final db = sqlite3.open(
-      _file.path,
-      mode: readOnly ? OpenMode.readOnly : OpenMode.readWriteCreate,
-    );
-    try {
-      db.execute('PRAGMA busy_timeout = 500');
-      if (!readOnly) _initializeSchema(db);
-      return use(db);
-    } finally {
-      db.dispose();
+    if (!readOnly && _db != null && _dbReadOnly) {
+      _db!.dispose();
+      _db = null;
+      _dbReadOnly = false;
     }
+    var db = _db;
+    if (db == null) {
+      if (!readOnly) _file.parent.createSync(recursive: true);
+      db = sqlite3.open(
+        _file.path,
+        mode: readOnly ? OpenMode.readOnly : OpenMode.readWriteCreate,
+      );
+      try {
+        if (!readOnly) {
+          db.execute('PRAGMA journal_mode = WAL');
+        }
+        db.execute('PRAGMA busy_timeout = 5000');
+        if (!readOnly && !_schemaInitialized) {
+          _initializeSchema(db);
+          _schemaInitialized = true;
+        }
+      } catch (_) {
+        db.dispose();
+        rethrow;
+      }
+      _db = db;
+      _dbReadOnly = readOnly;
+    } else if (!readOnly && !_schemaInitialized) {
+      _initializeSchema(db);
+      _schemaInitialized = true;
+    }
+    return use(db);
   }
 
   void _initializeSchema(Database db) {

@@ -52,6 +52,8 @@ class KubernetesTestRun {
   final String? finalPodUid;
   final Map<String, KubernetesTestCleanup> retryPodCleanup;
 
+  bool get isActive => !finished && !rejected;
+
   Map<String, Object?> toWire() => {
     'id': id,
     'workspace': workspace,

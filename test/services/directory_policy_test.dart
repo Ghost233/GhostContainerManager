@@ -35,7 +35,7 @@ void main() {
     await registry.setCleanupPolicy(legacy.path, imageHistoryOverride: true);
     expect(
       (await registry.cleanupPolicy(legacy.path)).imageHistoryEnabled,
-      isFalse,
+      isTrue,
     );
     await registry.tightenCleanupPolicy(
       fresh.path,

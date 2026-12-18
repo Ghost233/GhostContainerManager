@@ -184,5 +184,41 @@ void main() {
       expect(result.isError, isNot(true));
       expect(notifications, isEmpty);
     });
+
+    test('totalBytes 为 null 时发严格递增步进进度（省略 total，不抛 ArgumentError）', () async {
+      final blocker = Completer<void>();
+      bridge.pullBlocker = blocker;
+      final notifications = <JsonRpcNotification>[];
+      final resultFuture = registry.callbacks['image_pull']!(
+        <String, dynamic>{'reference': 'docker.io/library/alpine:3.20'},
+        makeExtra(
+          meta: <String, dynamic>{'progressToken': 'pt-null-total'},
+          notifications: notifications,
+        ),
+      );
+      await pumpEventQueue();
+      final pullId = bridge.pullCalls.single.split(' ').first;
+
+      for (var i = 1; i <= 3; i++) {
+        bridge.pullEventsController.add(
+          BridgeImagePullEvent(
+            pullId: pullId,
+            description: 'line $i',
+            completedBytes: 0,
+          ),
+        );
+      }
+      await pumpEventQueue();
+      blocker.complete();
+      final result = await resultFuture;
+
+      expect(result.isError, isNot(true));
+      final progress = notifications
+          .whereType<JsonRpcProgressNotification>()
+          .toList();
+      expect(progress, hasLength(3));
+      expect(progress.map((p) => p.progressParams.progress), [1.0, 2.0, 3.0]);
+      expect(progress.every((p) => p.progressParams.total == null), isTrue);
+    });
   });
 }

@@ -17,7 +17,28 @@ void check(bool value, String message) {
   stdout.writeln('PASS $message');
 }
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
+  var requestedImage = Platform.environment['GCM_SMOKE_IMAGE'];
+  for (var i = 0; i < args.length; i++) {
+    final arg = args[i];
+    if (arg == '--image' && i + 1 < args.length) {
+      requestedImage = args[++i];
+    } else if (arg.startsWith('--image=')) {
+      requestedImage = arg.substring('--image='.length);
+    } else if (arg == '-h' || arg == '--help') {
+      stdout.writeln(
+        'Usage: docker_smoke.dart [--image REF]\n'
+        'Override image via --image or GCM_SMOKE_IMAGE (default: cached golang).',
+      );
+      return;
+    } else {
+      throw ArgumentError('Unknown argument: $arg');
+    }
+  }
+  final imageQuery = (requestedImage == null || requestedImage.trim().isEmpty)
+      ? 'golang'
+      : requestedImage.trim();
+
   final bridge = DockerContainerBridge();
   final containers = ContainerService(bridge: bridge);
   final images = ImageService(bridge: bridge);
@@ -25,41 +46,46 @@ Future<void> main() async {
   final project = 'gcm-smoke-${DateTime.now().millisecondsSinceEpoch}';
   final directory = await Directory.systemTemp.createTemp('gcm-docker-smoke-');
   final file = File('${directory.path}/compose.json');
-  final result = await bridge.cliRun([
-    'image',
-    'ls',
-    'golang',
-    '--no-trunc',
-    '--format',
-    '{{.ID}}',
-  ]);
-  final image = result.stdout.trim().split('\n').first;
-  check(
-    image.startsWith('sha256:'),
-    'cached toolchain image selected without downloading',
-  );
-  await file.writeAsString(
-    jsonEncode({
-      'name': project,
-      'services': {
-        'test': {
-          'image': image,
-          'container_name': project,
-          'pull_policy': 'never',
-          'entrypoint': ['/bin/sh', '-c'],
-          'command': ['echo gcm-smoke-started; sleep 300'],
-          'labels': {'com.ghost233.project': project},
-          'tmpfs': ['/tmp'],
-        },
-      },
-    }),
-  );
   final cleanup = ProjectCleanup(
     directory: '${directory.path}/resources',
     containers: containers,
     images: images,
   );
   try {
+    final String image;
+    if (imageQuery.startsWith('sha256:')) {
+      image = imageQuery;
+    } else {
+      final result = await bridge.cliRun([
+        'image',
+        'ls',
+        imageQuery,
+        '--no-trunc',
+        '--format',
+        '{{.ID}}',
+      ]);
+      image = result.stdout.trim().split('\n').first;
+    }
+    check(
+      image.startsWith('sha256:'),
+      'cached toolchain image selected without downloading ($imageQuery)',
+    );
+    await file.writeAsString(
+      jsonEncode({
+        'name': project,
+        'services': {
+          'test': {
+            'image': image,
+            'container_name': project,
+            'pull_policy': 'never',
+            'entrypoint': ['/bin/sh', '-c'],
+            'command': ['echo gcm-smoke-started; sleep 300'],
+            'labels': {'com.ghost233.project': project},
+            'tmpfs': ['/tmp'],
+          },
+        },
+      }),
+    );
     check(
       (await SystemService(bridge: bridge).checkReadiness()).ready,
       'Docker endpoint readiness',
@@ -146,8 +172,25 @@ Future<void> main() async {
       'cleanup deletes only approved smoke resource',
     );
   } finally {
-    await compose.down(file: file.path);
-    await containers.dispose();
-    await directory.delete(recursive: true);
+    if (await file.exists()) {
+      try {
+        await compose.down(file: file.path);
+      } on Object catch (error) {
+        stderr.writeln('cleanup compose.down failed: $error');
+        if (exitCode == 0) exitCode = 1;
+      }
+    }
+    try {
+      await containers.dispose();
+    } on Object catch (error) {
+      stderr.writeln('cleanup containers.dispose failed: $error');
+      if (exitCode == 0) exitCode = 1;
+    }
+    try {
+      await directory.delete(recursive: true);
+    } on Object catch (error) {
+      stderr.writeln('cleanup temp directory delete failed: $error');
+      if (exitCode == 0) exitCode = 1;
+    }
   }
 }

@@ -52,6 +52,8 @@ void main() {
     WidgetTester tester, {
     DesktopLayout? layout,
     ReadResourceProtection? readProtection,
+    ContainerService? containerService,
+    ValueChanged<String>? onOpenContainer,
   }) async {
     final readiness = await _readyReadiness(fake);
     await tester.pumpWidget(
@@ -65,6 +67,8 @@ void main() {
             controller: readiness,
             layout: layout,
             readProtection: readProtection,
+            containerService: containerService,
+            onOpenContainer: onOpenContainer,
             onOpenRuntime: () {},
           ),
         ),
@@ -100,23 +104,125 @@ void main() {
     );
   });
 
-  testWidgets('ready：网络表含子网/模式/容器数，内建标记，无写入口', (tester) async {
+  testWidgets('ready：网络表含子网/模式/容器数，内建默认折叠并禁止删除', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     await pump(tester);
     expect(find.text('内置资源'), findsOneWidget);
+    // 内置资源默认折叠，展开后可见 bridge。
+    expect(find.text('bridge'), findsNothing);
+    expect(find.text('新建网络'), findsOneWidget);
+    expect(find.text('清理未使用网络'), findsOneWidget);
+    await tester.tap(find.text('内置资源'));
+    await tester.pumpAndSettle();
 
     expect(find.text('网络'), findsOneWidget);
     expect(find.text('bridge'), findsOneWidget);
     expect(find.text('backend'), findsOneWidget);
     expect(find.textContaining('192.168.64.0/24'), findsOneWidget);
     expect(find.textContaining('1 个容器'), findsOneWidget);
-    // 只读红线。
-    expect(find.byIcon(Icons.add), findsNothing);
-    expect(find.byIcon(Icons.delete), findsNothing);
+
+    await tester.tap(find.text('bridge'));
+    await tester.pumpAndSettle();
+    final deleteBtn = tester.widget<OutlinedButton>(
+      find.widgetWithText(OutlinedButton, '删除网络'),
+    );
+    expect(deleteBtn.onPressed, isNull);
+    expect(find.byTooltip('内置网络（bridge / host / none）不可删除'), findsOneWidget);
+  });
+
+  testWidgets('支持创建、连接（下拉/手动）、断开、删除与清理网络，且取消默认聚焦', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    String? openedContainer;
+    final containerService = ContainerService(bridge: fake);
+    addTearDown(containerService.dispose);
+    await pump(
+      tester,
+      containerService: containerService,
+      onOpenContainer: (id) => openedContainer = id,
+    );
+
+    // Create network.
+    await tester.tap(find.text('新建网络'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('create-network-name')),
+      'app-net',
+    );
+    await tester.enterText(
+      find.byKey(const Key('create-network-subnet')),
+      '172.28.0.0/16',
+    );
+    await tester.enterText(
+      find.byKey(const Key('create-network-gateway')),
+      '172.28.0.1',
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '创建'));
+    await tester.pumpAndSettle();
+    expect(fake.networkCreateRequests.single['name'], 'app-net');
+
+    // Connect container via dropdown + aliases.
+    await tester.tap(find.text('backend'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(OutlinedButton, '连接容器'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('connect-container-dropdown')), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('connect-container-aliases')),
+      'api, v1',
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '连接'));
+    await tester.pumpAndSettle();
+    expect(fake.networkConnectRequests.single, {
+      'network': 'backend',
+      'container': 'web',
+      'aliases': ['api', 'v1'],
+    });
+
+    // Delete custom network with cancel autofocus.
+    await tester.tap(find.widgetWithText(OutlinedButton, '删除网络'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(FilledButton, '确认删除'));
+    await tester.pumpAndSettle();
+    expect(fake.deletedNetworks, ['backend']);
+
+    // Open container & disconnect from bridge.
+    await tester.tap(find.text('内置资源'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('bridge'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('关联容器'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('打开容器 web'));
+    expect(openedContainer, 'web');
+    await tester.tap(find.widgetWithText(TextButton, '断开'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '确认断开'));
+    await tester.pumpAndSettle();
+    expect(fake.networkDisconnectRequests.single['container'], 'web');
+
+    // Prune unused networks.
+    await tester.tap(find.text('清理未使用网络'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '确认清理'));
+    await tester.pumpAndSettle();
+    expect(fake.networkPruneRequests, hasLength(1));
   });
 
   testWidgets('行展开按需加载成员容器', (tester) async {
     await pump(tester);
 
+    await tester.tap(find.text('内置资源'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('bridge'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('关联容器'));
@@ -134,8 +240,6 @@ void main() {
     await pump(tester, layout: layout);
     final builtin = find.text('内置资源');
     final bridge = find.widgetWithText(ListTile, 'bridge');
-    await tester.tap(builtin);
-    await tester.pumpAndSettle();
     expect(bridge, findsNothing);
     expect(find.text('1 项 · 1 项待核实'), findsWidgets);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
@@ -143,7 +247,7 @@ void main() {
     await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
     final search = find.byType(EditableText);
     expect(tester.widget<EditableText>(search).focusNode.hasFocus, isTrue);
-    await tester.enterText(find.byType(TextField), 'bridge');
+    await tester.enterText(find.byType(TextField), '192.168.64.0');
     await tester.pumpAndSettle();
     expect(builtin, findsOneWidget);
     expect(bridge, findsOneWidget);
@@ -194,7 +298,7 @@ void main() {
     await tester.pumpAndSettle();
     final resizedX = tester.getCenter(divider).dx;
     expect(resizedX, greaterThan(defaultX));
-    await tester.tap(find.text('内置资源'));
+    await tester.tap(find.text('待确认'));
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
     first.dispose();
@@ -203,11 +307,11 @@ void main() {
     await second.restore();
     await pump(tester, layout: second);
     expect(tester.getCenter(divider).dx, resizedX);
-    expect(find.widgetWithText(ListTile, 'bridge'), findsNothing);
+    expect(find.widgetWithText(ListTile, 'backend'), findsNothing);
     second.reset();
     await tester.pumpAndSettle();
     expect(tester.getCenter(divider).dx, defaultX);
-    expect(find.widgetWithText(ListTile, 'bridge'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, 'backend'), findsOneWidget);
   });
 
   testWidgets('按目录筛选时区分无归属与未核实', (tester) async {

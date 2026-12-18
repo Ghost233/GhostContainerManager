@@ -19,14 +19,39 @@ class ComposeConfigValidator {
   static const _maxNodes = 8192;
   static const _maxDepth = 24;
   static const _maxServices = 128;
-  static const _forbidden = {
-    'include',
+  static const _serviceForbidden = {
     'extends',
-    'env_file',
     'label_file',
     'provider',
     'credential_spec',
   };
+
+  static bool _isSafeRelativeEnvPath(String path) {
+    if (path.isEmpty || path.startsWith('/') || path.contains('\x00')) {
+      return false;
+    }
+    final normalized = Uri.file(path).normalizePath().path;
+    return !normalized.startsWith('..') &&
+        !normalized.split('/').contains('..');
+  }
+
+  static bool _isValidEnvFileValue(Object? value) {
+    if (value is String) return _isSafeRelativeEnvPath(value);
+    if (value is YamlList) {
+      for (final item in value) {
+        if (item is String) {
+          if (!_isSafeRelativeEnvPath(item)) return false;
+        } else if (item is YamlMap) {
+          final path = item['path'];
+          if (path is! String || !_isSafeRelativeEnvPath(path)) return false;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
 
   static final _serviceName = RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$');
 
@@ -123,7 +148,12 @@ class ComposeConfigValidator {
       if (input is! YamlMap) throw const FormatException();
       var nodes = 0;
 
-      Object? visit(Object? node, int depth) {
+      Object? visit(
+        Object? node,
+        int depth, {
+        bool inServicesMap = false,
+        bool isService = false,
+      }) {
         if (++nodes > _maxNodes || depth > _maxDepth) {
           throw const FormatException();
         }
@@ -131,10 +161,24 @@ class ComposeConfigValidator {
           final out = <String, Object?>{};
           for (final entry in node.entries) {
             final key = entry.key;
-            if (key is! String || _forbidden.contains(key)) {
+            if (key is! String) throw const FormatException();
+            if (depth == 0 && key == 'include') {
               throw const FormatException();
             }
-            out[key] = visit(entry.value, depth + 1);
+            if (isService) {
+              if (_serviceForbidden.contains(key)) {
+                throw const FormatException();
+              }
+              if (key == 'env_file' && !_isValidEnvFileValue(entry.value)) {
+                throw const FormatException();
+              }
+            }
+            out[key] = visit(
+              entry.value,
+              depth + 1,
+              inServicesMap: depth == 0 && key == 'services',
+              isService: inServicesMap,
+            );
           }
           return out;
         }

@@ -6,6 +6,7 @@ library;
 // ignore_for_file: prefer_initializing_formals
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -118,15 +119,19 @@ class DockerContainerBridge
     Timer? force;
     final timer = Timer(const Duration(seconds: 60), () {
       timedOut = true;
-      process.kill();
+      _killProcessTree(process);
       force = Timer(
         const Duration(seconds: 2),
-        () => process.kill(ProcessSignal.sigkill),
+        () => _killProcessTree(process, force: true),
       );
     });
     try {
       final code = await process.exitCode;
-      await drained;
+      try {
+        await drained.timeout(const Duration(seconds: 2));
+      } on TimeoutException {
+        // Grandchildren holding pipes open must not hang identity capture.
+      }
       return BridgeCommandResult(
         exitCode: code,
         stdout: utf8.decode(out, allowMalformed: true),
@@ -157,6 +162,7 @@ class DockerContainerBridge
     return Process.start(
       executable,
       arguments,
+      runInShell: false,
       environment: {
         'PATH':
             '${Platform.environment['PATH'] ?? ''}:/usr/local/bin:/opt/homebrew/bin',
@@ -178,9 +184,16 @@ class DockerContainerBridge
     }
   }
 
-  Future<void> _write(List<String> args) async {
-    final result = await cliRun(args);
-    if (!result.ok) throw BridgeCallException(result.combinedOutput.trim());
+  Future<void> _write(List<String> args, {Duration? timeout}) async {
+    final result = await cliRun(args, timeout: timeout);
+    if (!result.ok) {
+      if (result.timedOut) {
+        throw BridgeCallException(
+          'Docker ${args.take(2).join(' ')} timed out.',
+        );
+      }
+      throw BridgeCallException(result.combinedOutput.trim());
+    }
   }
 
   @override
@@ -189,6 +202,39 @@ class DockerContainerBridge
   @override
   Future<BridgeCommandResult> systemStatus() =>
       cliRun(['info', '--format', '{{json .}}']);
+  @override
+  Future<BridgeCommandResult> systemDiskUsage({bool verbose = false}) =>
+      cliRun(['system', 'df', if (verbose) '--verbose', '--format', 'json']);
+  @override
+  Future<BridgeCommandResult> systemContextShow() =>
+      cliRun(['context', 'show']);
+  @override
+  Future<BridgeCommandResult> systemContexts() =>
+      cliRun(['context', 'ls', '--format', 'json']);
+  @override
+  Future<BridgeCommandResult> systemPrune({
+    bool all = false,
+    bool volumes = false,
+    List<String> filters = const [],
+  }) => cliRun([
+    'system',
+    'prune',
+    '--force',
+    if (all) '--all',
+    if (volumes) '--volumes',
+    for (final filter in filters) ...['--filter', filter],
+  ], timeout: const Duration(minutes: 10));
+  @override
+  Future<BridgeCommandResult> builderPrune({
+    bool all = false,
+    List<String> filters = const [],
+  }) => cliRun([
+    'builder',
+    'prune',
+    '--force',
+    if (all) '--all',
+    for (final filter in filters) ...['--filter', filter],
+  ], timeout: const Duration(minutes: 10));
   @override
   Future<BridgePingResult> ping() async {
     final result = await systemStatus();
@@ -382,22 +428,60 @@ class DockerContainerBridge
     String? network,
     List<Map<String, Object?>> mounts = const [],
     Map<String, String> labels = const {},
-  }) => _write([
-    'container',
-    'create',
-    '--name',
-    id,
-    for (final e in env) ...['--env', e],
-    for (final p in ports) ...['--publish', p],
-    if (network != null) ...['--network', network],
-    for (final m in mounts) ...[
-      '--mount',
-      'type=bind,source=${m['source']},target=${m['target']}${m['readonly'] == true ? ',readonly' : ''}',
-    ],
-    for (final e in labels.entries) ...['--label', '${e.key}=${e.value}'],
-    image,
-    ...command,
-  ]);
+  }) {
+    for (final port in ports) {
+      if (port.isEmpty || RegExp(r'[\s\u0000,]').hasMatch(port)) {
+        throw BridgeCallException('Invalid port specification: "$port"');
+      }
+    }
+    final mountArgs = <String>[];
+    for (final m in mounts) {
+      mountArgs
+        ..add('--mount')
+        ..add(_formatMountArg(m));
+    }
+    return _write([
+      'container',
+      'create',
+      '--name',
+      id,
+      for (final e in env) ...['--env', e],
+      for (final p in ports) ...['--publish', p],
+      if (network != null) ...['--network', network],
+      ...mountArgs,
+      for (final e in labels.entries) ...['--label', '${e.key}=${e.value}'],
+      image,
+      ...command,
+    ]);
+  }
+
+  static String _formatMountArg(Map<String, Object?> mount) {
+    final rawType = mount['type'];
+    final type = rawType == null ? 'bind' : '$rawType';
+    if (type != 'bind' && type != 'volume' && type != 'tmpfs') {
+      throw BridgeCallException('Unsupported mount type: "$type"');
+    }
+    final target = mount['target'];
+    if (target is! String || target.isEmpty || _hasUnsafeCsvChars(target)) {
+      throw BridgeCallException('Invalid mount target: "$target"');
+    }
+    final readonly = mount['readonly'] == true;
+    if (type == 'tmpfs') {
+      return 'type=tmpfs,target=$target${readonly ? ',readonly' : ''}';
+    }
+    final source = mount['source'];
+    if (source is! String || source.isEmpty || _hasUnsafeCsvChars(source)) {
+      throw BridgeCallException('Invalid mount source: "$source"');
+    }
+    return 'type=$type,source=$source,target=$target'
+        '${readonly ? ',readonly' : ''}';
+  }
+
+  static bool _hasUnsafeCsvChars(String value) =>
+      value.contains(',') ||
+      value.contains('\n') ||
+      value.contains('\r') ||
+      value.contains('\u0000');
   @override
   Future<void> containerStart(String id) => _write(['container', 'start', id]);
   @override
@@ -409,6 +493,67 @@ class DockerContainerBridge
   @override
   Future<void> containerDelete(String id, {bool force = false}) =>
       _write(['container', 'rm', if (force) '--force', id]);
+
+  @override
+  Future<void> containerPause(String id) => _write(['container', 'pause', id]);
+
+  @override
+  Future<void> containerUnpause(String id) =>
+      _write(['container', 'unpause', id]);
+
+  @override
+  Future<void> containerRename(String id, String newName) =>
+      _write(['container', 'rename', id, newName]);
+
+  @override
+  Future<void> containerCopyFrom(
+    String id, {
+    required String containerPath,
+    required String hostPath,
+    bool archive = false,
+    bool followLink = false,
+  }) => _write([
+    'cp',
+    if (archive) '--archive',
+    if (followLink) '--follow-link',
+    '$id:$containerPath',
+    hostPath,
+  ], timeout: const Duration(minutes: 5));
+
+  @override
+  Future<void> containerCopyTo(
+    String id, {
+    required String hostPath,
+    required String containerPath,
+    bool archive = false,
+    bool followLink = false,
+  }) => _write([
+    'cp',
+    if (archive) '--archive',
+    if (followLink) '--follow-link',
+    hostPath,
+    '$id:$containerPath',
+  ], timeout: const Duration(minutes: 5));
+
+  @override
+  Future<BridgeCommandResult> containerPrune({
+    List<String> filters = const [],
+  }) => cliRun([
+    'container',
+    'prune',
+    '--force',
+    for (final filter in filters) ...['--filter', filter],
+  ]);
+
+  @override
+  Future<BridgeCommandResult> containerTop(
+    String id, {
+    List<String> psArgs = const [],
+  }) => cliRun(['container', 'top', id, ...psArgs]);
+
+  @override
+  Future<BridgeCommandResult> containerDiff(String id) =>
+      cliRun(['container', 'diff', id]);
   @override
   Future<String> containerKill(String id, {String signal = 'KILL'}) async {
     await _write(['container', 'kill', '--signal', signal, id]);
@@ -440,19 +585,9 @@ class DockerContainerBridge
     List<String> arguments, {
     required int? timeoutSeconds,
     String? stdin,
+    bool keepTail = false,
   }) async {
     const cap = 65536;
-    String decode(List<int> bytes) {
-      var end = bytes.length;
-      if (end > cap) {
-        end = cap;
-        while (end > 0 && (bytes[end] & 0xc0) == 0x80) {
-          end--;
-        }
-      }
-      return utf8.decode(bytes.take(end).toList(), allowMalformed: true);
-    }
-
     if (_runner != null) {
       if (stdin != null) {
         throw BridgeCallException(
@@ -463,13 +598,16 @@ class DockerContainerBridge
         arguments,
         timeoutSeconds == null ? null : Duration(seconds: timeoutSeconds),
       );
-      final out = utf8.encode(result.stdout), err = utf8.encode(result.stderr);
+      final outBuf = _BoundedByteBuffer(cap, keepTail: keepTail)
+        ..add(utf8.encode(result.stdout));
+      final errBuf = _BoundedByteBuffer(cap, keepTail: keepTail)
+        ..add(utf8.encode(result.stderr));
       return BridgeExecResult(
         exitCode: result.exitCode,
-        stdout: decode(out),
-        stderr: decode(err),
-        stdoutTruncated: out.length > cap,
-        stderrTruncated: err.length > cap,
+        stdout: outBuf.decodeUtf8(),
+        stderr: errBuf.decodeUtf8(),
+        stdoutTruncated: outBuf.truncated,
+        stderrTruncated: errBuf.truncated,
         timedOut: result.timedOut,
       );
     }
@@ -479,23 +617,20 @@ class DockerContainerBridge
     } catch (e) {
       throw BridgeCallException('$e');
     }
-    final out = <int>[], err = <int>[];
+    final out = _BoundedByteBuffer(cap, keepTail: keepTail);
+    final err = _BoundedByteBuffer(cap, keepTail: keepTail);
     var timedOut = false;
-    // Retain one extra byte to detect a code point crossing the output cap.
-    final a = process.stdout.listen((bytes) {
-      out.addAll(bytes.take(cap + 1 - out.length));
-    });
-    final b = process.stderr.listen((bytes) {
-      err.addAll(bytes.take(cap + 1 - err.length));
-    });
+    var exited = false;
+    final a = process.stdout.listen(out.add);
+    final b = process.stderr.listen(err.add);
     final drained = Future.wait([a.asFuture<void>(), b.asFuture<void>()]);
     Timer? force;
     void terminate() {
       timedOut = true;
-      process.kill();
+      _killProcessTree(process);
       force = Timer(
         const Duration(seconds: 2),
-        () => process.kill(ProcessSignal.sigkill),
+        () => _killProcessTree(process, force: true),
       );
     }
 
@@ -504,18 +639,27 @@ class DockerContainerBridge
         : Timer(Duration(seconds: timeoutSeconds), terminate);
     try {
       final input = _writeBoundedCommandInput(process, stdin);
-      final (code, _, _) = await (process.exitCode, drained, input).wait;
+      final (code, _) = await (process.exitCode, input).wait;
+      exited = true;
+      try {
+        await drained.timeout(const Duration(seconds: 2));
+      } on TimeoutException {
+        // Grandchildren holding pipes open must not hang bounded commands.
+      }
       return BridgeExecResult(
         exitCode: code,
-        stdout: decode(out),
-        stderr: decode(err),
-        stdoutTruncated: out.length > cap,
-        stderrTruncated: err.length > cap,
+        stdout: out.decodeUtf8(),
+        stderr: err.decodeUtf8(),
+        stdoutTruncated: out.truncated,
+        stderrTruncated: err.truncated,
         timedOut: timedOut,
       );
     } finally {
       timer?.cancel();
       force?.cancel();
+      if (!exited) {
+        _killProcessTree(process, force: true);
+      }
       await a.cancel();
       await b.cancel();
     }
@@ -536,23 +680,31 @@ class DockerContainerBridge
     String id, {
     required int tail,
     String? since,
-  }) => _runBoundedCommand([
-    'container',
-    'logs',
-    '--timestamps',
-    '--tail',
-    '$tail',
-    if (since != null) ...['--since', since],
-    id,
-  ], timeoutSeconds: 60);
+  }) => _runBoundedCommand(
+    [
+      'container',
+      'logs',
+      '--timestamps',
+      '--tail',
+      '$tail',
+      if (since != null) ...['--since', since],
+      id,
+    ],
+    timeoutSeconds: 60,
+    keepTail: true,
+  );
 
   @override
-  Stream<BridgeLogEvent> containerLogs(String id) async* {
+  Stream<BridgeLogEvent> containerLogs(String id, {int? tail = 500}) =>
+      streamLogs(id, tail: tail);
+
+  Stream<BridgeLogEvent> streamLogs(String id, {int? tail = 500}) async* {
     final process = cliStart([
       'container',
       'logs',
       '--follow',
       '--timestamps',
+      if (tail != null) ...['--tail', '$tail'],
       id,
     ]);
     final events = StreamController<BridgeLogEvent>();
@@ -636,6 +788,47 @@ class DockerContainerBridge
   }
 
   @override
+  Future<BridgeCommandResult> volumeCreate({
+    required String name,
+    String? driver,
+    Map<String, String> labels = const {},
+    Map<String, String> opts = const {},
+  }) => cliRun([
+    'volume',
+    'create',
+    if (driver != null) ...['--driver', driver],
+    for (final entry in opts.entries) ...[
+      '--opt',
+      '${entry.key}=${entry.value}',
+    ],
+    for (final entry in labels.entries) ...[
+      '--label',
+      '${entry.key}=${entry.value}',
+    ],
+    name,
+  ]);
+
+  @override
+  Future<BridgeCommandResult> volumeInspect(String name) =>
+      cliRun(['volume', 'inspect', name]);
+
+  @override
+  Future<BridgeCommandResult> volumeDelete(String name, {bool force = false}) =>
+      cliRun(['volume', 'rm', if (force) '--force', name]);
+
+  @override
+  Future<BridgeCommandResult> volumePrune({
+    bool all = false,
+    List<String> filters = const [],
+  }) => cliRun([
+    'volume',
+    'prune',
+    '--force',
+    if (all) '--all',
+    for (final filter in filters) ...['--filter', filter],
+  ]);
+
+  @override
   Future<BridgeCommandResult> networkList() async {
     final result = await cliRun(['network', 'ls', '--quiet']);
     if (!result.ok || result.outputMayBeIncomplete) return result;
@@ -652,8 +845,74 @@ class DockerContainerBridge
   @override
   Future<BridgeCommandResult> networkInspect(String id) =>
       cliRun(['network', 'inspect', id]);
+
+  @override
+  Future<BridgeCommandResult> networkCreate({
+    required String name,
+    String? driver,
+    String? subnet,
+    String? gateway,
+    bool internal = false,
+    Map<String, String> labels = const {},
+  }) => cliRun([
+    'network',
+    'create',
+    if (driver != null) ...['--driver', driver],
+    if (subnet != null) ...['--subnet', subnet],
+    if (gateway != null) ...['--gateway', gateway],
+    if (internal) '--internal',
+    for (final entry in labels.entries) ...[
+      '--label',
+      '${entry.key}=${entry.value}',
+    ],
+    name,
+  ]);
+
+  @override
+  Future<BridgeCommandResult> networkDelete(String id) =>
+      cliRun(['network', 'rm', id]);
+
+  @override
+  Future<BridgeCommandResult> networkConnect(
+    String network,
+    String container, {
+    List<String> aliases = const [],
+  }) => cliRun([
+    'network',
+    'connect',
+    for (final alias in aliases) ...['--alias', alias],
+    network,
+    container,
+  ]);
+
+  @override
+  Future<BridgeCommandResult> networkDisconnect(
+    String network,
+    String container, {
+    bool force = false,
+  }) => cliRun([
+    'network',
+    'disconnect',
+    if (force) '--force',
+    network,
+    container,
+  ]);
+
+  @override
+  Future<BridgeCommandResult> networkPrune({List<String> filters = const []}) =>
+      cliRun([
+        'network',
+        'prune',
+        '--force',
+        for (final filter in filters) ...['--filter', filter],
+      ]);
+
   @override
   Future<BridgeCommandResult> composeHelp() => cliRun(['compose', '--help']);
+
+  @override
+  Future<BridgeCommandResult> composeVersion() =>
+      cliRun(['compose', 'version', '--format', 'json']);
   @override
   Future<BridgeCommandResult> composeRun(
     List<String> arguments, {
@@ -698,7 +957,8 @@ class DockerContainerBridge
         '{"Id":{{json .Id}},"RepoTags":{{json (index . "RepoTags")}},'
         '"RepoDigests":{{json (index . "RepoDigests")}},'
         '"Size":{{json (index . "Size")}},'
-        '"Created":{{json (index . "Created")}}}';
+        '"Created":{{json (index . "Created")}},'
+        '"Labels":{{if .Config}}{{json .Config.Labels}}{{else}}null{{end}}}';
     final rows = <Map<String, Object?>>[];
     const batchSize = 100;
     for (var i = 0; i < ids.length; i += batchSize) {
@@ -742,15 +1002,24 @@ class DockerContainerBridge
         final repoDigests = raw['RepoDigests'];
         final size = raw['Size'];
         final created = raw['Created'];
+        final labels = raw['Labels'];
         if ((repoTags != null &&
                 (repoTags is! List || repoTags.any((tag) => tag is! String))) ||
             (repoDigests != null &&
                 (repoDigests is! List ||
                     repoDigests.any((digest) => digest is! String))) ||
             (size != null && size is! int) ||
-            (created != null && created is! String)) {
+            (created != null && created is! String) ||
+            (labels != null && labels is! Map)) {
           throw incomplete;
         }
+        final normalizedLabels = labels is Map
+            ? <String, String>{
+                for (final entry in labels.entries)
+                  if (entry.key is String && entry.value is String)
+                    entry.key as String: entry.value as String,
+              }
+            : const <String, String>{};
         final tags = (repoTags as List? ?? [])
             .whereType<String>()
             .where((tag) => tag != '<none>:<none>')
@@ -762,6 +1031,7 @@ class DockerContainerBridge
             'repoDigests': repoDigests,
             'sizeBytes': size,
             'createdAt': created,
+            'labels': normalizedLabels,
           });
         }
       }
@@ -789,6 +1059,70 @@ class DockerContainerBridge
       },
     };
   }
+
+  @override
+  Future<BridgeCommandResult> imageInspectRaw(String reference) =>
+      cliRun(['image', 'inspect', reference]);
+
+  @override
+  Future<BridgeCommandResult> imageHistory(String reference) => cliRun([
+    'image',
+    'history',
+    '--no-trunc',
+    '--format',
+    '{{json .}}',
+    reference,
+  ]);
+
+  @override
+  Future<BridgeCommandResult> imageBuild({
+    required String contextDir,
+    String? dockerfile,
+    String? tag,
+    Map<String, String> buildArgs = const {},
+    String? target,
+    bool noCache = false,
+    String? platform,
+    Duration? timeout,
+  }) => cliRun([
+    'build',
+    if (dockerfile != null) ...['--file', dockerfile],
+    if (tag != null) ...['--tag', tag],
+    for (final entry in buildArgs.entries) ...[
+      '--build-arg',
+      '${entry.key}=${entry.value}',
+    ],
+    if (target != null) ...['--target', target],
+    if (noCache) '--no-cache',
+    if (platform != null) ...['--platform', platform],
+    contextDir,
+  ], timeout: timeout ?? const Duration(minutes: 20));
+
+  @override
+  Future<void> imageTag({required String source, required String target}) =>
+      _write(['image', 'tag', source, target]);
+
+  @override
+  Future<BridgeCommandResult> imagePush(
+    String reference, {
+    Duration? timeout,
+  }) => cliRun([
+    'image',
+    'push',
+    reference,
+  ], timeout: timeout ?? const Duration(minutes: 10));
+
+  @override
+  Future<BridgeCommandResult> imagePrune({
+    bool all = false,
+    List<String> filters = const [],
+  }) => cliRun([
+    'image',
+    'prune',
+    '--force',
+    if (all) '--all',
+    for (final filter in filters) ...['--filter', filter],
+  ]);
 
   @override
   Future<void> imageDelete(String reference) =>
@@ -841,6 +1175,83 @@ class DockerContainerBridge
   Stream<BridgeImagePullEvent> imagePullEvents() => _progress.stream;
 }
 
+void _killProcessTree(Process process, {bool force = false}) {
+  final pid = process.pid;
+  if (pid > 0) {
+    try {
+      Process.runSync('pkill', [
+        force ? '-KILL' : '-TERM',
+        '-P',
+        '$pid',
+      ], runInShell: false);
+    } on Object {
+      // Best-effort descendant cleanup.
+    }
+  }
+  try {
+    process.kill(force ? ProcessSignal.sigkill : ProcessSignal.sigterm);
+  } on Object {
+    // Process may have already exited.
+  }
+}
+
+class _BoundedByteBuffer {
+  _BoundedByteBuffer(this.cap, {required this.keepTail});
+
+  final int cap;
+  final bool keepTail;
+  final List<int> _head = <int>[];
+  final ListQueue<int> _tail = ListQueue<int>();
+  bool truncated = false;
+
+  void add(List<int> bytes) {
+    if (bytes.isEmpty) return;
+    if (!keepTail) {
+      if (_head.length <= cap) {
+        final take = cap + 1 - _head.length;
+        _head.addAll(bytes.take(take));
+        if (_head.length > cap) {
+          truncated = true;
+        }
+      } else {
+        truncated = true;
+      }
+      return;
+    }
+    for (final byte in bytes) {
+      if (_tail.length >= cap) {
+        _tail.removeFirst();
+        truncated = true;
+      }
+      _tail.addLast(byte);
+    }
+  }
+
+  String decodeUtf8() {
+    if (!keepTail) {
+      var end = _head.length;
+      if (end > cap) {
+        end = cap;
+        while (end > 0 && (_head[end] & 0xc0) == 0x80) {
+          end--;
+        }
+      }
+      return utf8.decode(_head.take(end).toList(), allowMalformed: true);
+    }
+    final bytes = _tail.toList(growable: false);
+    var start = 0;
+    if (truncated) {
+      while (start < bytes.length && (bytes[start] & 0xc0) == 0x80) {
+        start++;
+      }
+    }
+    return utf8.decode(
+      start == 0 ? bytes : bytes.sublist(start),
+      allowMalformed: true,
+    );
+  }
+}
+
 class _DockerProcess implements BridgeCliProcess {
   _DockerProcess(Future<Process> Function() launch) {
     _exit = _run(launch);
@@ -850,29 +1261,50 @@ class _DockerProcess implements BridgeCliProcess {
   Process? _process;
   bool _terminated = false;
   late final Future<int> _exit;
+
   Future<int> _run(Future<Process> Function() launch) async {
+    StreamSubscription<String>? out;
+    StreamSubscription<String>? err;
+    Timer? lateForce;
     try {
       final p = await launch();
-      await p.stdin.close();
       _process = p;
-      if (_terminated) p.kill();
-      final out = p.stdout
+      try {
+        await p.stdin.close();
+      } on Object {
+        // Ignore stdin close failures on early-exiting processes.
+      }
+      if (_terminated) {
+        _killProcessTree(p);
+        lateForce = Timer(
+          const Duration(seconds: 2),
+          () => _killProcessTree(p, force: true),
+        );
+      }
+      out = p.stdout
           .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())
           .listen(_stdout.add);
-      final err = p.stderr
+      err = p.stderr
           .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())
           .listen(_stderr.add);
       final drained = Future.wait([out.asFuture<void>(), err.asFuture<void>()]);
       final code = await p.exitCode;
-      await drained;
+      try {
+        await drained.timeout(const Duration(seconds: 2));
+      } on TimeoutException {
+        // Grandchildren holding pipes open must not hang exitCode.
+      }
       return code;
     } catch (e) {
       _stderr.add('$e');
       return 127;
     } finally {
+      lateForce?.cancel();
       _process = null;
+      await out?.cancel();
+      await err?.cancel();
       _stdout.close();
       _stderr.close();
     }
@@ -888,11 +1320,14 @@ class _DockerProcess implements BridgeCliProcess {
   Future<void> terminate() async {
     _terminated = true;
     final p = _process;
-    if (p == null) return;
-    p.kill();
+    if (p == null) {
+      await _exit;
+      return;
+    }
+    _killProcessTree(p);
     final timer = Timer(
       const Duration(seconds: 2),
-      () => p.kill(ProcessSignal.sigkill),
+      () => _killProcessTree(p, force: true),
     );
     try {
       await _exit;
@@ -903,7 +1338,8 @@ class _DockerProcess implements BridgeCliProcess {
 }
 
 class _ReplayLines {
-  final _lines = <String>[];
+  static const int _capacity = 5000;
+  final ListQueue<String> _lines = ListQueue<String>();
   bool overflowed = false;
   final _events = StreamController<String>.broadcast(sync: true);
   bool _done = false;
@@ -919,11 +1355,11 @@ class _ReplayLines {
     sink.onCancel = sub.cancel;
   });
   void add(String line) {
-    _lines.add(line);
-    if (_lines.length > 5000) {
+    if (_lines.length >= _capacity) {
       overflowed = true;
-      _lines.removeAt(0);
+      _lines.removeFirst();
     }
+    _lines.addLast(line);
     _events.add(line);
   }
 

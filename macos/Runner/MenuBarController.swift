@@ -6,7 +6,6 @@ import FlutterMacOS
 final class RunnerMenuBarController: NSObject {
   private static let visibleKey = "menuBarVisible"
   private static let startPageKey = "defaultStartPage"
-  private static let allowedStartPages: Set<String> = ["容器", "镜像", "设置"]
 
   private struct MenuContainer {
     let id: String
@@ -52,7 +51,7 @@ final class RunnerMenuBarController: NSObject {
 
   private var defaultStartPage: String {
     let page = defaults.string(forKey: Self.startPageKey) ?? "容器"
-    return Self.allowedStartPages.contains(page) ? page : "容器"
+    return page.isEmpty ? "容器" : page
   }
 
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -75,7 +74,7 @@ final class RunnerMenuBarController: NSObject {
     case "setDefaultStartPage":
       guard let arguments = call.arguments as? [String: Any],
         let page = arguments["page"] as? String,
-        Self.allowedStartPages.contains(page)
+        !page.isEmpty
       else {
         result(invalidArguments("setDefaultStartPage received an unsupported page"))
         return
@@ -136,14 +135,29 @@ final class RunnerMenuBarController: NSObject {
         NSMenuItem(title: "运行中容器（\(totalRunning)）", action: nil, keyEquivalent: "")
       )
       for container in containers {
-        let item = NSMenuItem(
-          title: "停止 \(container.id)",
+        let item = NSMenuItem(title: container.id, action: nil, keyEquivalent: "")
+        item.toolTip = container.image.isEmpty ? container.id : container.image
+
+        let submenu = NSMenu()
+        let detailItem = NSMenuItem(
+          title: "打开详情",
+          action: #selector(openContainerDetail(_:)),
+          keyEquivalent: ""
+        )
+        detailItem.target = self
+        detailItem.representedObject = container.id
+        submenu.addItem(detailItem)
+
+        let stopItem = NSMenuItem(
+          title: "停止容器",
           action: #selector(stopContainer(_:)),
           keyEquivalent: ""
         )
-        item.target = self
-        item.representedObject = container.id
-        item.toolTip = container.image.isEmpty ? container.id : container.image
+        stopItem.target = self
+        stopItem.representedObject = container.id
+        submenu.addItem(stopItem)
+
+        item.submenu = submenu
         menu.addItem(item)
       }
       if totalRunning > containers.count {
@@ -175,8 +189,12 @@ final class RunnerMenuBarController: NSObject {
     windowClosed = false
     applyVisibility()
     if window?.isMiniaturized == true { window?.deminiaturize(nil) }
-    NSApp.activate(ignoringOtherApps: true)
+    NSApp.activate()
     window?.makeKeyAndOrderFront(nil)
+  }
+
+  func openSettingsFromMenu() {
+    openSettings()
   }
 
   @objc private func openMainWindow() {
@@ -192,6 +210,12 @@ final class RunnerMenuBarController: NSObject {
   @objc private func showContainers() {
     showWindow()
     channel.invokeMethod("showContainers", arguments: nil)
+  }
+
+  @objc private func openContainerDetail(_ sender: NSMenuItem) {
+    let id = sender.representedObject as? String
+    showWindow()
+    channel.invokeMethod("showContainers", arguments: id.map { ["id": $0] })
   }
 
   @objc private func stopContainer(_ sender: NSMenuItem) {

@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/services/errors.dart';
+import 'package:ghost_container_manager/services/image_deletion_audit.dart';
 import 'package:ghost_container_manager/services/image_models.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 
@@ -306,5 +309,182 @@ void main() {
         ),
       );
     });
+  });
+
+  group('Wave 2a image operations', () {
+    test(
+      'buildImage, tagImage, pushImage, inspectImage, historyImage',
+      () async {
+        var changes = 0;
+        final svc = ImageService(bridge: bridge, onChanged: () => changes++);
+        bridge.imageBuildResult = const BridgeCommandResult(
+          exitCode: 0,
+          stdout: 'Successfully built demo',
+          stderr: '',
+        );
+
+        final build = await svc.buildImage(
+          contextDir: '/tmp/app',
+          dockerfile: 'Dockerfile',
+          tag: 'demo:v1',
+          buildArgs: const {'MODE': 'release'},
+          target: 'runtime',
+          noCache: true,
+          platform: 'linux/arm64',
+        );
+        expect(build.tag, 'demo:v1');
+        expect(build.output, contains('Successfully built'));
+        expect(bridge.imageBuildRequests.single['noCache'], isTrue);
+        expect(changes, 1);
+
+        await svc.tagImage('demo:v1', 'demo:latest');
+        expect(changes, 2);
+        expect(
+          () => svc.tagImage('demo:v1', 'sha256:${'a' * 64}'),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.invalidArgument,
+            ),
+          ),
+        );
+
+        bridge.imagePushResult = const BridgeCommandResult(
+          exitCode: 0,
+          stdout: 'pushed digest',
+          stderr: '',
+        );
+        final push = await svc.pushImage('demo:latest');
+        expect(push.reference, 'demo:latest');
+        expect(bridge.imagePushCalls, ['demo:latest']);
+        expect(changes, 2);
+
+        bridge.imageInspectRawResults['demo:v1'] = BridgeCommandResult(
+          exitCode: 0,
+          stdout: jsonEncode([
+            {'Id': 'sha256:${'b' * 64}', 'Architecture': 'arm64', 'Size': 1024},
+          ]),
+          stderr: '',
+        );
+        final raw = await svc.inspectImage('demo:v1');
+        expect(raw['Architecture'], 'arm64');
+
+        bridge.imageHistoryResults['demo:v1'] = const BridgeCommandResult(
+          exitCode: 0,
+          stdout:
+              '{"ID":"sha256:1","CreatedAt":"2026-11-01T00:00:00Z","CreatedBy":"CMD [\\"app\\"]","Size":"0B","Comment":""}\n'
+              '{"ID":"<missing>","CreatedBy":"COPY . /app","Size":"1.5MB","Comment":"layer"}\n',
+          stderr: '',
+        );
+        final history = await svc.historyImage('demo:v1');
+        expect(history, hasLength(2));
+        expect(history.first.id, 'sha256:1');
+        expect(history.last.sizeBytes, 1500000);
+        expect(history.last.comment, 'layer');
+
+        expect(
+          () => svc.buildImage(contextDir: 'relative/path'),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.invalidArgument,
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'pruneImages defaults to dangling-only and honors keep retention',
+      () async {
+        final danglingId = 'sha256:${'c' * 64}';
+        final taggedId = 'sha256:${'d' * 64}';
+        bridge.images = [
+          description(danglingId, digest: danglingId),
+          description('app:keep', digest: taggedId),
+        ];
+        var changes = 0;
+        final svc = ImageService(bridge: bridge, onChanged: () => changes++);
+        svc.bindImageRetention(
+          (ref, id) async => (keep: id == danglingId, project: 'p'),
+        );
+
+        await expectLater(
+          svc.pruneImages(),
+          throwsA(
+            isA<ImageDeletionBlocked>().having(
+              (e) => e.reason,
+              'reason',
+              'keep',
+            ),
+          ),
+        );
+        expect(bridge.imagePruneRequests, isEmpty);
+        expect(changes, 0);
+
+        final openSvc = ImageService(
+          bridge: bridge,
+          onChanged: () => changes++,
+        );
+        openSvc.bindImageRetention(
+          (ref, id) async => (keep: id == taggedId, project: 'p'),
+        );
+        // Tagged keep image does not block dangling-only prune.
+        final pruned = await openSvc.pruneImages();
+        expect(bridge.imagePruneRequests.single['all'], isFalse);
+        expect(pruned.deleted, [danglingId]);
+        expect(changes, 1);
+
+        // But all: true is blocked by the tagged keep image.
+        await expectLater(
+          openSvc.pruneImages(all: true),
+          throwsA(
+            isA<ImageDeletionBlocked>().having(
+              (e) => e.reason,
+              'reason',
+              'keep',
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'queryDeletionAudit returns empty without audit and queries SQLite',
+      () async {
+        expect(service.queryDeletionAudit().entries, isEmpty);
+        expect(
+          () => service.queryDeletionAudit(
+            since: DateTime.utc(2026, 2),
+            until: DateTime.utc(2026, 1),
+          ),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.invalidArgument,
+            ),
+          ),
+        );
+        final dir = await Directory.systemTemp.createTemp('gcm-img-audit-');
+        addTearDown(() => dir.delete(recursive: true));
+        final audit = ImageDeletionAudit(File('${dir.path}/audit.sqlite3'));
+        addTearDown(audit.dispose);
+        audit.record(
+          source: ImageDeletionSource.service,
+          project: 'demo',
+          reference: 'demo:v1',
+          imageId: 'sha256:${'e' * 64}',
+          reason: 'eligible',
+          result: ImageDeletionResult.deleted,
+        );
+        final audited = ImageService(bridge: bridge, deletionAudit: audit);
+        final res = audited.queryDeletionAudit(project: 'demo');
+        expect(res.total, 1);
+        expect(res.entries.single['reference'], 'demo:v1');
+      },
+    );
   });
 }

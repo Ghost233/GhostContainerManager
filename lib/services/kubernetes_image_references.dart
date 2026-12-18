@@ -26,8 +26,6 @@ class KubernetesImageReferences {
     };
     final reasons = <String>{
       if (!complete) 'kubernetesImageInventoryIncomplete',
-      if (repositories.isEmpty && _references.isNotEmpty)
-        'kubernetesImageIdentityUnverified',
     };
     final consumers = <String>{};
     for (final reference in _references) {
@@ -102,126 +100,131 @@ String _kubeImageRepository(String name) =>
 extension KubernetesImageReferenceInventory on KubernetesService {
   Future<KubernetesImageReferences> readImageReferences({
     String? expectedTargetId,
-  }) => _read((session) async {
-    if (expectedTargetId != null && session.target.id != expectedTargetId) {
-      throw KubernetesService._targetChanged;
-    }
-    var complete = true;
-    final references = <_KubernetesImageReference>[];
-    Future<List<_CleanupKubeObject>> collect(String kind, String path) async {
-      final raw = <Map<String, dynamic>>[];
-      try {
-        await KubernetesService._list(session, path, observedItems: raw);
-      } on GcmException {
-        complete = false;
-      } on FormatException {
-        complete = false;
+    KubernetesReadSession? session,
+  }) {
+    Future<KubernetesImageReferences> run(KubernetesReadSession active) async {
+      if (expectedTargetId != null && active.target.id != expectedTargetId) {
+        throw KubernetesService._targetChanged;
       }
-      final objects = <_CleanupKubeObject>[];
-      final uids = <String>{};
-      for (final row in raw) {
+      var complete = true;
+      final references = <_KubernetesImageReference>[];
+      Future<List<_CleanupKubeObject>> collect(String kind, String path) async {
+        final raw = <Map<String, dynamic>>[];
         try {
-          final item = _CleanupKubeObject(kind, row);
-          if (!uids.add(item.uid)) throw const FormatException();
-          objects.add(item);
+          await KubernetesService._list(active, path, observedItems: raw);
+        } on GcmException {
+          complete = false;
         } on FormatException {
           complete = false;
         }
+        final objects = <_CleanupKubeObject>[];
+        final uids = <String>{};
+        for (final row in raw) {
+          try {
+            final item = _CleanupKubeObject(kind, row);
+            if (!uids.add(item.uid)) throw const FormatException();
+            objects.add(item);
+          } on FormatException {
+            complete = false;
+          }
+        }
+        return objects;
       }
-      return objects;
-    }
 
-    Future<Map<String, String>> namespaces() async {
-      final objects = await collect('Namespace', '/api/v1/namespaces');
-      final byName = {for (final item in objects) item.name: item.uid};
-      if (byName.length != objects.length) complete = false;
-      return byName;
-    }
+      Future<Map<String, String>> namespaces() async {
+        final objects = await collect('Namespace', '/api/v1/namespaces');
+        final byName = {for (final item in objects) item.name: item.uid};
+        if (byName.length != objects.length) complete = false;
+        return byName;
+      }
 
-    final before = await namespaces();
-    final deployments = <(String, String), _CleanupKubeObject>{};
-    for (final (kind, api, plural) in _cleanupCollections) {
-      if (!_imageWorkloadKinds.contains(kind)) continue;
-      for (final item in await collect(kind, '$api/$plural')) {
-        try {
-          final namespace = _text(item.metadata['namespace']);
-          if (!before.containsKey(namespace)) throw const FormatException();
-          if (kind == 'Deployment') deployments[(namespace, item.uid)] = item;
-          final rollback = item.isRollbackReplicaSet(
-            (uid) => deployments[(namespace, uid)],
-          );
-          final object = '$namespace/${item.display}';
-          final podSpec = _object(item.podTemplate['spec']);
-          if (_array(podSpec['containers']).isEmpty) complete = false;
-          final podImages = <String, String>{};
-          for (final container in item.podContainers) {
-            final image = _text(container['image']);
-            final canonical = _kubeImageName(image);
-            final repository = isFullImageId(canonical)
-                ? null
-                : _kubeImageRepository(canonical);
-            if (container['name'] case final String name
-                when repository != null) {
-              podImages[name] = repository;
-            }
-            references.add((
-              image: image,
-              object: object,
-              reason: 'kubernetesTemplateImage',
-              repository: repository,
-            ));
-            if (rollback) {
+      final before = await namespaces();
+      final deployments = <(String, String), _CleanupKubeObject>{};
+      for (final (kind, api, plural) in _cleanupCollections) {
+        if (!_imageWorkloadKinds.contains(kind)) continue;
+        for (final item in await collect(kind, '$api/$plural')) {
+          try {
+            final namespace = _text(item.metadata['namespace']);
+            if (!before.containsKey(namespace)) throw const FormatException();
+            if (kind == 'Deployment') deployments[(namespace, item.uid)] = item;
+            final rollback = item.isRollbackReplicaSet(
+              (uid) => deployments[(namespace, uid)],
+            );
+            final object = '$namespace/${item.display}';
+            final podSpec = _object(item.podTemplate['spec']);
+            if (_array(podSpec['containers']).isEmpty) complete = false;
+            final podImages = <String, String>{};
+            for (final container in item.podContainers) {
+              final image = _text(container['image']);
+              final canonical = _kubeImageName(image);
+              final repository = isFullImageId(canonical)
+                  ? null
+                  : _kubeImageRepository(canonical);
+              if (container['name'] case final String name
+                  when repository != null) {
+                podImages[name] = repository;
+              }
               references.add((
                 image: image,
                 object: object,
-                reason: 'kubernetesRollbackImage',
+                reason: 'kubernetesTemplateImage',
                 repository: repository,
               ));
+              if (rollback) {
+                references.add((
+                  image: image,
+                  object: object,
+                  reason: 'kubernetesRollbackImage',
+                  repository: repository,
+                ));
+              }
+              if (container['imagePullPolicy'] == 'Never') {
+                references.add((
+                  image: image,
+                  object: object,
+                  reason: 'kubernetesNeverImage',
+                  repository: repository,
+                ));
+              }
             }
-            if (container['imagePullPolicy'] == 'Never') {
-              references.add((
-                image: image,
-                object: object,
-                reason: 'kubernetesNeverImage',
-                repository: repository,
-              ));
+            if (kind != 'Pod') continue;
+            for (final key in [
+              'containerStatuses',
+              'initContainerStatuses',
+              'ephemeralContainerStatuses',
+            ]) {
+              for (final raw in _array(item.status[key] ?? const [])) {
+                final status = _object(raw);
+                final id = status['imageID'];
+                if (id == null || id == '') continue;
+                final image = _text(id);
+                final named = _kubeImageName(image);
+                if (_imageDigest(named) == null) complete = false;
+                references.add((
+                  image: image,
+                  object: object,
+                  reason: 'kubernetesPodImageId',
+                  repository: named.contains('@')
+                      ? _kubeImageRepository(named)
+                      : podImages[status['name']],
+                ));
+              }
             }
+          } on FormatException {
+            complete = false;
           }
-          if (kind != 'Pod') continue;
-          for (final key in [
-            'containerStatuses',
-            'initContainerStatuses',
-            'ephemeralContainerStatuses',
-          ]) {
-            for (final raw in _array(item.status[key] ?? const [])) {
-              final status = _object(raw);
-              final id = status['imageID'];
-              if (id == null || id == '') continue;
-              final image = _text(id);
-              final named = _kubeImageName(image);
-              if (_imageDigest(named) == null) complete = false;
-              references.add((
-                image: image,
-                object: object,
-                reason: 'kubernetesPodImageId',
-                repository: named.contains('@')
-                    ? _kubeImageRepository(named)
-                    : podImages[status['name']],
-              ));
-            }
-          }
-        } on FormatException {
-          complete = false;
         }
       }
+      final after = await namespaces();
+      if (before.length != after.length ||
+          before.entries.any((entry) => after[entry.key] != entry.value)) {
+        complete = false;
+      }
+      return KubernetesImageReferences._(references, complete);
     }
-    final after = await namespaces();
-    if (before.length != after.length ||
-        before.entries.any((entry) => after[entry.key] != entry.value)) {
-      complete = false;
-    }
-    return KubernetesImageReferences._(references, complete);
-  });
+
+    return session != null ? run(session) : _read(run);
+  }
 }
 
 const _imageWorkloadKinds = {

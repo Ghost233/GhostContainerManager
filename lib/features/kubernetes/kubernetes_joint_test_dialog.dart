@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../services/errors.dart';
 import '../../services/kubernetes_service.dart';
+import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/text.dart';
 
@@ -34,13 +35,16 @@ class _KubernetesJointTestDialogState extends State<KubernetesJointTestDialog> {
   String? _error;
   bool _loading = false;
   bool _binding = false;
+  bool _mutating = false;
+
+  bool get _busy => _loading || _binding || _mutating;
 
   @override
   void initState() {
     super.initState();
     unawaited(_refresh());
     _timer = Timer.periodic(const Duration(seconds: 3), (_) {
-      if (_selected != null && !_binding) unawaited(_refresh());
+      if (_selected != null && !_binding && !_mutating) unawaited(_refresh());
     });
   }
 
@@ -62,7 +66,10 @@ class _KubernetesJointTestDialogState extends State<KubernetesJointTestDialog> {
     try {
       final groups = await widget.service.listJointTestGroups();
       if (!mounted) return;
-      final name = _selected ?? groups.firstOrNull;
+      final name = groups.contains(_selected) ? _selected : groups.firstOrNull;
+      if (name != _selected) {
+        _status = null;
+      }
       setState(() {
         _groups = groups;
         _selected = name;
@@ -108,6 +115,98 @@ class _KubernetesJointTestDialogState extends State<KubernetesJointTestDialog> {
     }
   }
 
+  Future<void> _deleteGroup(String group) async {
+    if (_busy) return;
+    setState(() => _mutating = true);
+    var deleted = false;
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          scrollable: true,
+          constraints: const BoxConstraints(maxWidth: 480),
+          title: const Text('删除联测组'),
+          content: Text('确认删除联测组「$group」？此操作仅删除联测绑定记录，不会删除 Kubernetes 资源。'),
+          actions: [
+            TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: GcmColors.destructive(dialogContext),
+                foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('确认删除'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+      setState(() => _error = null);
+      await widget.service.deleteJointTest(group);
+      deleted = true;
+      if (!mounted) return;
+      setState(() {
+        _selected = null;
+        _status = null;
+      });
+    } catch (error) {
+      if (mounted) setState(() => _error = _message(error));
+    } finally {
+      if (mounted) setState(() => _mutating = false);
+    }
+    if (mounted && deleted) await _refresh();
+  }
+
+  Future<void> _unbindMember(String group, String directory) async {
+    if (_busy) return;
+    setState(() => _mutating = true);
+    var unbound = false;
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          scrollable: true,
+          constraints: const BoxConstraints(maxWidth: 480),
+          title: const Text('解绑联测成员'),
+          content: Text(
+            '确认从联测组「$group」解绑工作区目录 $directory？\n'
+            '若该工作区绑定了多个 Service，将一并解绑；若为最后一个成员，联测组将被移除。',
+          ),
+          actions: [
+            TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: GcmColors.destructive(dialogContext),
+                foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('确认解绑'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+      setState(() => _error = null);
+      await widget.service.unbindJointTest(group: group, directory: directory);
+      unbound = true;
+      if (!mounted) return;
+      setState(() => _status = null);
+    } catch (error) {
+      if (mounted) setState(() => _error = _message(error));
+    } finally {
+      if (mounted) setState(() => _mutating = false);
+    }
+    if (mounted && unbound) await _refresh();
+  }
+
   @override
   Widget build(BuildContext context) {
     final groups = _groups;
@@ -127,22 +226,48 @@ class _KubernetesJointTestDialogState extends State<KubernetesJointTestDialog> {
           children: [
             if (groups != null && groups.isEmpty) const Text('暂无联测组'),
             if (groups != null && groups.isNotEmpty)
-              DropdownButton<String>(
-                isExpanded: true,
-                value: _selected,
-                items: [
-                  for (final name in groups)
-                    DropdownMenuItem(
-                      value: name,
-                      child: Tooltip(
-                        message: name,
-                        child: Text(name, overflow: TextOverflow.ellipsis),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButton<String>(
+                      isExpanded: true,
+                      value: groups.contains(_selected) ? _selected : null,
+                      items: [
+                        for (final name in groups)
+                          DropdownMenuItem(
+                            value: name,
+                            child: Tooltip(
+                              message: name,
+                              child: Text(
+                                name,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ),
+                      ],
+                      onChanged: _busy
+                          ? null
+                          : (name) => _refresh(select: name),
+                    ),
+                  ),
+                  if (_selected case final selected?
+                      when groups.contains(selected)) ...[
+                    const SizedBox(width: 8),
+                    Tooltip(
+                      message: '删除联测组',
+                      child: TextButton(
+                        style: TextButton.styleFrom(
+                          foregroundColor: GcmColors.destructive(context),
+                        ),
+                        onPressed: _busy ? null : () => _deleteGroup(selected),
+                        child: const Text('删除'),
                       ),
                     ),
+                  ],
                 ],
-                onChanged: _loading ? null : (name) => _refresh(select: name),
               ),
-            if (_loading && status == null) const LinearProgressIndicator(),
+            if ((_loading || _mutating) && status == null)
+              const LinearProgressIndicator(),
             if (_error case final error?)
               SelectableText(
                 error,
@@ -186,7 +311,20 @@ class _KubernetesJointTestDialogState extends State<KubernetesJointTestDialog> {
                             },
                           ),
                           const SizedBox(width: 8),
-                          Flexible(child: Text(_reasonLabel(entry.reason))),
+                          Expanded(child: Text(_reasonLabel(entry.reason))),
+                          if (entry.member.directory case final directory?)
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                foregroundColor: GcmColors.destructive(context),
+                              ),
+                              onPressed: _busy
+                                  ? null
+                                  : () => _unbindMember(
+                                      status.group.name,
+                                      directory,
+                                    ),
+                              child: const Text('解绑'),
+                            ),
                         ],
                       ),
                     ],
@@ -202,13 +340,13 @@ class _KubernetesJointTestDialogState extends State<KubernetesJointTestDialog> {
           child: const Text('关闭'),
         ),
         IconButton(
-          onPressed: _loading ? null : _refresh,
+          onPressed: _busy ? null : _refresh,
           tooltip: '刷新联测状态',
           icon: const Icon(Icons.refresh),
         ),
         if (target != null)
           FilledButton(
-            onPressed: _loading || _binding ? null : () => _bind(target),
+            onPressed: _busy ? null : () => _bind(target),
             child: const Text('绑定成员'),
           ),
       ],

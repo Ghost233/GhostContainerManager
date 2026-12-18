@@ -203,6 +203,8 @@ extension on ProjectCleanup {
     final raw = current?.rawConfiguration['docker'];
     final config = raw is Map ? raw['Config'] : null;
     final timeout = config is Map ? config['StopTimeout'] : null;
+    final hasDrainUrl =
+        current?.labels.containsKey(_workspaceDrainUrl) ?? false;
     final result = await _containers.changeWorkspaceContainerPower(
       row.id,
       name: row.reference,
@@ -212,18 +214,20 @@ extension on ProjectCleanup {
       recheck: () async {
         final reason = await recheck();
         if (reason != null || resume) return reason;
-        if (current == null ||
-            !await _readWorkspaceDrain(
-              current,
-              initiate: true,
-              beforePost: approvalCurrent,
-            )) {
-          return 'drainUnverified';
-        }
-        final changed = await recheck();
-        if (changed != null) return changed;
-        if (!await _readWorkspaceDrain(current, requireDrained: true)) {
-          return 'drainUnverified';
+        if (hasDrainUrl) {
+          if (current == null ||
+              !await _readWorkspaceDrain(
+                current,
+                initiate: true,
+                beforePost: approvalCurrent,
+              )) {
+            return 'drainUnverified';
+          }
+          final changed = await recheck();
+          if (changed != null) return changed;
+          if (!await _readWorkspaceDrain(current, requireDrained: true)) {
+            return 'drainUnverified';
+          }
         }
         return await scopeChanged() ??
             (await verifyEngine() ? null : 'engineChanged');
@@ -255,7 +259,6 @@ extension on ProjectCleanup {
             : finished != null &&
                   finished != row.data['finishedAt'] &&
                   state['ExitCode'] is int &&
-                  state['ExitCode'] != 137 &&
                   started == row.data['startedAt'])) {
       return (saved: null, reason: 'readbackUnverified', failed: true);
     }
@@ -266,6 +269,7 @@ extension on ProjectCleanup {
         'action': 'startContainer',
         'startedAt': started,
         'finishedAt': finished,
+        if (!resume && state['ExitCode'] is int) 'exitCode': state['ExitCode'],
         'restartCount': docker is Map ? docker['RestartCount'] : null,
       },
       reason: null,

@@ -6,6 +6,9 @@
 /// through the shared services or the injected [ProjectCli] seam.
 library;
 
+// Public named parameters initialize private fields.
+// ignore_for_file: prefer_initializing_formals
+
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
@@ -82,6 +85,45 @@ extension ProjectDesktopProtection on ProjectService {
       containers: runtime.where((row) => ids.contains(row.dockerId)).toList(),
       namespaces: namespaces,
     );
+  }
+}
+
+/// Explicit management-directory registration helpers on [ProjectService].
+///
+/// Defined as an extension in the same library (matching
+/// [ProjectDesktopProtection]) so existing `implements ProjectService` test
+/// doubles remain source-compatible while callers invoke
+/// `projectService.registerDirectory` / `unregisterDirectory` directly.
+extension ProjectDirectoryRegistration on ProjectService {
+  /// Explicitly registers an existing management directory in [directoryRegistry].
+  /// Never modifies files on disk or creates/claims Docker or Kubernetes objects.
+  Future<String> registerDirectory(String path) async {
+    final canonical = await _cleanupDirectory(path);
+    final identity = await directoryRegistry.directoryIdentity(canonical);
+    if (identity == null) {
+      throw const GcmException(GcmErrorCode.conflict, '无法核实管理目录身份。');
+    }
+    final alreadyRegistered = (await directoryRegistry.registeredDirectories())
+        .contains(canonical);
+    await directoryRegistry.registerImageHistoryDirectory(canonical, identity);
+    if (!alreadyRegistered) _onChanged?.call();
+    return canonical;
+  }
+
+  /// Removes [path]'s metadata registration from [directoryRegistry].
+  /// Never deletes files on disk or Docker/Kubernetes objects.
+  Future<bool> unregisterDirectory(String path) async {
+    try {
+      final removed = await directoryRegistry.unregisterDirectory(path);
+      if (removed) _onChanged?.call();
+      return removed;
+    } on ArgumentError catch (error) {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        '请指定绝对管理目录路径。',
+        cause: error,
+      );
+    }
   }
 }
 
@@ -438,6 +480,7 @@ class ProjectService {
     ReadWorkspaceVolumeReferences? readComposeVolumeReferences,
     VerifyWorkspaceVolumeSource? verifyComposeVolumeSource,
     DateTime Function()? clock,
+    void Function()? onChanged,
   }) => ProjectService._(
     cli,
     containerService,
@@ -453,6 +496,7 @@ class ProjectService {
     readComposeVolumeReferences: readComposeVolumeReferences,
     verifyComposeVolumeSource: verifyComposeVolumeSource,
     clock: clock,
+    onChanged: onChanged,
   );
 
   ProjectService._(
@@ -470,9 +514,9 @@ class ProjectService {
     ReadWorkspaceVolumeReferences? readComposeVolumeReferences,
     VerifyWorkspaceVolumeSource? verifyComposeVolumeSource,
     DateTime Function()? clock,
-    // Keep the public named parameter while initializing a private field.
-    // ignore: prefer_initializing_formals
+    void Function()? onChanged,
   }) : _directoryRegistry = directoryRegistry,
+       _onChanged = onChanged,
        _projectPaths = <String>{...projectPaths},
        _cleanup =
            cleanup ??
@@ -527,6 +571,7 @@ class ProjectService {
   final ProjectBuildLogStore _buildLogStore;
   final ProjectCleanup _cleanup;
   final DateTime Function() _clock;
+  final void Function()? _onChanged;
   final Map<String, DateTime> _lastBuildAt = <String, DateTime>{};
   final Set<String> _lockedProjects = <String>{};
 
@@ -765,6 +810,16 @@ class ProjectService {
           }
         }
         _lastBuildAt[resolved.project] = _clock();
+        final tracking = testsPassed == false
+            ? null
+            : await _trackBuiltImage(
+                resolved.project,
+                image,
+                priorImageId,
+                directory,
+                preexistingImages,
+              );
+        _onChanged?.call();
         return ProjectBuildResult(
           project: resolved.project,
           image: image,
@@ -773,15 +828,7 @@ class ProjectService {
           testsPassed: testsPassed,
           output: failureOutput,
           failureLogPath: failureLogPath,
-          resourceTracking: testsPassed == false
-              ? null
-              : await _trackBuiltImage(
-                  resolved.project,
-                  image,
-                  priorImageId,
-                  directory,
-                  preexistingImages,
-                ),
+          resourceTracking: tracking,
         );
       } catch (error) {
         if (!failureRecorded) {
@@ -1032,17 +1079,23 @@ class ProjectService {
       });
   }
 
-  Future<void> setImageHistoryGlobalEnabled(bool enabled) =>
-      directoryRegistry.setImageHistoryGlobalEnabled(enabled);
+  Future<void> setImageHistoryGlobalEnabled(bool enabled) async {
+    await directoryRegistry.setImageHistoryGlobalEnabled(enabled);
+    _onChanged?.call();
+  }
 
   Future<DirectoryCleanupPolicy> setDirectoryImageHistoryEnabled(
     DirectoryCleanupPolicy selection,
     bool enabled,
-  ) => directoryRegistry.setCleanupPolicy(
-    selection.path,
-    expectedIdentity: selection.directoryIdentity,
-    imageHistoryOverride: enabled,
-  );
+  ) async {
+    final policy = await directoryRegistry.setCleanupPolicy(
+      selection.path,
+      expectedIdentity: selection.directoryIdentity,
+      imageHistoryOverride: enabled,
+    );
+    _onChanged?.call();
+    return policy;
+  }
 
   Future<List<Map<String, Object?>>> imageHistoryRecords(String path) async {
     final audit = _imageService.deletionAudit;
@@ -1345,12 +1398,14 @@ class ProjectService {
               source: source,
             ),
           );
-      return scope.project == null
+      final result = await (scope.project == null
           ? execute()
-          : _withProjectLock(scope.project!, execute);
+          : _withProjectLock(scope.project!, execute));
+      _onChanged?.call();
+      return result;
     }
     final resolved = await _resolveProject(project: project, path: path);
-    return _withProjectLock(
+    final result = await _withProjectLock(
       resolved.project,
       () => _cleanup.execute(
         project: resolved.project,
@@ -1359,6 +1414,8 @@ class ProjectService {
         confirmedVolume: confirmedVolume,
       ),
     );
+    _onChanged?.call();
+    return result;
   }
 
   Future<String> _cleanupDirectory(String path) async {
@@ -1376,7 +1433,12 @@ class ProjectService {
   Future<({String? project, String path})> _cleanupScope(String path) async {
     final canonical = await _cleanupDirectory(path);
     final config = File(_join(canonical, 'ghostcontainer.toml'));
-    final project = await config.exists() ? await _readPrefix(canonical) : null;
+    String? project;
+    if (await config.exists()) {
+      project = await _readPrefix(canonical);
+    } else {
+      project = await _cleanup.projectForBuildPath(canonical);
+    }
     return (project: project, path: canonical);
   }
 
@@ -1441,7 +1503,7 @@ class ProjectService {
           directory != null &&
           priorImageId != imageId &&
           preexistingImages?.contains(imageId) == false;
-      if (created && rows.isEmpty) {
+      if (created) {
         await directoryRegistry.registerImageHistoryDirectory(
           directory.path,
           directory.identity,
@@ -1598,6 +1660,7 @@ class ProjectService {
           }
         }
       }
+      _onChanged?.call();
       return ProjectPublishResult(
         retainedLocal: List.unmodifiable(retainedLocal),
         imageDeletionAudit: List.unmodifiable(audit),
@@ -1669,6 +1732,7 @@ class ProjectService {
       );
       _ensureProcessSucceeded(pulled, '拉回项目镜像');
       await _runCli(<String>['image', 'tag', remote, reference]);
+      _onChanged?.call();
       return ProjectRestoreResult(
         project: resolved.project,
         restored: <ProjectRestoredImage>[
@@ -1931,6 +1995,7 @@ class ProjectService {
       }
 
       final afterBytes = dryRun ? beforeBytes : await _diskUsageBytes();
+      if (!dryRun) _onChanged?.call();
       return ProjectReclaimReport(
         project: resolved.project,
         stoppedContainers: List<String>.unmodifiable(stopped),

@@ -62,14 +62,20 @@ extension _WorkspaceImages on ProjectCleanup {
       );
       List<String>? compose;
       try {
-        compose = await _readWorkspaceComposeImages?.call((
-          path: path,
-          previousImageId: row.identity,
-          previousReference: row.reference,
-          currentImageId: row.identity,
-          currentReference: row.reference,
-          previousAliases: aliases,
-        ));
+        final callback = _readWorkspaceComposeImages;
+        if (callback != null) {
+          compose = await runZoned(
+            () => callback((
+              path: path,
+              previousImageId: row.identity,
+              previousReference: row.reference,
+              currentImageId: row.identity,
+              currentReference: row.reference,
+              previousAliases: aliases,
+            )),
+            zoneValues: {#gcmExcludeComposeDirectory: path},
+          );
+        }
       } on Object {
         // Missing static definitions protect the image.
       }
@@ -86,7 +92,8 @@ extension _WorkspaceImages on ProjectCleanup {
         if (!complete ||
             local.any((image) => !isFullImageId(image.digest ?? '')))
           'inventoryIncomplete',
-        if (kubernetes?.complete != true) 'kubernetesImageInventoryIncomplete',
+        if (readKubernetesImages != null && kubernetes?.complete != true)
+          'kubernetesImageInventoryIncomplete',
         ...?external?.reasons,
         if (compose == null)
           'composeImageInventoryIncomplete'

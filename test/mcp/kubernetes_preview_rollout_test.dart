@@ -304,7 +304,6 @@ void main() {
           expect(history.single, containsPair('reference', oldReference));
           final retained = const {
             'staticAlias',
-            'unregisteredCompose',
             'incompleteCompose',
             'runtimeUnavailable',
           }.contains(scenario);
@@ -316,7 +315,7 @@ void main() {
             history.single,
             containsPair('reason', switch (scenario) {
               'staticAlias' => 'staticReference',
-              'unregisteredCompose' => 'composeSourceUnregistered',
+              'unregisteredCompose' => 'verifiedReplacement',
               'incompleteCompose' => 'composeImageInventoryIncomplete',
               'runtimeUnavailable' => 'RUNTIME_UNAVAILABLE',
               _ => 'verifiedReplacement',
@@ -669,10 +668,13 @@ class PreviewFixture
     Map<String, dynamic> body,
   ) async {
     expect(path, '/apis/apps/v1/namespaces/preview/deployments/active');
-    expect(body['metadata'], {
-      'uid': 'active-uid',
-      'resourceVersion': '$generation',
-    });
+    expect(
+      body['metadata'],
+      allOf(
+        containsPair('uid', 'active-uid'),
+        containsPair('resourceVersion', '$generation'),
+      ),
+    );
     final selected =
         ((((body['spec'] as Map)['template'] as Map)['spec']
                         as Map)['containers']

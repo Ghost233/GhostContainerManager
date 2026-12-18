@@ -1,3 +1,4 @@
+import '../../services/errors.dart';
 import '../../services/kubernetes_service.dart';
 import '../tool_catalog.dart';
 import '../tool_registrar.dart';
@@ -252,5 +253,283 @@ void registerKubernetesTools(
         summary: '测试 Pod ${result.pod.name} 的原生日志。',
       );
     }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_pod_logs',
+    callback: (args, _) => guardToolCall(() async {
+      final result = await service.readPodLog(
+        namespace: args['namespace'] as String,
+        pod: args['pod'] as String,
+        container: args['container'] as String?,
+        tailLines: args['tailLines'] as int?,
+        sinceSeconds: args['sinceSeconds'] as int?,
+        previous: args['previous'] == true,
+        timestamps: args['timestamps'] == true,
+        expectedTargetId: args['targetId'] as String?,
+        expectedNamespaceUid: args['namespaceUid'] as String?,
+      );
+      return (
+        data: <String, Object?>{
+          'target': result.target.toWire(),
+          'namespace': result.namespace,
+          'pod': result.pod,
+          'container': ?result.container,
+          'logs': result.logs,
+        },
+        summary: '已读取命名空间 ${result.namespace} 中 Pod ${result.pod} 的日志。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_event_list',
+    callback: (args, _) => guardToolCall(() async {
+      final result = await service.listEvents(
+        namespace: args['namespace'] as String,
+        involvedObjectName: args['involvedObjectName'] as String?,
+        involvedObjectKind: args['involvedObjectKind'] as String?,
+        expectedTargetId: args['targetId'] as String?,
+        expectedNamespaceUid: args['namespaceUid'] as String?,
+      );
+      final page = listPageArguments(args);
+      final slice = listPageSlice(
+        result.events,
+        limit: page.limit,
+        offset: page.offset,
+      );
+      return (
+        data: <String, Object?>{
+          'target': result.target.toWire(),
+          'namespace': result.namespace.toWire(),
+          'events': slice,
+          ...listPageEnvelope(
+            total: result.events.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary:
+            '命名空间 ${result.namespace.name} 共 ${result.events.length} 条事件，本页 ${slice.length} 条。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_resource_get',
+    callback: (args, _) => guardToolCall(() async {
+      final kind = _parseKubernetesKind(args['kind'] as String);
+      final namespace = args['namespace'] as String;
+      final name = args['name'] as String;
+      final includeSecretData = args['includeSecretData'] == true;
+      final result = await service.readResource(
+        kind: kind,
+        namespace: namespace,
+        name: name,
+        includeSecretData: includeSecretData,
+        expectedTargetId: args['targetId'] as String?,
+        expectedNamespaceUid: args['namespaceUid'] as String?,
+      );
+      final redactedNote = kind == KubernetesKind.secret && !includeSecretData
+          ? '（Secret 数据已默认脱敏）'
+          : '';
+      return (
+        data: <String, Object?>{
+          'target': result.target.toWire(),
+          'namespace': result.namespace.toWire(),
+          'resource': result.resource,
+        },
+        summary: '已读取 $namespace/${kind.label}/$name$redactedNote。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_workload_scale',
+    callback: (args, _) => guardToolCall(() async {
+      final kind = _parseKubernetesKind(args['kind'] as String);
+      final replicas = args['replicas'] as int;
+      final updated = await service.scaleWorkload(
+        kind: kind,
+        namespace: args['namespace'] as String,
+        name: args['name'] as String,
+        replicas: replicas,
+        uid: args['uid'] as String,
+        resourceVersion: args['resourceVersion'] as String,
+        expectedTargetId: args['targetId'] as String?,
+        expectedNamespaceUid: args['namespaceUid'] as String?,
+      );
+      return (
+        data: <String, Object?>{'resource': updated.toWire()},
+        summary: '已将 ${updated.kind.label}/${updated.name} 副本数调整为 $replicas。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_workload_restart',
+    callback: (args, _) => guardToolCall(() async {
+      final kind = _parseKubernetesKind(args['kind'] as String);
+      final updated = await service.rolloutRestartWorkload(
+        kind: kind,
+        namespace: args['namespace'] as String,
+        name: args['name'] as String,
+        uid: args['uid'] as String,
+        resourceVersion: args['resourceVersion'] as String,
+        expectedTargetId: args['targetId'] as String?,
+        expectedNamespaceUid: args['namespaceUid'] as String?,
+      );
+      return (
+        data: <String, Object?>{'resource': updated.toWire()},
+        summary: '已触发 ${updated.kind.label}/${updated.name} 滚动重启。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_resource_delete',
+    callback: (args, _) => guardToolCall(() async {
+      final kind = _parseKubernetesKind(args['kind'] as String);
+      final namespace = args['namespace'] as String;
+      final name = args['name'] as String;
+      final uid = args['uid'] as String;
+      await service.deleteResource(
+        kind: kind,
+        namespace: namespace,
+        name: name,
+        uid: uid,
+        resourceVersion: args['resourceVersion'] as String,
+        propagationPolicy: args['propagationPolicy'] as String? ?? 'Background',
+        expectedTargetId: args['targetId'] as String?,
+        expectedNamespaceUid: args['namespaceUid'] as String?,
+      );
+      return (
+        data: <String, Object?>{
+          'kind': kind.label,
+          'namespace': namespace,
+          'name': name,
+          'uid': uid,
+          'deleted': true,
+        },
+        summary: '已请求删除 $namespace/${kind.label}/$name（uid=$uid）。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_terminal_pods_cleanup',
+    callback: (args, _) => guardToolCall(() async {
+      final dryRun = args['dryRun'] as bool? ?? true;
+      final approvedUids =
+          (args['approvedUids'] as List?)?.cast<String>() ?? const <String>[];
+      final result = await service.cleanupTerminalPods(
+        namespace: args['namespace'] as String,
+        dryRun: dryRun,
+        approvedUids: approvedUids,
+        expectedTargetId: args['targetId'] as String?,
+        expectedNamespaceUid: args['namespaceUid'] as String?,
+      );
+      return (
+        data: <String, Object?>{
+          'target': result.target.toWire(),
+          'namespace': result.namespace.toWire(),
+          'dryRun': dryRun,
+          'candidates': result.candidates.map((c) => c.toWire()).toList(),
+          'deletedUids': result.deletedUids,
+          'skipped': result.skipped,
+        },
+        summary: dryRun
+            ? '命名空间 ${result.namespace.name} 终态 Pod 预览：'
+                  '${result.candidates.length} 个候选，跳过 ${result.skipped.length} 个。'
+            : '命名空间 ${result.namespace.name} 终态 Pod 清理：'
+                  '已删除 ${result.deletedUids.length}/${result.candidates.length} 个，'
+                  '跳过 ${result.skipped.length} 个。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_joint_test_unbind',
+    callback: (args, _) => guardToolCall(() async {
+      final group = args['group'] as String;
+      final directory = args['directory'] as String;
+      final removed = await service.unbindJointTest(
+        group: group,
+        directory: directory,
+      );
+      return (
+        data: <String, Object?>{
+          'group': group,
+          'directory': directory,
+          'removed': removed,
+        },
+        summary: removed
+            ? '已从联测组 $group 解除目录 $directory 的绑定。'
+            : '联测组 $group 中未找到目录 $directory 的绑定。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_joint_test_delete',
+    callback: (args, _) => guardToolCall(() async {
+      final group = args['group'] as String;
+      final removed = await service.deleteJointTest(group);
+      return (
+        data: <String, Object?>{'group': group, 'removed': removed},
+        summary: removed ? '已删除联测组 $group。' : '联测组 $group 不存在。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_workspace_test_abandon',
+    callback: (args, _) => guardToolCall(() async {
+      final status = await service.abandonTestRun(
+        args['directory'] as String,
+        args['runId'] as String,
+        forceStale: args['forceStale'] == true,
+      );
+      return (
+        data: status.toWire(),
+        summary: '已将测试轮次 ${status.run.id} 标记为已结束（${status.state.name}）。',
+      );
+    }),
+  );
+  registerCatalogTool(
+    registrar,
+    'kubernetes_namespace_unregister_stale',
+    callback: (args, _) => guardToolCall(() async {
+      final directory = args['directory'] as String;
+      final targetId = args['targetId'] as String?;
+      final namespaceUid = args['namespaceUid'] as String?;
+      final removed = await service.unregisterStaleWorkspaceNamespace(
+        directory,
+        targetId: targetId,
+        namespaceUid: namespaceUid,
+        verifyCluster: args['verifyCluster'] as bool? ?? true,
+      );
+      return (
+        data: <String, Object?>{
+          'directory': directory,
+          'targetId': ?targetId,
+          'namespaceUid': ?namespaceUid,
+          'removed': removed,
+        },
+        summary: removed
+            ? '已注销目录 $directory 的失效 Kubernetes 命名空间登记。'
+            : '目录 $directory 没有匹配的失效 Kubernetes 命名空间登记。',
+      );
+    }),
+  );
+}
+
+KubernetesKind _parseKubernetesKind(String label) {
+  for (final kind in KubernetesKind.values) {
+    if (kind.label == label) return kind;
+  }
+  throw GcmException(
+    GcmErrorCode.invalidArgument,
+    '不支持的 Kubernetes 资源类型：$label。',
   );
 }

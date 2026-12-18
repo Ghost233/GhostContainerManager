@@ -18,10 +18,12 @@ class KubernetesPage extends StatefulWidget {
     required this.service,
     this.containers,
     this.layout,
+    this.onOpenContainer,
   });
   final KubernetesService service;
   final ContainerService? containers;
   final DesktopLayout? layout;
+  final void Function(String containerId)? onOpenContainer;
 
   @override
   State<KubernetesPage> createState() => _KubernetesPageState();
@@ -415,6 +417,7 @@ class _KubernetesPageState extends State<KubernetesPage> {
                 namespaces: _namespaces,
                 layout: widget.layout,
                 targetId: target.id,
+                service: widget.service,
                 runtime: _runtime,
                 runtimeError: _runtimeError,
                 onOpenTestRecord: (workspace, runId) => openTests(
@@ -422,6 +425,8 @@ class _KubernetesPageState extends State<KubernetesPage> {
                   runId: runId,
                   recordsOnly: true,
                 ),
+                onOpenContainer: widget.onOpenContainer,
+                onRefresh: _refresh,
                 resources: _resources,
                 pending: _pendingNamespaces,
                 errors: _namespaceErrors,

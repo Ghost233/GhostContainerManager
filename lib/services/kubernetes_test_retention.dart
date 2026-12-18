@@ -8,11 +8,21 @@ typedef _TestAttempt = ({
 
 extension KubernetesTestRetention on KubernetesService {
   // Only work submitted or reconciled by an execution starts an observer.
-  void _watchTest(KubernetesTestRun run, {int observationFailures = 0}) {
+  void _watchTest(
+    KubernetesTestRun run, {
+    int observationFailures = 0,
+    int pollCount = 0,
+  }) {
     _testObservers.remove(run.workspace)?.cancel();
     if (_disposed) return;
+    final baseMs = testObservationInterval.inMilliseconds;
+    final step = observationFailures > 0
+        ? const [1, 2, 5, 15, 30, 60][observationFailures.clamp(0, 5)]
+        : (baseMs >= 1000 ? const [1, 2, 5, 10, 15][pollCount.clamp(0, 4)] : 1);
+    final delayMs = (baseMs * step).clamp(1, 60000);
     late final Timer timer;
-    timer = Timer(testObservationInterval, () async {
+    timer = Timer(Duration(milliseconds: delayMs), () async {
+      if (_disposed) return;
       final registry = directoryRegistry!;
       var pending = true;
       var failures = 0;
@@ -27,24 +37,25 @@ extension KubernetesTestRetention on KubernetesService {
             final current = runs.where((item) => !item.rejected).firstOrNull;
             if (current?.id != run.id) return false;
             return _read((session) async {
-              if (session is! KubernetesTestDeleteSession) return true;
+              if (session is! KubernetesTestDeleteSession) return false;
               return _advanceRetention(session, registry, current!, runs);
             });
           },
         );
-      } catch (error) {
-        if (error is! GcmException &&
-            error is! FileSystemException &&
-            error is! FormatException) {
-          rethrow;
-        }
-        // Keep stored cleanup intent, with bounded retries until the next execution.
+      } on Object {
+        // Keep stored cleanup intent, with bounded backoff on transient errors.
         failures = observationFailures + 1;
       }
-      if (_testObservers[run.workspace] != timer) return;
+      if (_disposed || _testObservers[run.workspace] != timer) return;
       _testObservers.remove(run.workspace);
-      if (pending && failures < 8) {
-        _watchTest(run, observationFailures: failures);
+      if (pending) {
+        _watchTest(
+          run,
+          observationFailures: failures,
+          pollCount: failures == 0 ? pollCount + 1 : pollCount,
+        );
+      } else {
+        _notifyChanged();
       }
     });
     _testObservers[run.workspace] = timer;
@@ -166,8 +177,7 @@ extension KubernetesTestRetention on KubernetesService {
         in runs.skipWhile((item) => item.id != current.id).skip(1)) {
       if (!older.finished ||
           older.targetId != current.targetId ||
-          (older.cleanup == KubernetesTestCleanup.gone &&
-              older.podUids == null) ||
+          older.cleanup == KubernetesTestCleanup.gone ||
           older.jobUid == null) {
         continue;
       }

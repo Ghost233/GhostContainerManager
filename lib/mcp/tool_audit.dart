@@ -72,7 +72,9 @@ class McpToolAuditor {
     if (_records.length > capacity) {
       _records.removeRange(capacity, _records.length);
     }
-    _changes.add(null);
+    if (!_changes.isClosed) {
+      _changes.add(null);
+    }
   }
 
   /// Convenience used by the server wrapper; takes the start instant.

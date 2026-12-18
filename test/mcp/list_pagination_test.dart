@@ -346,7 +346,7 @@ void main() {
       }
     });
 
-    test('摘要瘦身：7 个容器只预览前 5 个标识并以 … 收尾', () async {
+    test('content 兼容返回：7 个容器全部包含在 content 文本 JSON 中不丢弃', () async {
       bridge.containers = [
         for (var i = 1; i <= 7; i++) snapshotPayload(id: 'c0$i'),
       ];
@@ -356,11 +356,9 @@ void main() {
       expect(data['total'], 7);
       expect(data['returned'], 7);
       final text = summaryText(result);
-      for (var i = 1; i <= 5; i++) {
+      for (var i = 1; i <= 7; i++) {
         expect(text, contains('c0$i'));
       }
-      expect(text, isNot(contains('c06')));
-      expect(text, isNot(contains('c07')));
       expect(text, contains('…'));
     });
   });

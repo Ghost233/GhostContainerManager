@@ -1,23 +1,28 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
 
-import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../services/compose_service.dart';
 import '../../services/container_logs_parser.dart';
 import '../../services/container_models.dart';
 import '../../services/container_service.dart';
 import '../../ui/colors.dart';
+import '../../ui/command_argv.dart';
 import '../../ui/components.dart';
 import '../../ui/motion.dart';
-import '../../ui/text.dart';
+import '../../ui/text.dart' hide formatBytes;
+import '../resource_browser.dart';
 import 'containers_page.dart'
     show ContainerActivityLabel, ContainerStateDot, ContainerStateLabel;
 import 'stats_chart.dart';
 
-/// 容器详情：标题栏（返回 + 名称 + 状态 + 操作组）+ 三标签页。
+/// 容器详情：标题栏（返回 + 名称 + 状态 + 操作组）+ 统一 DetailTabScaffold。
 class ContainerDetailView extends StatefulWidget {
   const ContainerDetailView({
     super.key,
@@ -27,10 +32,13 @@ class ContainerDetailView extends StatefulWidget {
     this.dockerId,
     this.snapshot,
     this.initialTab = 0,
+    this.tabRequest = 0,
+    this.showBack = true,
     this.registeredDirectory,
     this.ownershipUnknown = false,
     this.onOpenKubernetes,
     this.onOpenProtection,
+    this.onAction,
   });
 
   final ContainerService service;
@@ -39,27 +47,61 @@ class ContainerDetailView extends StatefulWidget {
   final String? dockerId;
   final ContainerSnapshotInfo? snapshot;
   final int initialTab;
+  final int tabRequest;
+  final bool showBack;
   final String? registeredDirectory;
   final bool ownershipUnknown;
   final VoidCallback? onOpenKubernetes;
   final ValueChanged<String>? onOpenProtection;
+  final ValueChanged<String>? onAction;
 
   @override
   State<ContainerDetailView> createState() => _ContainerDetailViewState();
 }
 
 class _ContainerDetailViewState extends State<ContainerDetailView> {
+  static Object? _activeStatsToken;
+  final Object _statsToken = Object();
+
   String get _reference => widget.dockerId ?? widget.containerId;
-  late final Future<ContainerSnapshotInfo> _detail = widget.service.inspect(
-    _reference,
-  );
+  int _detailRevision = 0;
+  late Future<ContainerSnapshotInfo> _detail;
   late final StreamSubscription<Map<String, ContainerActivity>>
   _activitySubscription;
   ContainerActivity? _activity;
+  late int _currentTab;
+  bool _managedTabs = false;
+
+  int _tabCount(bool managed) => managed ? 5 : 6;
+
+  Future<ContainerSnapshotInfo> _fetchDetail() {
+    final revision = ++_detailRevision;
+    final ref = _reference;
+    return widget.service.inspect(ref).then((info) {
+      if (mounted &&
+          revision == _detailRevision &&
+          info.kubernetesManaged != _managedTabs) {
+        setState(() {
+          _managedTabs = info.kubernetesManaged;
+          _currentTab = _currentTab.clamp(0, _tabCount(_managedTabs) - 1);
+        });
+      }
+      return info;
+    });
+  }
+
+  void _reloadDetail() {
+    setState(() {
+      _detail = _fetchDetail();
+    });
+  }
 
   @override
   void initState() {
     super.initState();
+    _managedTabs = widget.snapshot?.kubernetesManaged ?? false;
+    _currentTab = widget.initialTab.clamp(0, _tabCount(_managedTabs) - 1);
+    _detail = _fetchDetail();
     _activity = widget.service.currentActivities[widget.containerId];
     _activitySubscription = widget.service.activityChanges.listen((activities) {
       final next = activities[widget.containerId];
@@ -67,13 +109,48 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
       setState(() => _activity = next);
     });
     // 进入详情即把该容器设为前台 stats 采样目标（task-40 接缝）。
+    _activeStatsToken = _statsToken;
     widget.service.setStatsTarget(_reference);
+  }
+
+  @override
+  void didUpdateWidget(covariant ContainerDetailView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldRef = oldWidget.dockerId ?? oldWidget.containerId;
+    if (oldRef != _reference) {
+      _activeStatsToken = _statsToken;
+      widget.service.setStatsTarget(_reference);
+    }
+    final managed = widget.snapshot?.kubernetesManaged ?? _managedTabs;
+    if (managed != _managedTabs) {
+      _managedTabs = managed;
+      _currentTab =
+          (widget.tabRequest != oldWidget.tabRequest
+                  ? widget.initialTab
+                  : _currentTab)
+              .clamp(0, _tabCount(_managedTabs) - 1);
+    } else if (widget.tabRequest != oldWidget.tabRequest ||
+        widget.initialTab != oldWidget.initialTab) {
+      _currentTab = widget.initialTab.clamp(0, _tabCount(_managedTabs) - 1);
+    }
+    final stateChanged =
+        widget.snapshot?.state != oldWidget.snapshot?.state ||
+        widget.snapshot?.paused != oldWidget.snapshot?.paused ||
+        widget.snapshot?.startedAt != oldWidget.snapshot?.startedAt ||
+        widget.snapshot?.failure != oldWidget.snapshot?.failure ||
+        oldRef != _reference;
+    if (stateChanged) {
+      _detail = _fetchDetail();
+    }
   }
 
   @override
   void dispose() {
     unawaited(_activitySubscription.cancel());
-    widget.service.setStatsTarget(null);
+    if (identical(_activeStatsToken, _statsToken)) {
+      _activeStatsToken = null;
+      widget.service.clearStatsTarget(_reference);
+    }
     super.dispose();
   }
 
@@ -90,6 +167,7 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
           dockerId: widget.dockerId,
         );
       }
+      if (mounted) _reloadDetail();
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -98,133 +176,171 @@ class _ContainerDetailViewState extends State<ContainerDetailView> {
     }
   }
 
+  int _mountCount(ContainerSnapshotInfo? info) {
+    final raw = info?.rawConfiguration['mounts'];
+    return raw is List ? raw.whereType<Map>().length : 0;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     return FutureBuilder<ContainerSnapshotInfo>(
       future: _detail,
       builder: (context, snapshot) {
         final info = widget.snapshot ?? snapshot.data;
         final running = info?.state == ContainerState.running;
+        final paused = info?.paused ?? false;
         final activity = _activity;
         final busy = activity != null || info?.state == ContainerState.stopping;
-        final managed = info?.kubernetesManaged ?? false;
-        final tabHeight = MediaQuery.textScalerOf(context).scale(13) + 15;
-        final tabs = [
-          for (final title in ['概览', '统计', '日志', if (!managed) '终端'])
-            Tab(text: title, height: tabHeight),
-        ];
-        return DefaultTabController(
-          length: tabs.length,
-          initialIndex: widget.initialTab.clamp(0, tabs.length - 1),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-                child: Row(
+        final managed = _managedTabs;
+        final mountCount = _mountCount(snapshot.data ?? info);
+        final subtitle = info == null
+            ? null
+            : [
+                if (activity != null)
+                  activity.label
+                else if (paused)
+                  '已暂停'
+                else
+                  info.state.label,
+                if (info.health case final health?) '健康：$health',
+                if (info.image.isNotEmpty) info.image,
+              ].join(' · ');
+        return DetailTabScaffold(
+          title: widget.containerId,
+          subtitle: subtitle,
+          leading: (widget.showBack || info != null)
+              ? Row(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    IconButton(
-                      onPressed: widget.onBack,
-                      tooltip: '返回容器列表',
-                      icon: const Icon(Icons.chevron_left, size: 20),
-                    ),
-                    if (info != null) ...[
-                      ContainerStateDot(state: info.state),
-                      const SizedBox(width: 8),
-                    ],
-                    Expanded(
-                      child: Tooltip(
-                        message: widget.containerId,
-                        child: Text(
-                          widget.containerId,
-                          style: theme.textTheme.titleMedium,
-                          overflow: TextOverflow.ellipsis,
+                    if (widget.showBack)
+                      IconButton(
+                        onPressed: widget.onBack,
+                        tooltip: '返回容器列表',
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints.tightFor(
+                          width: 32,
+                          height: 32,
                         ),
+                        style: IconButton.styleFrom(
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        icon: const Icon(Icons.chevron_left, size: 20),
                       ),
-                    ),
-                    if (info != null && !managed) ...[
-                      const SizedBox(width: 8),
-                      IconButton.filledTonal(
-                        key: const Key('container-detail-toggle'),
-                        tooltip: activity?.label ?? (running ? '停止容器' : '启动容器'),
-                        onPressed: busy ? null : () => _toggle(info),
-                        icon: busy
-                            ? const GcmInlineSpinner()
-                            : Icon(
-                                running
-                                    ? Icons.stop_outlined
-                                    : Icons.play_arrow_outlined,
-                                size: 18,
-                              ),
+                    if (widget.showBack && info != null)
+                      const SizedBox(width: 4),
+                    if (info != null)
+                      ContainerStateDot(state: info.state, paused: paused),
+                  ],
+                )
+              : null,
+          showBack: false,
+          onBack: widget.onBack,
+          backLabel: '返回容器列表',
+          selectedIndex: _currentTab,
+          onTabChanged: (index) => setState(() => _currentTab = index),
+          actions: [
+            IconButton(
+              tooltip: '刷新详情',
+              onPressed: _reloadDetail,
+              icon: const Icon(Icons.refresh, size: 18),
+            ),
+            if (info != null && !managed) ...[
+              IconButton.filledTonal(
+                key: const Key('container-detail-toggle'),
+                tooltip: activity?.label ?? (running ? '停止容器' : '启动容器'),
+                onPressed: busy ? null : () => _toggle(info),
+                icon: busy
+                    ? const GcmInlineSpinner()
+                    : Icon(
+                        running
+                            ? Icons.stop_outlined
+                            : Icons.play_arrow_outlined,
+                        size: 18,
                       ),
-                    ],
+              ),
+              if (widget.onAction case final onAction?) ...[
+                IconButton(
+                  tooltip: '重启容器',
+                  onPressed: busy ? null : () => onAction('restart'),
+                  icon: const Icon(Icons.restart_alt, size: 18),
+                ),
+                PopupMenuButton<String>(
+                  key: const Key('container-detail-more'),
+                  tooltip: '更多操作',
+                  enabled: !busy,
+                  onSelected: onAction,
+                  itemBuilder: (_) => [
+                    if (running && !paused)
+                      const PopupMenuItem(value: 'pause', child: Text('暂停')),
+                    if (paused)
+                      const PopupMenuItem(value: 'unpause', child: Text('恢复')),
+                    const PopupMenuItem(value: 'rename', child: Text('重命名')),
+                    if (running || info.state == ContainerState.unknown)
+                      const PopupMenuItem(
+                        value: 'kill',
+                        child: Text('发送信号 (kill)'),
+                      ),
+                    const PopupMenuItem(value: 'copy-id', child: Text('复制 ID')),
+                    const PopupMenuDivider(),
+                    const PopupMenuItem(value: 'delete', child: Text('删除容器')),
                   ],
                 ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 300),
-                    child: Material(
-                      color: theme.colorScheme.surfaceContainerLow,
-                      borderRadius: BorderRadius.circular(8),
-                      child: TabBar(
-                        isScrollable: true,
-                        tabAlignment: TabAlignment.center,
-                        labelPadding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                        ),
-                        dividerHeight: 0,
-                        padding: const EdgeInsets.all(2),
-                        indicatorSize: TabBarIndicatorSize.tab,
-                        indicator: BoxDecoration(
-                          color: theme.colorScheme.primary,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        labelStyle: theme.textTheme.bodyMedium,
-                        labelColor: theme.colorScheme.onPrimary,
-                        tabs: tabs,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              Expanded(
-                child: TabBarView(
-                  physics: const NeverScrollableScrollPhysics(),
-                  children: [
-                    _OverviewTab(
-                      detail: _detail,
-                      registeredDirectory: widget.registeredDirectory,
-                      ownershipUnknown: widget.ownershipUnknown,
-                      onOpenKubernetes: widget.onOpenKubernetes,
-                      onOpenProtection: widget.onOpenProtection,
-                    ),
-                    ListView(
-                      padding: const EdgeInsets.all(16),
-                      children: [
-                        _StatsChartsCard(
-                          service: widget.service,
-                          containerId: _reference,
-                        ),
-                      ],
-                    ),
-                    ContainerLogTab(
-                      service: widget.service,
-                      containerId: _reference,
-                    ),
-                    if (!managed)
-                      _ContainerTerminalTab(
-                        service: widget.service,
-                        containerId: _reference,
-                      ),
-                  ],
-                ),
-              ),
+              ],
             ],
-          ),
+          ],
+          tabs: [
+            DetailTab(
+              label: '概览',
+              child: _OverviewTab(
+                detail: _detail,
+                registeredDirectory: widget.registeredDirectory,
+                ownershipUnknown: widget.ownershipUnknown,
+                onOpenKubernetes: widget.onOpenKubernetes,
+                onOpenProtection: widget.onOpenProtection,
+              ),
+            ),
+            DetailTab(
+              label: '统计',
+              child: ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  _StatsChartsCard(
+                    service: widget.service,
+                    containerId: _reference,
+                  ),
+                ],
+              ),
+            ),
+            DetailTab(
+              label: '日志',
+              child: ContainerLogTab(
+                service: widget.service,
+                containerId: _reference,
+              ),
+            ),
+            if (!managed)
+              DetailTab(
+                label: '终端',
+                child: _ContainerTerminalTab(
+                  service: widget.service,
+                  containerId: _reference,
+                ),
+              ),
+            DetailTab(
+              label: '挂载',
+              badge: mountCount > 0 ? mountCount : null,
+              child: _MountsTab(detail: _detail),
+            ),
+            DetailTab(
+              label: 'Inspect',
+              child: _InspectTab(
+                detail: _detail,
+                service: widget.service,
+                containerId: _reference,
+                running: running,
+              ),
+            ),
+          ],
         );
       },
     );
@@ -438,19 +554,23 @@ class _OverviewCard extends StatelessWidget {
           if (info.failure case final String failure) _KvRow('异常', failure),
           _KvRow(
             '状态',
-            info.state.label,
+            info.paused ? '已暂停' : info.state.label,
             valueWidget: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                ContainerStateDot(state: info.state),
+                ContainerStateDot(state: info.state, paused: info.paused),
                 const SizedBox(width: 6),
                 Text(
-                  info.state.label,
+                  info.paused ? '已暂停' : info.state.label,
                   style: Theme.of(context).textTheme.bodyMedium,
                 ),
               ],
             ),
           ),
+          if (info.health case final String health) _KvRow('健康状态', health),
+          if (info.dockerStatus case final String rawStatus
+              when rawStatus != info.state.wireName && !info.paused)
+            _KvRow('引擎状态', rawStatus, mono: true),
           _KvRow(
             '创建时间',
             info.createdAt == null ? '—' : formatDateTime(info.createdAt!),
@@ -509,11 +629,136 @@ class _ProcessCard extends StatelessWidget {
   }
 }
 
+/// 挂载标签页：展示 rawConfiguration['mounts']，支持绝对主机路径在访达中显示。
+class _MountsTab extends StatelessWidget {
+  const _MountsTab({required this.detail});
+
+  final Future<ContainerSnapshotInfo> detail;
+
+  Future<void> _revealInFinder(BuildContext context, String hostPath) async {
+    if (!Platform.isMacOS) return;
+    try {
+      await Process.run('open', ['-R', hostPath], runInShell: false);
+    } catch (error) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('无法在访达中显示 $hostPath：$error')));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return FutureBuilder<ContainerSnapshotInfo>(
+      future: detail,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Center(child: Text('挂载信息加载失败：${snapshot.error}'));
+        }
+        final info = snapshot.data;
+        if (info == null) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        final raw = info.rawConfiguration['mounts'];
+        final mounts = raw is List
+            ? raw.whereType<Map>().toList()
+            : const <Map>[];
+        if (mounts.isEmpty) {
+          return Center(
+            child: Text(
+              '该容器未配置挂载',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: GcmColors.textSecondary(context),
+              ),
+            ),
+          );
+        }
+        return ListView.separated(
+          padding: const EdgeInsets.all(16),
+          itemCount: mounts.length,
+          separatorBuilder: (_, _) => const SizedBox(height: 10),
+          itemBuilder: (context, index) => _mountCard(context, mounts[index]),
+        );
+      },
+    );
+  }
+
+  Widget _mountCard(BuildContext context, Map<dynamic, dynamic> mount) {
+    final rawType = mount['type'] ?? mount['Type'];
+    final type = rawType is Map && rawType.isNotEmpty
+        ? '${rawType.keys.first}'
+        : '${rawType ?? 'bind'}';
+    final source =
+        '${mount['source'] ?? mount['Source'] ?? mount['Name'] ?? ''}'.trim();
+    final target =
+        '${mount['destination'] ?? mount['Destination'] ?? mount['target'] ?? ''}'
+            .trim();
+    final options = mount['options'];
+    final readOnly =
+        mount['readOnly'] == true ||
+        mount['RW'] == false ||
+        (options is List && options.contains('ro'));
+    final isBind = type != 'volume' && type != 'tmpfs';
+    final canReveal = isBind && source.startsWith('/');
+    final typeLabel = switch (type) {
+      'volume' => '命名卷',
+      'tmpfs' => 'tmpfs',
+      _ => '绑定挂载 ($type)',
+    };
+    return SectionCard(
+      title: target.isEmpty ? (source.isEmpty ? typeLabel : source) : target,
+      actions: [
+        if (canReveal)
+          IconButton(
+            tooltip: '在访达中显示',
+            icon: const Icon(Icons.folder_open_outlined, size: 16),
+            onPressed: () => _revealInFinder(context, source),
+          ),
+      ],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          KeyValueRow(label: '类型', value: typeLabel),
+          if (source.isNotEmpty)
+            KeyValueRow(
+              label: type == 'volume' ? '卷名称' : '主机路径',
+              value: source,
+              copyable: true,
+              mono: true,
+            ),
+          if (target.isNotEmpty)
+            KeyValueRow(
+              label: '容器路径',
+              value: target,
+              copyable: true,
+              mono: true,
+            ),
+          KeyValueRow(label: '读写权限', value: readOnly ? '只读 (ro)' : '可写 (rw)'),
+        ],
+      ),
+    );
+  }
+}
+
 /// Network 卡：网络附件 + 端口映射。
 class _NetworkCard extends StatelessWidget {
   const _NetworkCard({required this.info});
 
   final ContainerSnapshotInfo info;
+
+  Future<void> _openPort(BuildContext context, int port) async {
+    final url = 'http://127.0.0.1:$port';
+    if (!Platform.isMacOS) return;
+    try {
+      await Process.run('open', [url], runInShell: false);
+    } catch (error) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('无法打开 $url：$error')));
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -530,19 +775,30 @@ class _NetworkCard extends StatelessWidget {
               if (network.gateway.isNotEmpty)
                 _KvRow('网关', network.gateway, mono: true),
             ],
-          _KvRow(
-            '端口映射',
-            info.publishedPorts.isEmpty
-                ? '—'
-                : info.publishedPorts
-                      .map(
-                        (p) =>
-                            '${p.hostAddress}:${p.hostPort}→'
-                            '${p.containerPort}/${p.proto}',
-                      )
-                      .join('\n'),
-            mono: true,
-          ),
+          if (info.publishedPorts.isEmpty)
+            _KvRow('端口映射', '—', mono: true)
+          else
+            for (final port in info.publishedPorts)
+              _KvRow(
+                '端口',
+                '${port.hostAddress}:${port.hostPort}→${port.containerPort}/${port.proto}',
+                valueWidget: Row(
+                  children: [
+                    Expanded(
+                      child: CopyValue(
+                        value:
+                            '${port.hostAddress}:${port.hostPort}→${port.containerPort}/${port.proto}',
+                      ),
+                    ),
+                    if (port.hostPort > 0 && port.proto.toLowerCase() == 'tcp')
+                      IconButton(
+                        tooltip: '打开 http://127.0.0.1:${port.hostPort}',
+                        icon: const Icon(Icons.open_in_new, size: 16),
+                        onPressed: () => _openPort(context, port.hostPort),
+                      ),
+                  ],
+                ),
+              ),
         ],
       ),
     );
@@ -606,9 +862,14 @@ class _EnvironmentCard extends StatelessWidget {
   }
 }
 
-/// 单条环境变量：KEY=VALUE 拆分，VALUE 用 MaskedValue 打码。
+/// 单条环境变量：KEY=VALUE 拆分，仅对敏感键名用 MaskedValue 打码。
 class _EnvRow extends StatelessWidget {
   const _EnvRow({required this.entry});
+
+  static final RegExp _secretKeyPattern = RegExp(
+    r'(SECRET|TOKEN|PASSWORD|PASS|KEY|AUTH|CREDENTIAL|PRIVATE|DSN|COOKIE)',
+    caseSensitive: false,
+  );
 
   final String entry;
 
@@ -617,7 +878,14 @@ class _EnvRow extends StatelessWidget {
     final separator = entry.indexOf('=');
     final key = separator < 0 ? entry : entry.substring(0, separator);
     final value = separator < 0 ? '' : entry.substring(separator + 1);
-    return _KvRow(key, value, valueWidget: MaskedValue(value: value));
+    final isSecret = _secretKeyPattern.hasMatch(key);
+    return _KvRow(
+      key,
+      value,
+      valueWidget: isSecret
+          ? MaskedValue(value: value)
+          : CopyValue(value: value),
+    );
   }
 }
 
@@ -666,6 +934,115 @@ class _StatsChartsCardState extends State<_StatsChartsCard> {
     final visible = statsSamplesInWindow(_history, now: now, window: _window);
     final latest = visible.isEmpty ? null : visible.last;
 
+    final palette = StatsChartPalette.of(context);
+    final panels = <Widget>[
+      StatsChartPanel(
+        title: 'CPU',
+        current: latest?.cpuPercent == null
+            ? '—'
+            : '${latest!.cpuPercent!.toStringAsFixed(1)}%',
+        cutoff: cutoff,
+        end: now,
+        formatY: (v) => '${v.toStringAsFixed(v >= 10 ? 0 : 1)}%',
+        series: [
+          StatsChartSeries(
+            label: 'CPU',
+            current: latest?.cpuPercent == null
+                ? '—'
+                : '${latest!.cpuPercent!.toStringAsFixed(1)}%',
+            spots: statsChartSpots(visible, (s) => s.cpuPercent),
+            color: palette.cpu,
+            fillArea: true,
+          ),
+        ],
+      ),
+      StatsChartPanel(
+        title: '内存',
+        current: latest?.memoryBytes == null
+            ? '—'
+            : formatBytes(latest!.memoryBytes),
+        cutoff: cutoff,
+        end: now,
+        formatY: (v) => formatBytes(v.round()),
+        series: [
+          StatsChartSeries(
+            label: '内存',
+            current: latest?.memoryBytes == null
+                ? '—'
+                : formatBytes(latest!.memoryBytes),
+            spots: statsChartSpots(visible, (s) => s.memoryBytes?.toDouble()),
+            color: palette.memory,
+            fillArea: true,
+          ),
+        ],
+      ),
+      StatsChartPanel(
+        title: '网络',
+        current: latest?.networkRxBytes == null
+            ? '—'
+            : formatBytes(latest!.networkRxBytes),
+        cutoff: cutoff,
+        end: now,
+        formatY: (v) => formatBytes(v.round()),
+        series: [
+          StatsChartSeries(
+            label: '接收',
+            current: latest?.networkRxBytes == null
+                ? '—'
+                : formatBytes(latest!.networkRxBytes),
+            spots: statsChartSpots(
+              visible,
+              (s) => s.networkRxBytes?.toDouble(),
+            ),
+            color: palette.networkRx,
+            fillArea: true,
+          ),
+          StatsChartSeries(
+            label: '发送',
+            current: latest?.networkTxBytes == null
+                ? '—'
+                : formatBytes(latest!.networkTxBytes),
+            spots: statsChartSpots(
+              visible,
+              (s) => s.networkTxBytes?.toDouble(),
+            ),
+            color: palette.networkTx,
+          ),
+        ],
+      ),
+      StatsChartPanel(
+        title: '磁盘',
+        current: latest?.diskReadBytes == null
+            ? '—'
+            : formatBytes(latest!.diskReadBytes),
+        cutoff: cutoff,
+        end: now,
+        formatY: (v) => formatBytes(v.round()),
+        series: [
+          StatsChartSeries(
+            label: '读取',
+            current: latest?.diskReadBytes == null
+                ? '—'
+                : formatBytes(latest!.diskReadBytes),
+            spots: statsChartSpots(visible, (s) => s.diskReadBytes?.toDouble()),
+            color: palette.diskRead,
+            fillArea: true,
+          ),
+          StatsChartSeries(
+            label: '写入',
+            current: latest?.diskWriteBytes == null
+                ? '—'
+                : formatBytes(latest!.diskWriteBytes),
+            spots: statsChartSpots(
+              visible,
+              (s) => s.diskWriteBytes?.toDouble(),
+            ),
+            color: palette.diskWrite,
+          ),
+        ],
+      ),
+    ];
+
     return _DetailSection(
       title: '资源占用',
       actions: [_WindowToggle(window: _window, onChanged: _setWindow)],
@@ -681,87 +1058,44 @@ class _StatsChartsCardState extends State<_StatsChartsCard> {
                 ),
               ),
             )
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                if (constraints.maxWidth < 460) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < panels.length; i++) ...[
+                        if (i > 0) const SizedBox(height: 16),
+                        panels[i],
+                      ],
+                    ],
+                  );
+                }
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(
-                      child: _ChartPanel(
-                        title: 'CPU',
-                        current: latest?.cpuPercent == null
-                            ? '—'
-                            : '${latest!.cpuPercent!.toStringAsFixed(1)}%',
-                        spots: _spots(visible, (s) => s.cpuPercent),
-                        color: GcmColors.stateRunning,
-                        cutoff: cutoff,
-                        end: now,
-                      ),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(child: panels[0]),
+                        const SizedBox(width: 16),
+                        Expanded(child: panels[1]),
+                      ],
                     ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: _ChartPanel(
-                        title: '内存',
-                        current: latest?.memoryBytes == null
-                            ? '—'
-                            : formatBytes(latest!.memoryBytes!),
-                        spots: _spots(
-                          visible,
-                          (s) => s.memoryBytes?.toDouble(),
-                        ),
-                        color: theme.colorScheme.primary,
-                        cutoff: cutoff,
-                        end: now,
-                      ),
+                    const SizedBox(height: 16),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(child: panels[2]),
+                        const SizedBox(width: 16),
+                        Expanded(child: panels[3]),
+                      ],
                     ),
                   ],
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Expanded(
-                      child: _ChartPanel(
-                        title: '网络接收',
-                        current: latest?.networkRxBytes == null
-                            ? '—'
-                            : formatBytes(latest!.networkRxBytes!),
-                        spots: _spots(
-                          visible,
-                          (s) => s.networkRxBytes?.toDouble(),
-                        ),
-                        color: GcmColors.stateTransition,
-                        cutoff: cutoff,
-                        end: now,
-                      ),
-                    ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: _ChartPanel(
-                        title: '磁盘读取',
-                        current: latest?.diskReadBytes == null
-                            ? '—'
-                            : formatBytes(latest!.diskReadBytes!),
-                        spots: _spots(
-                          visible,
-                          (s) => s.diskReadBytes?.toDouble(),
-                        ),
-                        color: GcmColors.stateFailed(context),
-                        cutoff: cutoff,
-                        end: now,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
+                );
+              },
             ),
     );
-  }
-
-  List<FlSpot> _spots(
-    List<ContainerStatsSample> samples,
-    double? Function(ContainerStatsSample) value,
-  ) {
-    return statsChartSpots(samples, value);
   }
 }
 
@@ -816,128 +1150,6 @@ class _WindowToggle extends StatelessWidget {
   }
 }
 
-/// 单张图表：标题 + 当前值大数字 + 折线。
-class _ChartPanel extends StatelessWidget {
-  const _ChartPanel({
-    required this.title,
-    required this.current,
-    required this.spots,
-    required this.color,
-    required this.cutoff,
-    required this.end,
-  });
-
-  final String title;
-  final String current;
-  final List<FlSpot> spots;
-  final Color color;
-  final DateTime cutoff;
-  final DateTime end;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final segments = splitStatsChartSpots(spots);
-    final hasLine = segments.any((segment) => segment.length >= 2);
-    final window = end.difference(cutoff);
-    final tickInterval = window == const Duration(minutes: 5)
-        ? const Duration(minutes: 2)
-        : const Duration(minutes: 5);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.baseline,
-          textBaseline: TextBaseline.alphabetic,
-          children: [
-            Text(
-              title,
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: GcmColors.textSecondary(context),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(current, style: theme.textTheme.titleMedium),
-          ],
-        ),
-        const SizedBox(height: 8),
-        SizedBox(
-          height: 72,
-          child: !hasLine
-              ? Center(
-                  child: Text(
-                    '数据不足',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: GcmColors.textSecondary(context),
-                    ),
-                  ),
-                )
-              : LineChart(
-                  LineChartData(
-                    minX: cutoff.millisecondsSinceEpoch.toDouble(),
-                    maxX: end.millisecondsSinceEpoch.toDouble(),
-                    gridData: const FlGridData(show: false),
-                    titlesData: FlTitlesData(
-                      show: true,
-                      leftTitles: const AxisTitles(
-                        sideTitles: SideTitles(showTitles: false),
-                      ),
-                      topTitles: const AxisTitles(
-                        sideTitles: SideTitles(showTitles: false),
-                      ),
-                      rightTitles: const AxisTitles(
-                        sideTitles: SideTitles(showTitles: false),
-                      ),
-                      bottomTitles: AxisTitles(
-                        sideTitles: SideTitles(
-                          showTitles: true,
-                          reservedSize: 22,
-                          interval: tickInterval.inMilliseconds.toDouble(),
-                          getTitlesWidget: (value, meta) => SideTitleWidget(
-                            meta: meta,
-                            space: 4,
-                            child: Text(
-                              _formatStatsTick(value),
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: GcmColors.textSecondary(context),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    borderData: FlBorderData(show: false),
-                    lineTouchData: const LineTouchData(enabled: false),
-                    lineBarsData: [
-                      for (final segment in segments)
-                        if (segment.length >= 2)
-                          LineChartBarData(
-                            spots: segment,
-                            isCurved: true,
-                            color: color,
-                            barWidth: 2,
-                            dotData: const FlDotData(show: false),
-                            belowBarData: BarAreaData(
-                              show: true,
-                              color: color.withValues(alpha: 0.12),
-                            ),
-                          ),
-                    ],
-                  ),
-                ),
-        ),
-      ],
-    );
-  }
-}
-
-String _formatStatsTick(double milliseconds) {
-  final time = DateTime.fromMillisecondsSinceEpoch(milliseconds.toInt());
-  final hour = time.hour.toString().padLeft(2, '0');
-  final minute = time.minute.toString().padLeft(2, '0');
-  return '$hour:$minute';
-}
-
 /// 一次性终端：只提交 argv，不在主机或容器内隐式启动 shell。
 class _ContainerTerminalTab extends StatefulWidget {
   const _ContainerTerminalTab({
@@ -955,6 +1167,17 @@ class _ContainerTerminalTab extends StatefulWidget {
 class _ContainerTerminalTabState extends State<_ContainerTerminalTab>
     with AutomaticKeepAliveClientMixin {
   final TextEditingController _command = TextEditingController();
+  final TextEditingController _workdir = TextEditingController();
+  final TextEditingController _user = TextEditingController();
+  final TextEditingController _env = TextEditingController();
+  final TextEditingController _timeout = TextEditingController(text: '60');
+  late final FocusNode _commandFocus = FocusNode(
+    debugLabel: '容器终端命令',
+    onKeyEvent: _handleCommandKey,
+  );
+  final List<String> _history = [];
+  int _historyIndex = -1;
+  String _draftCommand = '';
   ContainerExecResult? _result;
   Object? _error;
   bool _running = false;
@@ -964,22 +1187,113 @@ class _ContainerTerminalTabState extends State<_ContainerTerminalTab>
 
   @override
   void dispose() {
+    _commandFocus.dispose();
     _command.dispose();
+    _workdir.dispose();
+    _user.dispose();
+    _env.dispose();
+    _timeout.dispose();
     super.dispose();
+  }
+
+  KeyEventResult _handleCommandKey(FocusNode _, KeyEvent event) {
+    if (_running || (event is! KeyDownEvent && event is! KeyRepeatEvent)) {
+      return KeyEventResult.ignored;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    if (keyboard.isAltPressed ||
+        keyboard.isControlPressed ||
+        keyboard.isMetaPressed ||
+        keyboard.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+      if (_history.isEmpty) return KeyEventResult.ignored;
+      if (_historyIndex == -1) {
+        _draftCommand = _command.text;
+        _historyIndex = _history.length - 1;
+      } else if (_historyIndex > 0) {
+        _historyIndex--;
+      }
+      _setCommandText(_history[_historyIndex]);
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+      if (_historyIndex == -1) return KeyEventResult.ignored;
+      if (_historyIndex < _history.length - 1) {
+        _historyIndex++;
+        _setCommandText(_history[_historyIndex]);
+      } else {
+        _historyIndex = -1;
+        _setCommandText(_draftCommand);
+      }
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _setCommandText(String value) {
+    _command.value = TextEditingValue(
+      text: value,
+      selection: TextSelection.collapsed(offset: value.length),
+    );
+  }
+
+  Map<String, String> _parseEnvLines(String raw) {
+    final result = <String, String>{};
+    final lines = raw.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i].trim();
+      if (line.isEmpty) continue;
+      final sep = line.indexOf('=');
+      if (sep <= 0) {
+        throw FormatException('第 ${i + 1} 行环境变量无效：须为 KEY=VALUE');
+      }
+      final key = line.substring(0, sep).trim();
+      if (key.isEmpty) {
+        throw FormatException('第 ${i + 1} 行环境变量键名不能为空');
+      }
+      result[key] = line.substring(sep + 1);
+    }
+    return result;
   }
 
   Future<void> _execute() async {
     if (_running) return;
+    final rawCommand = _command.text.trim();
     final List<String> command;
+    final Map<String, String> env;
+    final int timeoutSeconds;
     try {
-      command = _parseArgv(_command.text);
+      command = parseCommandArgv(rawCommand);
+      if (command.isEmpty || command.first.isEmpty) {
+        throw const FormatException('请输入要执行的命令');
+      }
+      env = _parseEnvLines(_env.text);
+      final rawTimeout = _timeout.text.trim();
+      if (rawTimeout.isEmpty) {
+        timeoutSeconds = 60;
+      } else {
+        final parsed = int.tryParse(rawTimeout);
+        if (parsed == null || parsed < 1 || parsed > 600) {
+          throw const FormatException('超时时间须为 1–600 之间的整数秒');
+        }
+        timeoutSeconds = parsed;
+      }
     } on FormatException catch (error) {
       setState(() {
-        _error = error;
+        _error = error.message;
         _result = null;
       });
       return;
     }
+    final workdir = _workdir.text.trim();
+    final user = _user.text.trim();
+    if (_history.isEmpty || _history.last != rawCommand) {
+      _history.add(rawCommand);
+    }
+    _historyIndex = -1;
+    _draftCommand = '';
     setState(() {
       _running = true;
       _error = null;
@@ -989,6 +1303,10 @@ class _ContainerTerminalTabState extends State<_ContainerTerminalTab>
       final result = await widget.service.exec(
         widget.containerId,
         command: command,
+        env: env,
+        workdir: workdir.isEmpty ? null : workdir,
+        user: user.isEmpty ? null : user,
+        timeoutSeconds: timeoutSeconds,
       );
       if (!mounted) return;
       setState(() => _result = result);
@@ -1012,7 +1330,7 @@ class _ContainerTerminalTabState extends State<_ContainerTerminalTab>
         Text('一次性终端', style: theme.textTheme.titleSmall),
         const SizedBox(height: 8),
         Text(
-          '非 TTY；按 argv 执行并支持引号，不经过 shell。需要管道或重定向时请显式运行 /bin/sh -c。',
+          '非 TTY；按 argv 执行并支持引号，不经过 shell。需要管道或重定向时请显式运行 /bin/sh -c。按 ↑/↓ 浏览本次历史命令。',
           style: theme.textTheme.bodySmall?.copyWith(
             color: GcmColors.textSecondary(context),
           ),
@@ -1027,6 +1345,7 @@ class _ContainerTerminalTabState extends State<_ContainerTerminalTab>
                 child: TextField(
                   key: const Key('container-terminal-command'),
                   controller: _command,
+                  focusNode: _commandFocus,
                   enabled: !_running,
                   style: monoTextStyle(context),
                   decoration: const InputDecoration(
@@ -1047,6 +1366,79 @@ class _ContainerTerminalTabState extends State<_ContainerTerminalTab>
               style: FilledButton.styleFrom(minimumSize: const Size(88, 32)),
               onPressed: _running ? null : _execute,
               child: Text(_running ? '执行中…' : '执行'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        ExpansionTile(
+          key: const Key('container-terminal-options'),
+          tilePadding: EdgeInsets.zero,
+          childrenPadding: const EdgeInsets.only(top: 6, bottom: 8),
+          title: Text(
+            '执行选项（workdir / user / env / timeout）',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: GcmColors.textSecondary(context),
+            ),
+          ),
+          children: [
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              children: [
+                SizedBox(
+                  width: 220,
+                  child: TextField(
+                    key: const Key('container-terminal-workdir'),
+                    controller: _workdir,
+                    enabled: !_running,
+                    style: monoTextStyle(context),
+                    decoration: const InputDecoration(
+                      labelText: '工作目录 (workdir)',
+                      hintText: '/app',
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 160,
+                  child: TextField(
+                    key: const Key('container-terminal-user'),
+                    controller: _user,
+                    enabled: !_running,
+                    style: monoTextStyle(context),
+                    decoration: const InputDecoration(
+                      labelText: '用户 (user)',
+                      hintText: 'root 或 1000:1000',
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 140,
+                  child: TextField(
+                    key: const Key('container-terminal-timeout'),
+                    controller: _timeout,
+                    enabled: !_running,
+                    keyboardType: TextInputType.number,
+                    style: monoTextStyle(context),
+                    decoration: const InputDecoration(
+                      labelText: '超时秒数 (1–600)',
+                      hintText: '60',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              key: const Key('container-terminal-env'),
+              controller: _env,
+              enabled: !_running,
+              minLines: 2,
+              maxLines: 4,
+              style: monoTextStyle(context),
+              decoration: const InputDecoration(
+                labelText: '环境变量（每行 KEY=VALUE）',
+                hintText: 'DEBUG=1',
+              ),
             ),
           ],
         ),
@@ -1127,50 +1519,323 @@ class _TerminalOutput extends StatelessWidget {
   }
 }
 
-List<String> _parseArgv(String input) {
-  final arguments = <String>[];
-  final current = StringBuffer();
-  String? quote;
-  var escaped = false;
-  var started = false;
-  for (final character in input.runes) {
-    final value = String.fromCharCode(character);
-    if (escaped) {
-      current.write(value);
-      escaped = false;
-      started = true;
-    } else if (value == r'\' && quote != "'") {
-      escaped = true;
-      started = true;
-    } else if (quote != null) {
-      if (value == quote) {
-        quote = null;
-      } else {
-        current.write(value);
+enum _LogEntryKind { data, error, eof }
+
+class _LogEntry {
+  const _LogEntry({
+    required this.source,
+    required this.text,
+    required this.kind,
+    this.timestamp,
+  });
+
+  final String source;
+  final String text;
+  final _LogEntryKind kind;
+  final String? timestamp;
+}
+
+enum _InspectMode { json, top, diff }
+
+class _InspectTab extends StatefulWidget {
+  const _InspectTab({
+    required this.detail,
+    required this.service,
+    required this.containerId,
+    required this.running,
+  });
+
+  final Future<ContainerSnapshotInfo> detail;
+  final ContainerService service;
+  final String containerId;
+  final bool running;
+
+  @override
+  State<_InspectTab> createState() => _InspectTabState();
+}
+
+class _InspectTabState extends State<_InspectTab> {
+  _InspectMode _mode = _InspectMode.json;
+  Future<ContainerTopResult>? _topFuture;
+  Future<List<ContainerDiffEntry>>? _diffFuture;
+
+  void _selectMode(_InspectMode mode) {
+    setState(() {
+      _mode = mode;
+      if (mode == _InspectMode.top && widget.running && _topFuture == null) {
+        _topFuture = widget.service.top(widget.containerId);
+      } else if (mode == _InspectMode.diff && _diffFuture == null) {
+        _diffFuture = widget.service.diff(widget.containerId);
       }
-      started = true;
-    } else if (value == "'" || value == '"') {
-      quote = value;
-      started = true;
-    } else if (value.trim().isEmpty) {
-      if (started) {
-        arguments.add(current.toString());
-        current.clear();
-        started = false;
+    });
+  }
+
+  void _refreshActive() {
+    setState(() {
+      if (_mode == _InspectMode.top && widget.running) {
+        _topFuture = widget.service.top(widget.containerId);
+      } else if (_mode == _InspectMode.diff) {
+        _diffFuture = widget.service.diff(widget.containerId);
       }
-    } else {
-      current.write(value);
-      started = true;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SegmentedButton<_InspectMode>(
+                showSelectedIcon: false,
+                segments: const [
+                  ButtonSegment(value: _InspectMode.json, label: Text('JSON')),
+                  ButtonSegment(
+                    value: _InspectMode.top,
+                    label: Text('进程 (top)'),
+                  ),
+                  ButtonSegment(
+                    value: _InspectMode.diff,
+                    label: Text('文件变更 (diff)'),
+                  ),
+                ],
+                selected: {_mode},
+                onSelectionChanged: (selection) => _selectMode(selection.first),
+              ),
+              if (_mode != _InspectMode.json)
+                IconButton(
+                  tooltip: '刷新',
+                  onPressed: _refreshActive,
+                  icon: const Icon(Icons.refresh, size: 18),
+                ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: switch (_mode) {
+            _InspectMode.json => _InspectJsonTab(detail: widget.detail),
+            _InspectMode.top => _buildTop(context),
+            _InspectMode.diff => _buildDiff(context),
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTop(BuildContext context) {
+    if (!widget.running) {
+      return Center(
+        child: Text(
+          '容器未运行，无法读取进程列表',
+          style: Theme.of(context).textTheme.bodyMedium
+              ?.copyWith(color: GcmColors.textSecondary(context)),
+        ),
+      );
     }
+    return FutureBuilder<ContainerTopResult>(
+      future: _topFuture,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('进程列表加载失败：${snapshot.error}'),
+                const SizedBox(height: 8),
+                OutlinedButton(
+                  onPressed: _refreshActive,
+                  child: const Text('重试'),
+                ),
+              ],
+            ),
+          );
+        }
+        final data = snapshot.data;
+        if (data == null) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (data.processes.isEmpty) {
+          return const Center(child: Text('无运行中进程'));
+        }
+        return SelectionArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: DataTable(
+                columnSpacing: 16,
+                headingRowHeight: 36,
+                dataRowMinHeight: 30,
+                dataRowMaxHeight: 40,
+                columns: [
+                  for (final title in data.titles)
+                    DataColumn(
+                      label: Text(
+                        title,
+                        style: monoTextStyle(context)
+                            ?.copyWith(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                ],
+                rows: [
+                  for (final proc in data.processes)
+                    DataRow(
+                      cells: [
+                        for (var i = 0; i < data.titles.length; i++)
+                          DataCell(
+                            Text(
+                              i < proc.length ? proc[i] : '',
+                              style: monoTextStyle(context),
+                            ),
+                          ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
-  if (escaped || quote != null) {
-    throw const FormatException('命令包含未闭合的引号或转义符');
+
+  Widget _buildDiff(BuildContext context) {
+    return FutureBuilder<List<ContainerDiffEntry>>(
+      future: _diffFuture,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('文件变更加载失败：${snapshot.error}'),
+                const SizedBox(height: 8),
+                OutlinedButton(
+                  onPressed: _refreshActive,
+                  child: const Text('重试'),
+                ),
+              ],
+            ),
+          );
+        }
+        final entries = snapshot.data;
+        if (entries == null) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (entries.isEmpty) {
+          return const Center(child: Text('容器文件系统暂无变更'));
+        }
+        return ListView.separated(
+          padding: const EdgeInsets.all(16),
+          itemCount: entries.length,
+          separatorBuilder: (_, _) => const Divider(height: 1),
+          itemBuilder: (context, index) {
+            final entry = entries[index];
+            final tone = switch (entry.kind) {
+              ContainerDiffKind.added => GcmColors.stateColorOf(
+                context,
+                'running',
+              ),
+              ContainerDiffKind.modified => GcmColors.stateColorOf(
+                context,
+                'starting',
+              ),
+              ContainerDiffKind.deleted => GcmColors.stateFailed(context),
+            };
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Row(
+                children: [
+                  Container(
+                    width: 24,
+                    alignment: Alignment.center,
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    decoration: BoxDecoration(
+                      color: tone.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      entry.kind.code,
+                      style: monoTextStyle(context)
+                          ?.copyWith(color: tone, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(child: CopyValue(value: entry.path)),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
   }
-  if (started) arguments.add(current.toString());
-  if (arguments.isEmpty || arguments.first.isEmpty) {
-    throw const FormatException('请输入要执行的命令');
+}
+
+class _InspectJsonTab extends StatelessWidget {
+  const _InspectJsonTab({required this.detail});
+
+  final Future<ContainerSnapshotInfo> detail;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<ContainerSnapshotInfo>(
+      future: detail,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Center(child: Text('Inspect 加载失败：${snapshot.error}'));
+        }
+        final info = snapshot.data;
+        if (info == null) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        const encoder = JsonEncoder.withIndent('  ');
+        final formatted = encoder.convert(info.rawConfiguration);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 8, 24, 4),
+              child: Row(
+                children: [
+                  Text(
+                    'Inspect JSON',
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: GcmColors.textSecondary(context)),
+                  ),
+                  const Spacer(),
+                  TextButton.icon(
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: formatted));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('已复制 Inspect JSON')),
+                      );
+                    },
+                    icon: const Icon(Icons.copy_all, size: 16),
+                    label: const Text('复制'),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: SelectionArea(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(24, 4, 24, 16),
+                  child: Text(formatted, style: monoTextStyle(context)),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
   }
-  return List<String>.unmodifiable(arguments);
 }
 
 /// 日志标签页：stdio/boot 双源实时滚动；上滚暂停跟随，回到底部恢复。
@@ -1191,12 +1856,24 @@ class ContainerLogTab extends StatefulWidget {
 class _ContainerLogTabState extends State<ContainerLogTab>
     with AutomaticKeepAliveClientMixin {
   static const int _maxLogLines = 5000;
+  static const Duration _batchInterval = Duration(milliseconds: 100);
+  static final RegExp _isoTimestampPrefix = RegExp(
+    r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\s+(.*)$',
+  );
 
-  final List<Widget> _lines = [];
+  final ListQueue<_LogEntry> _entries = ListQueue<_LogEntry>();
+  final List<_LogEntry> _pending = [];
   final ScrollController _scroll = ScrollController();
+  final TextEditingController _searchController = TextEditingController();
   StreamSubscription<ContainerLogEvent>? _sub;
+  Timer? _batchTimer;
   bool _follow = true;
   bool _ended = false;
+  bool _programmaticScroll = false;
+  String _streamFilter = 'all';
+  bool _showTimestamps = false;
+  bool _wrapLines = true;
+  String _searchQuery = '';
 
   @override
   bool get wantKeepAlive => true;
@@ -1209,42 +1886,66 @@ class _ContainerLogTabState extends State<ContainerLogTab>
 
   @override
   void dispose() {
+    _batchTimer?.cancel();
     _sub?.cancel();
     _scroll.dispose();
+    _searchController.dispose();
     super.dispose();
   }
 
   void _onEvent(ContainerLogEvent event) {
     if (!mounted) return;
-    setState(() {
-      switch (event.kind) {
-        case 'data':
+    switch (event.kind) {
+      case 'data':
+        for (final rawLine in event.text.split('\n')) {
+          if (rawLine.isEmpty) continue;
+          final match = _isoTimestampPrefix.firstMatch(rawLine);
+          final timestamp = match?.group(1);
+          final body = match?.group(2) ?? rawLine;
           final prefix = event.source == 'boot' ? '[boot] ' : '';
-          for (final line in event.text.split('\n')) {
-            if (line.isEmpty) continue;
-            _lines.add(Text('$prefix$line', style: monoTextStyle(context)));
-          }
-        case 'error':
-          _lines.add(
-            Text(
-              '日志流错误：${event.message}',
-              style: monoTextStyle(context)
-                  ?.copyWith(color: Theme.of(context).colorScheme.error),
+          _pending.add(
+            _LogEntry(
+              source: event.source,
+              text: '$prefix$body',
+              kind: _LogEntryKind.data,
+              timestamp: timestamp,
             ),
           );
-        case 'eof':
-          _ended = true;
-          _lines.add(
-            Text(
-              '— 日志流已结束 —',
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: Theme.of(context).colorScheme.outline),
-            ),
-          );
+        }
+      case 'error':
+        _pending.add(
+          _LogEntry(
+            source: event.source,
+            text: '日志流错误：${event.message}',
+            kind: _LogEntryKind.error,
+          ),
+        );
+      case 'eof':
+        _ended = true;
+        _pending.add(
+          const _LogEntry(
+            source: 'system',
+            text: '— 日志流已结束 —',
+            kind: _LogEntryKind.eof,
+          ),
+        );
+    }
+    if (_pending.isNotEmpty &&
+        (_batchTimer == null || !_batchTimer!.isActive)) {
+      _batchTimer = Timer(_batchInterval, _flushPending);
+    }
+  }
+
+  void _flushPending() {
+    if (!mounted || _pending.isEmpty) return;
+    setState(() {
+      for (final entry in _pending) {
+        _entries.addLast(entry);
+        while (_entries.length > _maxLogLines) {
+          _entries.removeFirst();
+        }
       }
-      if (_lines.length > _maxLogLines) {
-        _lines.removeRange(0, _lines.length - _maxLogLines);
-      }
+      _pending.clear();
     });
     if (_follow) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToLatest());
@@ -1253,21 +1954,25 @@ class _ContainerLogTabState extends State<ContainerLogTab>
 
   void _scrollToLatest() {
     if (!mounted || !_scroll.hasClients) return;
+    _programmaticScroll = true;
     unawaited(
-      _scroll.animateTo(
-        _scroll.position.maxScrollExtent,
-        duration: GcmMotion.scrollFollowDuration,
-        curve: GcmMotion.scrollFollowCurve,
-      ),
+      _scroll
+          .animateTo(
+            _scroll.position.maxScrollExtent,
+            duration: GcmMotion.scrollFollowDuration,
+            curve: GcmMotion.scrollFollowCurve,
+          )
+          .whenComplete(() {
+            _programmaticScroll = false;
+          }),
     );
   }
 
   bool _onScroll(ScrollNotification notification) {
-    if (notification is ScrollUpdateNotification &&
-        notification.dragDetails != null) {
+    if (!_programmaticScroll && notification is ScrollUpdateNotification) {
       final atBottom =
           notification.metrics.pixels >=
-          notification.metrics.maxScrollExtent - 40;
+          notification.metrics.maxScrollExtent - 24;
       if (_follow != atBottom) {
         setState(() => _follow = atBottom);
       }
@@ -1275,20 +1980,214 @@ class _ContainerLogTabState extends State<ContainerLogTab>
     return false;
   }
 
+  List<_LogEntry> _filteredEntries() {
+    final query = _searchQuery.toLowerCase();
+    return _entries
+        .where((entry) {
+          if (_streamFilter == 'stdout' && entry.source == 'stderr') {
+            return false;
+          }
+          if (_streamFilter == 'stderr' && entry.source != 'stderr') {
+            return false;
+          }
+          if (query.isNotEmpty) {
+            final line = _displayLine(entry).toLowerCase();
+            if (!line.contains(query)) return false;
+          }
+          return true;
+        })
+        .toList(growable: false);
+  }
+
+  String _displayLine(_LogEntry entry) {
+    if (_showTimestamps && entry.timestamp != null) {
+      return '${entry.timestamp} ${entry.text}';
+    }
+    return entry.text;
+  }
+
+  int _countMatches(List<_LogEntry> entries) {
+    final query = _searchQuery.toLowerCase();
+    if (query.isEmpty) return 0;
+    var count = 0;
+    for (final entry in entries) {
+      final text = _displayLine(entry).toLowerCase();
+      var start = 0;
+      while (true) {
+        final idx = text.indexOf(query, start);
+        if (idx < 0) break;
+        count++;
+        start = idx + query.length;
+      }
+    }
+    return count;
+  }
+
+  Widget _buildLogLine(
+    BuildContext context,
+    _LogEntry entry,
+    TextStyle? baseStyle,
+    Color highlightBg,
+  ) {
+    final theme = Theme.of(context);
+    final line = _displayLine(entry);
+    final style = switch (entry.kind) {
+      _LogEntryKind.error => baseStyle?.copyWith(
+        color: theme.colorScheme.error,
+      ),
+      _LogEntryKind.eof => theme.textTheme.bodySmall?.copyWith(
+        color: theme.colorScheme.outline,
+      ),
+      _LogEntryKind.data when entry.source == 'stderr' => baseStyle?.copyWith(
+        color: theme.colorScheme.error,
+      ),
+      _LogEntryKind.data => baseStyle,
+    };
+    if (_searchQuery.isEmpty || entry.kind == _LogEntryKind.eof) {
+      return Text(
+        line,
+        style: style,
+        softWrap: _wrapLines,
+        overflow: _wrapLines ? TextOverflow.clip : TextOverflow.visible,
+      );
+    }
+    final query = _searchQuery.toLowerCase();
+    final lower = line.toLowerCase();
+    final spans = <InlineSpan>[];
+    var cursor = 0;
+    while (true) {
+      final idx = lower.indexOf(query, cursor);
+      if (idx < 0) {
+        if (cursor < line.length) {
+          spans.add(TextSpan(text: line.substring(cursor)));
+        }
+        break;
+      }
+      if (idx > cursor) {
+        spans.add(TextSpan(text: line.substring(cursor, idx)));
+      }
+      spans.add(
+        TextSpan(
+          text: line.substring(idx, idx + query.length),
+          style: TextStyle(backgroundColor: highlightBg),
+        ),
+      );
+      cursor = idx + query.length;
+    }
+    return Text.rich(
+      TextSpan(style: style, children: spans),
+      softWrap: _wrapLines,
+      overflow: _wrapLines ? TextOverflow.clip : TextOverflow.visible,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
     final theme = Theme.of(context);
+    final visible = _filteredEntries();
+    final matchCount = _countMatches(visible);
+    final baseStyle = monoTextStyle(context);
+    final highlightBg = theme.colorScheme.tertiaryContainer;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 4),
-          child: Text(
-            'Docker 日志 · 实时滚动${_ended ? ' · 已结束' : ''}',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: GcmColors.textSecondary(context),
-            ),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                'Docker 日志 · 实时滚动${_ended ? ' · 已结束' : ''}',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: GcmColors.textSecondary(context),
+                ),
+              ),
+              SizedBox(
+                width: 180,
+                child: TextField(
+                  controller: _searchController,
+                  decoration: InputDecoration(
+                    hintText: '搜索日志',
+                    isDense: true,
+                    prefixIcon: const Icon(Icons.search, size: 16),
+                    suffixIcon: _searchQuery.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: '清空搜索',
+                            icon: const Icon(Icons.close, size: 14),
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() => _searchQuery = '');
+                            },
+                          ),
+                    border: const OutlineInputBorder(),
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
+                  ),
+                  style: theme.textTheme.bodySmall,
+                  onChanged: (value) =>
+                      setState(() => _searchQuery = value.trim()),
+                ),
+              ),
+              if (_searchQuery.isNotEmpty)
+                Text(
+                  '$matchCount 处匹配',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: GcmColors.textSecondary(context),
+                  ),
+                ),
+              for (final option in const [
+                ('all', '全部'),
+                ('stdout', 'stdout'),
+                ('stderr', 'stderr'),
+              ])
+                ChoiceChip(
+                  label: Text(option.$2),
+                  selected: _streamFilter == option.$1,
+                  onSelected: (_) => setState(() => _streamFilter = option.$1),
+                  visualDensity: VisualDensity.compact,
+                ),
+              FilterChip(
+                label: const Text('时间戳'),
+                selected: _showTimestamps,
+                onSelected: (v) => setState(() => _showTimestamps = v),
+                visualDensity: VisualDensity.compact,
+              ),
+              FilterChip(
+                label: const Text('自动换行'),
+                selected: _wrapLines,
+                onSelected: (v) => setState(() => _wrapLines = v),
+                visualDensity: VisualDensity.compact,
+              ),
+              IconButton(
+                tooltip: '复制全部',
+                icon: const Icon(Icons.copy_all, size: 16),
+                onPressed: visible.isEmpty
+                    ? null
+                    : () {
+                        final text = visible.map(_displayLine).join('\n');
+                        Clipboard.setData(ClipboardData(text: text));
+                        ScaffoldMessenger.of(
+                          context,
+                        ).showSnackBar(const SnackBar(content: Text('已复制日志')));
+                      },
+              ),
+              IconButton(
+                tooltip: '清空',
+                icon: const Icon(Icons.delete_sweep_outlined, size: 16),
+                onPressed: _entries.isEmpty
+                    ? null
+                    : () => setState(() {
+                        _entries.clear();
+                        _pending.clear();
+                      }),
+              ),
+            ],
           ),
         ),
         Expanded(
@@ -1296,17 +2195,25 @@ class _ContainerLogTabState extends State<ContainerLogTab>
             children: [
               NotificationListener<ScrollNotification>(
                 onNotification: _onScroll,
-                child: _lines.isEmpty
+                child: visible.isEmpty
                     ? Center(
                         child: Text(
-                          '等待日志输出…',
+                          _entries.isEmpty ? '等待日志输出…' : '没有匹配的日志',
                           style: theme.textTheme.bodySmall,
                         ),
                       )
-                    : ListView(
-                        controller: _scroll,
-                        padding: const EdgeInsets.fromLTRB(24, 4, 24, 16),
-                        children: _lines,
+                    : SelectionArea(
+                        child: ListView.builder(
+                          controller: _scroll,
+                          padding: const EdgeInsets.fromLTRB(24, 4, 24, 16),
+                          itemCount: visible.length,
+                          itemBuilder: (context, index) => _buildLogLine(
+                            context,
+                            visible[index],
+                            baseStyle,
+                            highlightBg,
+                          ),
+                        ),
                       ),
               ),
               if (!_follow)
@@ -1319,7 +2226,7 @@ class _ContainerLogTabState extends State<ContainerLogTab>
                       _scrollToLatest();
                     },
                     icon: const Icon(Icons.arrow_downward, size: 16),
-                    label: const Text('回到底部并跟随'),
+                    label: const Text('回到底部'),
                   ),
                 ),
             ],

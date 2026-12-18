@@ -53,8 +53,23 @@ void main() {
   });
 
   group('tool catalog', () {
-    test('71 entries across nine domains', () {
-      expect(kToolCatalog, hasLength(71));
+    test('124 entries across nine domains', () {
+      expect(kToolCatalog, hasLength(124));
+      expect(kToolCatalog, <ToolCatalogEntry>[
+        ...systemCatalog,
+        ...containerCatalog,
+        ...imageCatalog,
+        ...mountCatalog,
+        ...networkCatalog,
+        ...composeCatalog,
+        ...projectCatalog,
+        ...registryCatalog,
+        ...kubernetesCatalog,
+      ]);
+      expect(kToolCatalog.map((e) => e.name).toSet(), hasLength(124));
+      for (final entry in kToolCatalog) {
+        expect(identical(catalogEntryByName(entry.name), entry), isTrue);
+      }
       final byDomain = catalogByDomain();
       expect(byDomain.keys, <String>[
         'system',
@@ -67,15 +82,15 @@ void main() {
         'registry',
         'kubernetes',
       ]);
-      expect(byDomain['system'], hasLength(3));
-      expect(byDomain['container'], hasLength(11));
-      expect(byDomain['image'], hasLength(7));
-      expect(byDomain['mount'], hasLength(2));
-      expect(byDomain['network'], hasLength(2));
-      expect(byDomain['compose'], hasLength(12));
-      expect(byDomain['project'], hasLength(19));
+      expect(byDomain['system'], hasLength(8));
+      expect(byDomain['container'], hasLength(18));
+      expect(byDomain['image'], hasLength(14));
+      expect(byDomain['mount'], hasLength(7));
+      expect(byDomain['network'], hasLength(7));
+      expect(byDomain['compose'], hasLength(18));
+      expect(byDomain['project'], hasLength(26));
       expect(byDomain['registry'], hasLength(3));
-      expect(byDomain['kubernetes'], hasLength(12));
+      expect(byDomain['kubernetes'], hasLength(23));
     });
 
     test('catalogEntryByName resolves known and rejects unknown', () {
@@ -127,9 +142,17 @@ void main() {
     );
 
     test('entry domain matches the tool name prefix', () {
+      const explicitDomainExceptions = <String, String>{
+        'directory_list': 'project',
+        'directory_register': 'project',
+        'directory_unregister': 'project',
+        'resource_protection_list': 'project',
+      };
       for (final entry in kToolCatalog) {
+        final allowedException =
+            explicitDomainExceptions[entry.name] == entry.domain;
         expect(
-          entry.name.startsWith('${entry.domain}_'),
+          allowedException || entry.name.startsWith('${entry.domain}_'),
           isTrue,
           reason: '${entry.name} in domain ${entry.domain}',
         );
@@ -182,6 +205,11 @@ void main() {
         'system_status': true,
         'system_start': true,
         'system_stop': true,
+        'system_df': true,
+        'system_info': true,
+        'system_context_list': true,
+        'system_prune': false,
+        'system_builder_prune': false,
         'container_list': true,
         'container_inspect': true,
         'container_logs': true,
@@ -193,6 +221,13 @@ void main() {
         'container_kill': true,
         'container_delete': true,
         'container_exec': false,
+        'container_pause': true,
+        'container_unpause': true,
+        'container_rename': false,
+        'container_cp': false,
+        'container_prune': false,
+        'container_top': true,
+        'container_diff': true,
         'image_list': true,
         'image_inspect': true,
         'image_delete': true,
@@ -200,10 +235,27 @@ void main() {
         'image_pull': true,
         'image_save': false,
         'image_load': false,
+        'image_archive_checksum': true,
+        'image_build': false,
+        'image_tag': true,
+        'image_push': true,
+        'image_history': true,
+        'image_prune': false,
+        'image_deletion_audit': true,
         'mount_list': true,
         'mount_inspect': true,
+        'mount_volume_list': true,
+        'mount_volume_create': false,
+        'mount_volume_inspect': true,
+        'mount_volume_delete': false,
+        'mount_volume_prune': false,
         'network_list': true,
         'network_get': true,
+        'network_create': false,
+        'network_delete': false,
+        'network_connect': false,
+        'network_disconnect': false,
+        'network_prune': false,
         'compose_list': true,
         'compose_events': true,
         'compose_config': true,
@@ -216,6 +268,12 @@ void main() {
         'compose_logs': true,
         'compose_stop': true,
         'compose_down': true,
+        'compose_detect': true,
+        'compose_build': false,
+        'compose_pull': true,
+        'compose_restart': false,
+        'compose_ps': true,
+        'compose_task_list': true,
         'project_list': true,
         'project_get': true,
         'project_init': false,
@@ -235,6 +293,13 @@ void main() {
         'project_resource_release_keep': true,
         'project_publish': true,
         'project_restore': true,
+        'project_cleanup_preview': true,
+        'directory_list': true,
+        'directory_register': true,
+        'directory_unregister': true,
+        'resource_protection_list': true,
+        'project_image_history': true,
+        'project_build_logs': true,
         'registry_status': true,
         'registry_start': true,
         'registry_stop': true,
@@ -250,6 +315,17 @@ void main() {
         'kubernetes_workspace_test_status': true,
         'kubernetes_workspace_test_logs': true,
         'kubernetes_workspace_test_cancel': true,
+        'kubernetes_pod_logs': true,
+        'kubernetes_event_list': true,
+        'kubernetes_resource_get': true,
+        'kubernetes_workload_scale': true,
+        'kubernetes_workload_restart': false,
+        'kubernetes_resource_delete': false,
+        'kubernetes_terminal_pods_cleanup': false,
+        'kubernetes_joint_test_unbind': true,
+        'kubernetes_joint_test_delete': true,
+        'kubernetes_workspace_test_abandon': true,
+        'kubernetes_namespace_unregister_stale': true,
       };
       expect(kToolCatalog, hasLength(expected.length));
       for (final entry in kToolCatalog) {
@@ -280,11 +356,18 @@ void main() {
           'system_status',
           'system_start',
           'system_stop',
+          'system_df',
+          'system_info',
+          'system_context_list',
+          'system_prune',
+          'system_builder_prune',
           'container_list',
           'container_exec',
+          'container_pause',
+          'container_diff',
         ]),
       );
-      expect(registry.callbacks, hasLength(14));
+      expect(registry.callbacks, hasLength(26));
       expect(registry.callbacks.containsKey('image_list'), isFalse);
     });
   });
@@ -296,7 +379,7 @@ void main() {
         systemService: SystemService(bridge: bridge),
         containerService: ContainerService(bridge: bridge),
       );
-      expect(registry.tools, hasLength(14));
+      expect(registry.tools, hasLength(26));
       for (final snapshot in registry.tools.values) {
         final entry = catalogEntryByName(snapshot.name);
         expect(entry, isNotNull, reason: snapshot.name);
@@ -435,11 +518,11 @@ void main() {
       return body['result'] as Map<String, dynamic>;
     }
 
-    test('gcm_help 只列出已接线的 14 个工具，未接线域不出现', () async {
+    test('gcm_help 只列出已接线的 26 个工具，未接线域不出现', () async {
       await initialize();
       final result = await callTool('gcm_help', <String, dynamic>{});
       final structured = result['structuredContent'] as Map<String, dynamic>;
-      expect(structured['totalTools'], 14);
+      expect(structured['totalTools'], 26);
       expect((structured['domains'] as Map<String, dynamic>).keys, <String>[
         'system',
         'container',
@@ -692,6 +775,99 @@ void main() {
         secondClient.close(force: true);
         await secondServer.stop();
       }
+    });
+
+    test('content 与 structuredContent 同步包含完整 JSON、required、query、tools 与 gcm_query', () async {
+      await initialize();
+
+      // 1. tools/list 包含 gcm_query 且注解为只读非破坏幂等
+      final listBody = await rpc(<String, dynamic>{
+        'jsonrpc': '2.0',
+        'id': nextId++,
+        'method': 'tools/list',
+        'params': <String, dynamic>{},
+      });
+      final tools =
+          ((listBody['result'] as Map<String, dynamic>)['tools'] as List)
+              .cast<Map<String, dynamic>>();
+      final queryTool = tools.singleWhere((t) => t['name'] == 'gcm_query');
+      final qAnn = (queryTool['annotations'] as Map).cast<String, dynamic>();
+      expect(qAnn['readOnlyHint'], isTrue);
+      expect(qAnn['destructiveHint'], isFalse);
+      expect(qAnn['idempotentHint'], isTrue);
+
+      // 2. gcm_help({}) 的 content 包含 catalogRevision、tool names 与 required
+      final helpAll = await callTool('gcm_help', <String, dynamic>{});
+      final helpAllText =
+          ((helpAll['content'] as List).single as Map)['text'] as String;
+      expect(helpAllText, contains('catalogRevision'));
+      expect(helpAllText, contains('container_inspect'));
+      final helpAllStructured = (helpAll['structuredContent'] as Map)
+          .cast<String, dynamic>();
+      final containerList =
+          ((helpAllStructured['domains'] as Map)['container'] as List)
+              .cast<Map<String, dynamic>>();
+      final inspectSummary = containerList.singleWhere(
+        (t) => t['name'] == 'container_inspect',
+      );
+      expect(inspectSummary['required'], ['id']);
+
+      // 3. gcm_help({query: 'status'}) 过滤匹配项
+      final helpQuery = await callTool('gcm_help', <String, dynamic>{
+        'query': 'status',
+      });
+      expect(helpQuery['isError'], isNot(true));
+      final queryStructured = (helpQuery['structuredContent'] as Map)
+          .cast<String, dynamic>();
+      expect(queryStructured['query'], 'status');
+      expect(queryStructured['totalTools'], greaterThan(0));
+      final queryText =
+          ((helpQuery['content'] as List).single as Map)['text'] as String;
+      expect(queryText, contains('system_status'));
+
+      // 4. gcm_help({tools: [...]}) 批量返回定义并在 content 含 schema
+      final helpBatch = await callTool('gcm_help', <String, dynamic>{
+        'tools': ['system_status', 'container_inspect'],
+      });
+      expect(helpBatch['isError'], isNot(true));
+      final batchStructured = (helpBatch['structuredContent'] as Map)
+          .cast<String, dynamic>();
+      expect(batchStructured['mode'], 'tools');
+      expect((batchStructured['tools'] as List), hasLength(2));
+      final batchText =
+          ((helpBatch['content'] as List).single as Map)['text'] as String;
+      expect(batchText, contains('inputSchema'));
+
+      // 5. gcm_help({tool: 'container_inspect'}) content 包含完整 schema
+      final helpOne = await callTool('gcm_help', <String, dynamic>{
+        'tool': 'container_inspect',
+      });
+      final helpOneText =
+          ((helpOne['content'] as List).single as Map)['text'] as String;
+      expect(helpOneText, contains('inputSchema'));
+      expect(helpOneText, contains('outputSchema'));
+
+      // 6. gcm_query 允许只读工具 system_status 并包含完整 JSON 在 content
+      final qOk = await callTool('gcm_query', <String, dynamic>{
+        'tool': 'system_status',
+        'arguments': <String, dynamic>{},
+      });
+      expect(qOk['isError'], isNot(true));
+      final qOkText =
+          ((qOk['content'] as List).single as Map)['text'] as String;
+      expect(qOkText, contains('cliVersion'));
+
+      // 7. gcm_query 拒绝非只读工具并指引改用 gcm_call
+      final qReject = await callTool('gcm_query', <String, dynamic>{
+        'tool': 'container_stop',
+        'arguments': <String, dynamic>{'id': 'web'},
+      });
+      expect(qReject['isError'], isTrue);
+      final qRejectError =
+          ((qReject['structuredContent'] as Map)['error'] as Map)
+              .cast<String, dynamic>();
+      expect(qRejectError['code'], 'INVALID_ARGUMENT');
+      expect(qRejectError['hint'] as String, contains('gcm_call'));
     });
   });
 }

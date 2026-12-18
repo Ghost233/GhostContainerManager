@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
+import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/image_deletion_audit.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
@@ -1646,4 +1647,48 @@ void main() {
       expect(bridge.stopCalls, 0);
     },
   );
+
+  test('registerDirectory and unregisterDirectory delegate cleanly without deleting files', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-proj-dir-');
+    addTearDown(() => root.delete(recursive: true));
+    final work = await Directory('${root.path}/workspace').create();
+    final file = File('${work.path}/README.md');
+    await file.writeAsString('hello');
+    final canonical = await work.resolveSymbolicLinks();
+    final registry = DirectoryRegistry(File('${root.path}/registry.json'));
+    var changes = 0;
+    final svc = ProjectService(
+      directoryRegistry: registry,
+      cli: FakeProjectCli(),
+      containerService: ContainerService(bridge: bridge),
+      imageService: ImageService(bridge: bridge),
+      onChanged: () => changes++,
+    );
+
+    expect(await svc.registerDirectory(work.path), canonical);
+    expect(await svc.registeredCleanupDirectories(), [canonical]);
+    expect(changes, 1);
+
+    // Idempotent second registration does not fire extra onChanged.
+    expect(await svc.registerDirectory(work.path), canonical);
+    expect(changes, 1);
+
+    expect(await svc.unregisterDirectory(work.path), isTrue);
+    expect(await svc.registeredCleanupDirectories(), isEmpty);
+    expect(changes, 2);
+    expect(await svc.unregisterDirectory(work.path), isFalse);
+    expect(changes, 2);
+    expect(await file.exists(), isTrue);
+
+    await expectLater(
+      svc.unregisterDirectory('relative/path'),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.invalidArgument,
+        ),
+      ),
+    );
+  });
 }

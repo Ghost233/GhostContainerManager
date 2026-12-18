@@ -24,7 +24,7 @@ jobs:
   release:
     # 钉 macos-26：与 Flutter 3.47.7 钉版本同理，避免 *-latest 漂移导致 CI 结果不可复现。
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: write
     env:
@@ -58,7 +58,29 @@ jobs:
           cache: true
 
       - name: Resolve dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
+
+      - name: Check formatting
+        run: dart format --output=none --set-exit-if-changed lib test scripts
+
+      - name: Analyze
+        run: dart analyze --fatal-infos --fatal-warnings
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          mkdir -p .tooling/ci
+          test_exit=0
+          flutter test --no-pub --concurrency=1 --reporter=expanded 2>&1 | tee .tooling/ci/flutter-test.log || test_exit=$?
+          python3 -B scripts/verify_flutter_test_result.py \
+            .tooling/ci/flutter-test.log "$test_exit" .tooling/ci/test-outcome.json
+          exit "$test_exit"
+
+      - name: Check shell script syntax
+        run: bash -n scripts/*.sh
+
+      - name: Run release script tests
+        run: python3 -B scripts/test_release.py
 
       - name: Build DMG and manifests
         env:

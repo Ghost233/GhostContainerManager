@@ -68,4 +68,117 @@ void registerNetworkTools(
       );
     }),
   );
+
+  registerCatalogTool(
+    service,
+    'network_create',
+    callback: (args, extra) => guardToolCall(() async {
+      final labels =
+          (args['labels'] as Map?)?.map(
+            (key, value) => MapEntry(key as String, value as String),
+          ) ??
+          const <String, String>{};
+      final info = await networkService.createNetwork(
+        name: args['name'] as String,
+        driver: args['driver'] as String?,
+        subnet: args['subnet'] as String?,
+        gateway: args['gateway'] as String?,
+        internal: args['internal'] == true,
+        labels: labels,
+      );
+      return (
+        data: <String, Object?>{
+          ...info.toWire(),
+          'nativeId': ?info.nativeId,
+          'labels': info.labels,
+        },
+        summary: '已创建网络 ${info.id}（driver=${info.plugin}）。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'network_delete',
+    callback: (args, extra) => guardToolCall(() async {
+      final id = args['id'] as String;
+      await networkService.deleteNetwork(
+        id,
+        expectedNativeId: args['expectedNativeId'] as String?,
+      );
+      final normalized = id.trim();
+      return (
+        data: <String, Object?>{'id': normalized, 'deleted': true},
+        summary: '已删除网络 $normalized。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'network_connect',
+    callback: (args, extra) => guardToolCall(() async {
+      final network = args['network'] as String;
+      final container = args['container'] as String;
+      final aliases =
+          (args['aliases'] as List?)?.cast<String>() ?? const <String>[];
+      await networkService.connectContainer(
+        network,
+        container,
+        aliases: aliases,
+      );
+      final normalizedNetwork = network.trim();
+      final normalizedContainer = container.trim();
+      final normalizedAliases = aliases
+          .map((alias) => alias.trim())
+          .toList(growable: false);
+      return (
+        data: <String, Object?>{
+          'network': normalizedNetwork,
+          'container': normalizedContainer,
+          'aliases': normalizedAliases,
+          'connected': true,
+        },
+        summary: '已将容器 $normalizedContainer 接入网络 $normalizedNetwork。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'network_disconnect',
+    callback: (args, extra) => guardToolCall(() async {
+      final network = args['network'] as String;
+      final container = args['container'] as String;
+      await networkService.disconnectContainer(
+        network,
+        container,
+        force: args['force'] == true,
+      );
+      final normalizedNetwork = network.trim();
+      final normalizedContainer = container.trim();
+      return (
+        data: <String, Object?>{
+          'network': normalizedNetwork,
+          'container': normalizedContainer,
+          'disconnected': true,
+        },
+        summary: '已将容器 $normalizedContainer 从网络 $normalizedNetwork 断开。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'network_prune',
+    callback: (args, extra) => guardToolCall(() async {
+      final result = await networkService.pruneNetworks(
+        filters: (args['filters'] as List?)?.cast<String>() ?? const <String>[],
+      );
+      return (
+        data: result.toJson(),
+        summary: '网络清理完成：已删除 ${result.deletedNetworks.length} 个未用网络。',
+      );
+    }),
+  );
 }

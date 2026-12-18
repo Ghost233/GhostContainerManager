@@ -234,3 +234,103 @@ class ImagePullCompleted extends ImagePullOutcome {
 class ImagePullCancelled extends ImagePullOutcome {
   const ImagePullCancelled();
 }
+
+/// Result of a standalone `docker build` invocation.
+class ImageBuildResult {
+  const ImageBuildResult({
+    this.tag,
+    required this.exitCode,
+    required this.output,
+    this.truncated = false,
+  });
+
+  final String? tag;
+  final int exitCode;
+  final String output;
+  final bool truncated;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'tag': ?tag,
+    'exitCode': exitCode,
+    'output': output,
+    'truncated': truncated,
+  };
+}
+
+/// Result of a standalone `docker image push` invocation.
+class ImagePushResult {
+  const ImagePushResult({
+    required this.reference,
+    required this.exitCode,
+    required this.output,
+    this.truncated = false,
+  });
+
+  final String reference;
+  final int exitCode;
+  final String output;
+  final bool truncated;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'reference': reference,
+    'exitCode': exitCode,
+    'output': output,
+    'truncated': truncated,
+  };
+}
+
+/// One layer entry returned by `docker image history`.
+class ImageHistoryLayer {
+  const ImageHistoryLayer({
+    required this.id,
+    this.createdAt,
+    this.createdSince,
+    required this.createdBy,
+    this.sizeBytes,
+    required this.sizeLabel,
+    this.comment = '',
+    this.tags = const <String>[],
+  });
+
+  final String id;
+  final String? createdAt;
+  final String? createdSince;
+  final String createdBy;
+  final int? sizeBytes;
+  final String sizeLabel;
+  final String comment;
+  final List<String> tags;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'id': id,
+    'createdAt': ?createdAt,
+    'createdSince': ?createdSince,
+    'createdBy': createdBy,
+    'sizeBytes': ?sizeBytes,
+    'sizeLabel': sizeLabel,
+    if (comment.isNotEmpty) 'comment': comment,
+    if (tags.isNotEmpty) 'tags': tags,
+  };
+}
+
+/// Result of `docker image prune --force`.
+class ImagePruneResult {
+  const ImagePruneResult({
+    required this.untagged,
+    required this.deleted,
+    this.reclaimedBytes,
+    required this.rawOutput,
+  });
+
+  final List<String> untagged;
+  final List<String> deleted;
+  final int? reclaimedBytes;
+  final String rawOutput;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'untagged': untagged,
+    'deleted': deleted,
+    'reclaimedBytes': ?reclaimedBytes,
+    'rawOutput': rawOutput,
+  };
+}

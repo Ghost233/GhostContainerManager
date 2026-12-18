@@ -161,6 +161,7 @@ void main() {
     addTearDown(controller.dispose);
 
     await controller.initialize();
+    await Future<void>.delayed(Duration.zero);
     expect(controller.totalRunning, 0);
     expect(controller.runningContainers, isEmpty);
     expect(channel.updates.last['totalRunning'], 0);

@@ -6,6 +6,22 @@ cd "$task_root"
   echo 'This check entry requires a native macOS arm64 host.' >&2
   exit 1
 }
+host_mode="${1:-check}"
+if [[ $# -gt 0 ]]; then shift; fi
+case "$host_mode" in prepare|check|format|analyze|test) ;; *) echo "Unknown check mode: $host_mode" >&2; exit 1 ;; esac
+if [[ ( "$host_mode" == prepare || "$host_mode" == check ) && $# -ne 0 ]]; then
+  echo 'prepare/check do not accept extra arguments; use test/analyze/format for targeted checks.' >&2
+  exit 1
+fi
+if [[ "$host_mode" == format && $# -eq 0 ]]; then
+  echo 'Usage: scripts/test-host.sh format <path> [path ...]' >&2
+  echo 'format requires at least one file or directory path; use check for lib test scripts.' >&2
+  exit 1
+fi
+if [[ "$host_mode" != prepare && ( ! -d lib || ! -d test ) ]]; then
+  echo '基础配置阶段尚无 lib/ 和 test/；Flutter 应用检查未执行。' >&2
+  exit 1
+fi
 : "${GCM_FLUTTER_SDK:?Set GCM_FLUTTER_SDK to the fixed Flutter SDK directory}"
 : "${GCM_TEST_PYTHON:?Set GCM_TEST_PYTHON to the verified Python executable}"
 [[ "$GCM_FLUTTER_SDK" == /* && -x "$GCM_FLUTTER_SDK/bin/flutter" ]]
@@ -16,17 +32,6 @@ task_tmp_dir="${TMPDIR:-$(getconf DARWIN_USER_TEMP_DIR)}"
 task_tmp_dir="$(cd "$task_tmp_dir" && pwd -P)"
 export GCM_FLUTTER_SDK GCM_TEST_PYTHON
 export TMPDIR="$task_tmp_dir/" CI=true FLUTTER_SUPPRESS_ANALYTICS=true
-host_mode="${1:-check}"
-if [[ $# -gt 0 ]]; then shift; fi
-case "$host_mode" in prepare|check|format|analyze|test) ;; *) echo "Unknown check mode: $host_mode" >&2; exit 1 ;; esac
-if [[ ( "$host_mode" == prepare || "$host_mode" == check ) && $# -ne 0 ]]; then
-  echo 'prepare/check do not accept extra arguments; use test/analyze/format for targeted checks.' >&2
-  exit 1
-fi
-if [[ "$host_mode" != prepare && ( ! -d lib || ! -d test ) ]]; then
-  echo '基础配置阶段尚无 lib/ 和 test/；Flutter 应用检查未执行。' >&2
-  exit 1
-fi
 mkdir -p .tooling/host-tests
 lock_dir="$task_root/.tooling/host-tests/.lock"
 if ! mkdir "$lock_dir" 2>/dev/null; then
@@ -59,6 +64,26 @@ PYEND
     if [[ "$check_exit" == 0 && "$fingerprint_exit" != 0 ]]; then check_exit="$fingerprint_exit"; fi
   fi
   printf '%s\n' "$check_exit" > "$run_dir/exit"
+  "$GCM_TEST_PYTHON" -B - "$task_root/.tooling/host-tests" "$run_dir" <<'PYROT' || echo "Host check run rotation failed." >&2
+import pathlib, shutil, sys
+base = pathlib.Path(sys.argv[1])
+active = pathlib.Path(sys.argv[2]).resolve()
+runs = []
+for entry in base.iterdir():
+    if not entry.name.startswith('run-') or entry.is_symlink() or not entry.is_dir():
+        continue
+    if entry.resolve() == active:
+        continue
+    try:
+        mtime_ns = entry.stat().st_mtime_ns
+    except FileNotFoundError:
+        continue
+    runs.append((mtime_ns, entry.name, entry))
+runs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+keep_prior = 19 if active.is_dir() else 20
+for _, _, old in runs[keep_prior:]:
+    shutil.rmtree(old)
+PYROT
   rm -f "$lock_dir/pid"
   rmdir "$lock_dir" || echo "Host check lock cleanup failed: $lock_dir" >&2
   echo "Evidence: $run_dir"
@@ -141,7 +166,7 @@ run_check() {
   return "$step_exit"
 }
 if [[ "$host_mode" == prepare ]]; then
-  run_check pub-get "$GCM_FLUTTER_SDK/bin/flutter" --suppress-analytics pub get
+  run_check pub-get "$GCM_FLUTTER_SDK/bin/flutter" --suppress-analytics pub get --enforce-lockfile
   "$GCM_TEST_PYTHON" - "$run_dir/prepare-candidate.json" "$prepared" "$run_dir/input.json" <<'PY'
 import hashlib, json, pathlib, sys
 candidate = json.loads(pathlib.Path(sys.argv[1]).read_text())
@@ -158,7 +183,7 @@ candidate['ready'] = True
 pathlib.Path(sys.argv[2]).write_text(json.dumps(candidate, indent=2) + '\n')
 PY
 elif [[ "$host_mode" == check ]]; then
-  run_check format "$GCM_FLUTTER_SDK/bin/cache/dart-sdk/bin/dart" format --output=none --set-exit-if-changed lib test
+  run_check format "$GCM_FLUTTER_SDK/bin/cache/dart-sdk/bin/dart" format --output=none --set-exit-if-changed lib test scripts
   run_check analyze "$GCM_FLUTTER_SDK/bin/cache/dart-sdk/bin/dart" analyze --fatal-infos --fatal-warnings
   run_check test "$GCM_FLUTTER_SDK/bin/flutter" --suppress-analytics test --no-pub --concurrency=1
 elif [[ "$host_mode" == format ]]; then

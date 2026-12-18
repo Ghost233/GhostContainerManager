@@ -59,7 +59,7 @@ export GCM_TEST_PYTHON="$(command -v python3.14)"
 ./scripts/test-host.sh prepare
 ```
 
-`prepare` 核对 SDK 提交、Flutter/Dart 版本、Python 和临时目录，联网执行 `pub get` 并记录证据。依赖清单变化后重新准备；lockfile 的变化须保留并审查。Python 要求 3.11 或更新版本。
+`prepare` 核对 SDK 提交、Flutter/Dart 版本、Python 和临时目录，按 lockfile 执行 `pub get` 并记录证据。每次 `pubspec.yaml` 或 `pubspec.lock` 变化后，务必重新运行 `./scripts/test-host.sh prepare`；lockfile 的变化须保留并审查。Python 要求 3.11 或更新版本。
 
 应用初始化后，按改动运行定点检查。失败先修复首个原始错误，通过后检查受影响模块；提交和推送前完成受影响的完整测试及必需检查。
 

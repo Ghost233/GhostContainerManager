@@ -141,7 +141,7 @@ extension KubernetesDeepCleanup on KubernetesService {
               (run) =>
                   run.targetId == target &&
                   run.namespaceUid == namespace.uid &&
-                  !run.finished,
+                  run.isActive,
             ) ||
             groups.whereType<JointTestGroup>().any(
               (group) =>

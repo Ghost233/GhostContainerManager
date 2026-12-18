@@ -15,6 +15,7 @@ class _ComposeTask {
   final String name;
   final String service;
   final ComposeService owner;
+  final DateTime createdAt = DateTime.now().toUtc();
   final ready = Completer<void>();
   final done = Completer<void>();
   String? project;
@@ -35,6 +36,45 @@ class _ComposeTask {
     'removed': result.removed,
     'resourceWarning': ?result.resourceWarning,
   };
+
+  /// Non-blocking summary snapshot of this task for [ComposeService.listTasks].
+  Map<String, Object?> snapshot() {
+    if (result case final terminal?) {
+      return {
+        'taskId': name,
+        'service': service,
+        'project': ?project,
+        'state': 'exited',
+        'containerId': ?containerId,
+        'createdAt': createdAt.toIso8601String(),
+        'completed': true,
+        'exitCode': terminal.output.exitCode,
+        'removed': terminal.removed,
+        'resourceWarning': ?terminal.resourceWarning,
+      };
+    }
+    if (failure case final error?) {
+      return {
+        'taskId': name,
+        'service': service,
+        'project': ?project,
+        'state': 'failed',
+        'containerId': ?containerId,
+        'createdAt': createdAt.toIso8601String(),
+        'completed': true,
+        ...error.toWire(),
+      };
+    }
+    return {
+      'taskId': name,
+      'service': service,
+      'project': ?project,
+      'state': containerId == null ? 'starting' : 'running',
+      'containerId': ?containerId,
+      'createdAt': createdAt.toIso8601String(),
+      'completed': done.isCompleted,
+    };
+  }
 
   Future<Map<String, Object?>> status() async {
     if (result case final terminal?) return _terminal(terminal);
@@ -209,6 +249,9 @@ class _ComposeTask {
     } finally {
       if (!ready.isCompleted) ready.complete();
       done.complete();
+      owner._staticSnapshotCache = null;
+      owner.onChanged?.call();
+      owner._pruneCompletedTasks();
     }
   }
 

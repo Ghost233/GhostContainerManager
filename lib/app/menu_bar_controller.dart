@@ -11,7 +11,25 @@ import 'package:flutter/services.dart';
 import '../services/container_models.dart';
 import '../services/container_service.dart';
 
-const List<String> kDefaultStartPages = <String>['容器', '镜像', '设置'];
+const List<String> kDefaultStartPages = <String>[
+  '容器',
+  '管理目录',
+  'Compose 项目',
+  '镜像',
+  '数据卷与挂载',
+  '网络',
+  'Kubernetes',
+  '资源回收',
+  '运行时',
+  'MCP',
+  '设置',
+];
+
+String normalizeStartPageName(String page) => switch (page) {
+  '项目' => '管理目录',
+  '挂载' => '数据卷与挂载',
+  _ => page,
+};
 
 class MenuBarPreferences {
   const MenuBarPreferences({this.visible = true, this.defaultStartPage = '容器'});
@@ -83,10 +101,11 @@ final class MethodChannelMenuBarChannel implements MenuBarChannel {
     final result = await _channel.invokeMapMethod<String, Object?>(
       'getPreferences',
     );
-    final page = result?['defaultStartPage'];
+    final rawPage = result?['defaultStartPage'];
+    final page = rawPage is String ? normalizeStartPageName(rawPage) : null;
     return MenuBarPreferences(
       visible: result?['visible'] as bool? ?? true,
-      defaultStartPage: page is String && kDefaultStartPages.contains(page)
+      defaultStartPage: page != null && kDefaultStartPages.contains(page)
           ? page
           : '容器',
     );
@@ -162,6 +181,8 @@ class MenuBarController extends ChangeNotifier {
   final MenuBarChannel _channel;
   final StreamController<String> _navigation =
       StreamController<String>.broadcast();
+  final StreamController<String> _actionErrors =
+      StreamController<String>.broadcast();
 
   StreamSubscription<List<ContainerSnapshotInfo>>? _snapshotSubscription;
   StreamSubscription<Map<String, ContainerActivity>>? _activitySubscription;
@@ -180,6 +201,7 @@ class MenuBarController extends ChangeNotifier {
   String get defaultStartPage => _defaultStartPage;
   String? get lastError => _lastError;
   Stream<String> get navigationRequests => _navigation.stream;
+  Stream<String> get actionErrors => _actionErrors.stream;
 
   Future<void> initialize() async {
     if (_initialized) return;
@@ -193,22 +215,36 @@ class MenuBarController extends ChangeNotifier {
     _actionSubscription = _channel.actions.listen(_handleAction);
     try {
       final preferences = await _channel.loadPreferences();
+      if (_disposed) return;
       _visible = preferences.visible;
-      _defaultStartPage = preferences.defaultStartPage;
+      _defaultStartPage = normalizeStartPageName(preferences.defaultStartPage);
     } on PlatformException catch (error) {
       _lastError = error.message;
     } on MissingPluginException {
       // Widget tests and non-macOS hosts have no status-item implementation.
     }
-    try {
-      await _containers.refresh();
-    } catch (error) {
-      _lastError = '$error';
-    }
+    if (_disposed) return;
+    unawaited(_refreshContainersSafely());
     _syncContainers();
   }
 
-  Future<void> showWindow() => _channel.showWindow();
+  Future<void> _refreshContainersSafely() async {
+    try {
+      await _containers.refresh();
+    } catch (error) {
+      if (!_disposed && !_actionErrors.isClosed) {
+        _actionErrors.add('刷新容器失败：$error');
+      }
+    }
+  }
+
+  Future<void> showWindow() async {
+    try {
+      await _channel.showWindow();
+    } on MissingPluginException {
+      // Widget tests and non-macOS hosts have no native window.
+    }
+  }
 
   bool _savingPreferences = false;
   bool get savingPreferences => _savingPreferences;
@@ -226,16 +262,18 @@ class MenuBarController extends ChangeNotifier {
   }
 
   Future<void> setDefaultStartPage(String value) async {
-    if (!kDefaultStartPages.contains(value)) {
+    final normalized = normalizeStartPageName(value);
+    if (!kDefaultStartPages.contains(normalized)) {
       throw ArgumentError.value(value, 'value', 'Unsupported start page');
     }
-    if (_savingPreferences || _defaultStartPage == value) return;
+    if (_savingPreferences || _defaultStartPage == normalized) return;
     final previous = _defaultStartPage;
-    _defaultStartPage = value;
+    _defaultStartPage = normalized;
     await _savePreference(
       label: '默认启动页',
-      write: () => _channel.setDefaultStartPage(value),
-      matches: (preferences) => preferences.defaultStartPage == value,
+      write: () => _channel.setDefaultStartPage(normalized),
+      matches: (preferences) =>
+          normalizeStartPageName(preferences.defaultStartPage) == normalized,
       rollback: () => _defaultStartPage = previous,
     );
   }
@@ -248,14 +286,14 @@ class MenuBarController extends ChangeNotifier {
   }) async {
     _savingPreferences = true;
     _lastError = null;
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     var written = false;
     try {
       await write();
       written = true;
       final preferences = await _channel.loadPreferences();
       _visible = preferences.visible;
-      _defaultStartPage = preferences.defaultStartPage;
+      _defaultStartPage = normalizeStartPageName(preferences.defaultStartPage);
       if (!matches(preferences)) _lastError = '$label的读回值与请求不一致';
     } catch (error) {
       rollback();
@@ -269,14 +307,15 @@ class MenuBarController extends ChangeNotifier {
   Future<void> stopContainer(String id) async {
     try {
       await _containers.stop(id);
-      _lastError = null;
     } catch (error) {
-      _lastError = '$error';
-      notifyListeners();
+      if (!_disposed && !_actionErrors.isClosed) {
+        _actionErrors.add('停止容器 $id 失败：$error');
+      }
     }
   }
 
   void _syncContainers() {
+    if (_disposed) return;
     final running = _containers.currentContainers
         .where(
           (container) =>
@@ -298,7 +337,9 @@ class MenuBarController extends ChangeNotifier {
     } on MissingPluginException {
       // See initialize(): the Dart state remains testable without AppKit.
     } on PlatformException catch (error) {
-      _lastError = error.message;
+      if (!_disposed && !_actionErrors.isClosed) {
+        _actionErrors.add(error.message ?? '更新菜单栏容器失败');
+      }
     }
   }
 
@@ -307,9 +348,9 @@ class MenuBarController extends ChangeNotifier {
       case MenuBarActionType.openMainWindow:
         break; // AppKit has already activated and ordered the window front.
       case MenuBarActionType.openSettings:
-        _navigation.add('设置');
+        if (!_navigation.isClosed) _navigation.add('设置');
       case MenuBarActionType.showContainers:
-        _navigation.add('容器');
+        if (!_navigation.isClosed) _navigation.add('容器');
       case MenuBarActionType.stopContainer:
         final id = action.containerId;
         if (id != null) unawaited(stopContainer(id));
@@ -324,6 +365,7 @@ class MenuBarController extends ChangeNotifier {
     unawaited(_actionSubscription?.cancel());
     _channel.dispose();
     unawaited(_navigation.close());
+    unawaited(_actionErrors.close());
     super.dispose();
   }
 }

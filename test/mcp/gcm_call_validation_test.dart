@@ -304,5 +304,27 @@ void main() {
       expect(hint, contains('gcm_help'));
       expect(hint, contains('container_create'));
     });
+
+    test('校验失败返回 required、allowed 与 example；未知工具返回相近建议', () async {
+      await initialize();
+      final badArgs = await gcmCall('container_create', <String, dynamic>{
+        'image': 'alpine',
+        'bogus': 1,
+      });
+      final badError = expectInvalidArgument(badArgs);
+      expect(badError['message'] as String, contains('未知字段 bogus'));
+      final badHint = badError['hint'] as String;
+      expect(badHint, contains('required:'));
+      expect(badHint, contains('allowed:'));
+      expect(badHint, contains('example:'));
+
+      final unknown = await gcmCall('container_insepct', <String, dynamic>{});
+      expect(unknown['isError'], isTrue);
+      final unknownError =
+          ((unknown['structuredContent'] as Map)['error'] as Map)
+              .cast<String, dynamic>();
+      expect(unknownError['code'], 'NOT_FOUND');
+      expect(unknownError['hint'] as String, contains('container_inspect'));
+    });
   });
 }

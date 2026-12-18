@@ -208,6 +208,28 @@ abstract interface class ContainerBridge {
   /// `docker info --format '{{json .}}'`.
   Future<BridgeCommandResult> systemStatus();
 
+  /// `docker system df [--verbose] --format json`.
+  Future<BridgeCommandResult> systemDiskUsage({bool verbose = false});
+
+  /// `docker context show`.
+  Future<BridgeCommandResult> systemContextShow();
+
+  /// `docker context ls --format json`.
+  Future<BridgeCommandResult> systemContexts();
+
+  /// `docker system prune --force [--all] [--volumes] [--filter ...]`.
+  Future<BridgeCommandResult> systemPrune({
+    bool all = false,
+    bool volumes = false,
+    List<String> filters = const [],
+  });
+
+  /// `docker builder prune --force [--all] [--filter ...]`.
+  Future<BridgeCommandResult> builderPrune({
+    bool all = false,
+    List<String> filters = const [],
+  });
+
   Future<BridgePingResult> ping();
 
   /// Runs an arbitrary `container` CLI argument vector. The bridge performs
@@ -247,6 +269,42 @@ abstract interface class ContainerBridge {
 
   Future<void> containerDelete(String id, {bool force = false});
 
+  Future<void> containerPause(String id);
+
+  Future<void> containerUnpause(String id);
+
+  Future<void> containerRename(String id, String newName);
+
+  /// `docker cp <id>:<containerPath> <hostPath>`.
+  Future<void> containerCopyFrom(
+    String id, {
+    required String containerPath,
+    required String hostPath,
+    bool archive = false,
+    bool followLink = false,
+  });
+
+  /// `docker cp <hostPath> <id>:<containerPath>`.
+  Future<void> containerCopyTo(
+    String id, {
+    required String hostPath,
+    required String containerPath,
+    bool archive = false,
+    bool followLink = false,
+  });
+
+  /// `docker container prune --force [--filter ...]`.
+  Future<BridgeCommandResult> containerPrune({List<String> filters = const []});
+
+  /// `docker container top <id> [psArgs...]`.
+  Future<BridgeCommandResult> containerTop(
+    String id, {
+    List<String> psArgs = const [],
+  });
+
+  /// `docker container diff <id>`.
+  Future<BridgeCommandResult> containerDiff(String id);
+
   Future<String> containerKill(String id, {String signal = 'KILL'});
 
   /// Execute a one-shot non-TTY process. Output is captured independently and
@@ -260,7 +318,7 @@ abstract interface class ContainerBridge {
     int timeoutSeconds = 60,
   });
 
-  Stream<BridgeLogEvent> containerLogs(String id);
+  Stream<BridgeLogEvent> containerLogs(String id, {int? tail});
 
   /// Read bounded, timestamped stdout and stderr without following the logs.
   Future<BridgeExecResult> containerReadLogs(
@@ -269,16 +327,71 @@ abstract interface class ContainerBridge {
     String? since,
   });
 
-  // -- network domain (T6, read-only) ---------------------------------------
+  // -- volume domain ---------------------------------------------------------
+
+  /// `docker volume create [--driver ...] [--opt k=v] [--label k=v] <name>`.
+  Future<BridgeCommandResult> volumeCreate({
+    required String name,
+    String? driver,
+    Map<String, String> labels = const {},
+    Map<String, String> opts = const {},
+  });
+
+  /// `docker volume inspect <name>`.
+  Future<BridgeCommandResult> volumeInspect(String name);
+
+  /// `docker volume rm [--force] <name>`.
+  Future<BridgeCommandResult> volumeDelete(String name, {bool force = false});
+
+  /// `docker volume prune --force [--all] [--filter ...]`.
+  Future<BridgeCommandResult> volumePrune({
+    bool all = false,
+    List<String> filters = const [],
+  });
+
+  // -- network domain --------------------------------------------------------
 
   Future<BridgeCommandResult> networkList();
 
-  /// `container network inspect <id>` (CLI; JSON output by default).
+  /// `docker network inspect <id>` (CLI; JSON output by default).
   Future<BridgeCommandResult> networkInspect(String id);
+
+  /// `docker network create [...] <name>`.
+  Future<BridgeCommandResult> networkCreate({
+    required String name,
+    String? driver,
+    String? subnet,
+    String? gateway,
+    bool internal = false,
+    Map<String, String> labels = const {},
+  });
+
+  /// `docker network rm <id>`.
+  Future<BridgeCommandResult> networkDelete(String id);
+
+  /// `docker network connect [--alias ...] <network> <container>`.
+  Future<BridgeCommandResult> networkConnect(
+    String network,
+    String container, {
+    List<String> aliases = const [],
+  });
+
+  /// `docker network disconnect [--force] <network> <container>`.
+  Future<BridgeCommandResult> networkDisconnect(
+    String network,
+    String container, {
+    bool force = false,
+  });
+
+  /// `docker network prune --force [--filter ...]`.
+  Future<BridgeCommandResult> networkPrune({List<String> filters = const []});
 
   // -- compose domain (T6, plugin CLI route) --------------------------------
 
   Future<BridgeCommandResult> composeHelp();
+
+  /// `docker compose version --format json`.
+  Future<BridgeCommandResult> composeVersion();
 
   /// `docker compose <arguments>` — executes the compose plugin. The
   /// argument vector is built by the Service layer (flag decisions live
@@ -302,6 +415,36 @@ abstract interface class ContainerBridge {
   Future<List<Map<String, Object?>>> imageList();
 
   Future<Map<String, Object?>> imageInspect(String reference);
+
+  /// Raw `docker image inspect <reference>` output (JSON array).
+  Future<BridgeCommandResult> imageInspectRaw(String reference);
+
+  /// `docker image history --no-trunc --format '{{json .}}' <reference>`.
+  Future<BridgeCommandResult> imageHistory(String reference);
+
+  /// `docker build [...] <contextDir>`.
+  Future<BridgeCommandResult> imageBuild({
+    required String contextDir,
+    String? dockerfile,
+    String? tag,
+    Map<String, String> buildArgs = const {},
+    String? target,
+    bool noCache = false,
+    String? platform,
+    Duration? timeout,
+  });
+
+  /// `docker image tag <source> <target>`.
+  Future<void> imageTag({required String source, required String target});
+
+  /// `docker image push <reference>`.
+  Future<BridgeCommandResult> imagePush(String reference, {Duration? timeout});
+
+  /// `docker image prune --force [--all] [--filter ...]`.
+  Future<BridgeCommandResult> imagePrune({
+    bool all = false,
+    List<String> filters = const [],
+  });
 
   Future<void> imageDelete(String reference);
 

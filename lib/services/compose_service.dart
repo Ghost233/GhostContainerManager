@@ -22,6 +22,8 @@ import 'image_service.dart' show ImageDeletionBlocked;
 import 'kubernetes_service.dart';
 import 'project_cleanup.dart';
 import 'project_service.dart' show ProjectService, ProjectServiceImageHistory;
+import 'system_parser.dart'
+    show decodeJsonLinesOrArray, validateDockerKeyValueMap;
 
 part 'compose_rollout.dart';
 part 'compose_tasks.dart';
@@ -87,6 +89,51 @@ class ComposeProjectService {
   };
 }
 
+/// Structured row returned by `docker compose ps --format json`.
+class ComposeServiceStatus {
+  const ComposeServiceStatus({
+    required this.id,
+    required this.name,
+    required this.service,
+    required this.project,
+    required this.image,
+    required this.state,
+    required this.status,
+    this.health,
+    this.exitCode,
+    this.publishers = const <PublishedPort>[],
+    this.portsText,
+  });
+
+  final String id;
+  final String name;
+  final String service;
+  final String project;
+  final String image;
+  final String state;
+  final String status;
+  final String? health;
+  final int? exitCode;
+  final List<PublishedPort> publishers;
+  final String? portsText;
+
+  List<PublishedPort> get ports => publishers;
+
+  Map<String, Object?> toWire() => <String, Object?>{
+    'id': id,
+    'name': name,
+    'service': service,
+    'project': project,
+    'image': image,
+    'state': state,
+    'status': status,
+    'health': ?health,
+    'exitCode': ?exitCode,
+    'ports': publishers.map((p) => p.toJson()).toList(growable: false),
+    'portsText': ?portsText,
+  };
+}
+
 /// A compose project aggregated from container labels.
 class ComposeProject {
   const ComposeProject({required this.name, required this.services});
@@ -148,6 +195,7 @@ class ComposeService {
     this.projectService,
     this.kubernetes,
     int maxOutputBytes = defaultMaxOutputBytes,
+    this.onChanged,
   }) : _bridge = bridge,
        _containerService = containerService,
        _directoryRegistry = directoryRegistry,
@@ -158,11 +206,33 @@ class ComposeService {
   final DirectoryRegistry? _directoryRegistry;
   final ProjectService? projectService;
   final KubernetesService? kubernetes;
+  final void Function()? onChanged;
   final _tasks = <String, _ComposeTask>{};
+  ({DateTime at, Future<_ComposeStaticSnapshot> future})? _staticSnapshotCache;
 
   /// Same 64 KiB cap as container_exec (#19 shell/pty analogy).
   static const int defaultMaxOutputBytes = 64 * 1024;
+  static const int maxCompletedTasks = 100;
   final int maxOutputBytes;
+
+  void _pruneCompletedTasks() {
+    var completedCount = 0;
+    for (final task in _tasks.values) {
+      if (task.done.isCompleted) completedCount++;
+    }
+    if (completedCount <= maxCompletedTasks) return;
+    var toRemove = completedCount - maxCompletedTasks;
+    final keysToRemove = <String>[];
+    for (final entry in _tasks.entries) {
+      if (entry.value.done.isCompleted) {
+        keysToRemove.add(entry.key);
+        if (--toRemove == 0) break;
+      }
+    }
+    for (final key in keysToRemove) {
+      _tasks.remove(key);
+    }
+  }
 
   static const String projectLabel = 'com.docker.compose.project';
   static const String serviceLabel = 'com.docker.compose.service';
@@ -504,8 +574,7 @@ class ComposeService {
         source: 'cli',
       );
     }
-    if (result.outputMayBeIncomplete ||
-        (requireComplete && result.stderr.trim().isNotEmpty)) {
+    if (result.outputMayBeIncomplete) {
       throw const GcmException(
         GcmErrorCode.internal,
         'Compose effective configuration output is incomplete.',
@@ -672,7 +741,27 @@ class ComposeService {
     );
     final task = _tasks[name] = _ComposeTask(name, service, this);
     unawaited(task.run(input, path, arguments, stdin, rm));
+    onChanged?.call();
     return task._view('starting');
+  }
+
+  /// Lists in-memory background Compose tasks tracked by this service instance
+  /// (newest first) without issuing Docker CLI calls.
+  List<Map<String, Object?>> listTasks({
+    String? project,
+    bool includeCompleted = true,
+  }) {
+    final rows = _tasks.values
+        .toList(growable: false)
+        .reversed
+        .where((task) {
+          if (!includeCompleted && task.done.isCompleted) return false;
+          if (project != null && task.project != project) return false;
+          return true;
+        })
+        .map((task) => task.snapshot())
+        .toList(growable: false);
+    return List<Map<String, Object?>>.unmodifiable(rows);
   }
 
   Future<Map<String, Object?>> taskStatus(String taskId) =>
@@ -982,6 +1071,227 @@ class ComposeService {
     });
   }
 
+  /// Builds or rebuilds Compose services (`docker compose build`).
+  Future<ComposeRunResult> buildServices(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const <String>[],
+    bool noCache = false,
+    bool pull = false,
+    Map<String, String> buildArgs = const <String, String>{},
+    Duration? timeout,
+  }) {
+    for (final service in services) {
+      _validateService(service);
+    }
+    final normalizedArgs = validateDockerKeyValueMap(
+      buildArgs,
+      kind: 'buildArg',
+    );
+    final command = <String>[
+      'build',
+      if (noCache) '--no-cache',
+      if (pull) '--pull',
+      for (final entry in normalizedArgs.entries) ...[
+        '--build-arg',
+        '${entry.key}=${entry.value}',
+      ],
+      ...services,
+    ];
+    final effectiveTimeout = timeout ?? const Duration(minutes: 20);
+    if (path == null) {
+      return _run(
+        [...input.arguments, ...command],
+        'build',
+        timeout: effectiveTimeout,
+      );
+    }
+    return _withManagedProject(
+      input,
+      path,
+      (scope) async => _runResult(
+        await _bridge.composeRun([
+          ...scope.arguments,
+          ...command,
+        ], timeout: effectiveTimeout),
+        'build',
+      ),
+    );
+  }
+
+  /// Pulls service images (`docker compose pull`).
+  Future<ComposeRunResult> pullServices(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const <String>[],
+    bool ignorePullFailures = false,
+    String? policy,
+    Duration? timeout,
+  }) {
+    for (final service in services) {
+      _validateService(service);
+    }
+    if (policy != null && policy != 'missing' && policy != 'always') {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        'Invalid compose pull policy "$policy".',
+        hint: 'Allowed values: missing, always.',
+      );
+    }
+    final command = <String>[
+      'pull',
+      if (ignorePullFailures) '--ignore-pull-failures',
+      if (policy != null) ...['--policy', policy],
+      ...services,
+    ];
+    final effectiveTimeout = timeout ?? const Duration(minutes: 20);
+    if (path == null) {
+      return _run(
+        [...input.arguments, ...command],
+        'pull',
+        timeout: effectiveTimeout,
+      );
+    }
+    return _withManagedProject(
+      input,
+      path,
+      (scope) async => _runResult(
+        await _bridge.composeRun([
+          ...scope.arguments,
+          ...command,
+        ], timeout: effectiveTimeout),
+        'pull',
+      ),
+    );
+  }
+
+  /// Restarts Compose services (`docker compose restart`).
+  Future<ComposeRunResult> restartServices(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const <String>[],
+    int? timeoutSeconds,
+    bool noDeps = false,
+  }) {
+    for (final service in services) {
+      _validateService(service);
+    }
+    if (timeoutSeconds != null &&
+        (timeoutSeconds < 0 || timeoutSeconds > 3600)) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Compose restart timeoutSeconds must be between 0 and 3600.',
+      );
+    }
+    final command = <String>[
+      'restart',
+      if (timeoutSeconds != null) ...['--timeout', '$timeoutSeconds'],
+      if (noDeps) '--no-deps',
+      ...services,
+    ];
+    if (path == null) {
+      return _run([...input.arguments, ...command], 'restart');
+    }
+    return _withManagedProject(
+      input,
+      path,
+      (scope) async => _runResult(
+        await _bridge.composeRun([...scope.arguments, ...command]),
+        'restart',
+      ),
+    );
+  }
+
+  /// Lists Compose service containers via `docker compose ps --format json`.
+  Future<List<ComposeServiceStatus>> psServices(
+    ComposeProjectInput input, {
+    String? path,
+    List<String> services = const <String>[],
+    bool all = true,
+  }) async {
+    for (final service in services) {
+      _validateService(service);
+    }
+    final command = <String>[
+      'ps',
+      if (all) '--all',
+      '--no-trunc',
+      '--format',
+      'json',
+      ...services,
+    ];
+    final BridgeCommandResult result;
+    if (path == null) {
+      await _requirePlugin();
+      result = await _bridge.composeRun([
+        ...input.arguments,
+        ...command,
+      ], timeout: const Duration(seconds: 30));
+    } else {
+      result = await _withManagedProject(
+        input,
+        path,
+        (scope) => _bridge.composeRun([
+          ...scope.arguments,
+          ...command,
+        ], timeout: const Duration(seconds: 30)),
+      );
+    }
+    if (!result.ok) {
+      throw GcmException(
+        result.timedOut ? GcmErrorCode.timeout : GcmErrorCode.internal,
+        'compose ps failed (exit ${result.exitCode}).',
+        hint: _truncate(_combine(result)).value,
+        source: 'cli',
+      );
+    }
+    final List<Map<String, Object?>> rows;
+    try {
+      rows = decodeJsonLinesOrArray(result.stdout, command: 'compose ps');
+    } on FormatException catch (error) {
+      throw GcmException(
+        GcmErrorCode.internal,
+        'compose ps returned malformed JSON.',
+        source: 'cli',
+        cause: error,
+      );
+    }
+    return rows.map(_parsePsRow).toList(growable: false);
+  }
+
+  static ComposeServiceStatus _parsePsRow(Map<String, Object?> row) {
+    final health = row['Health'] as String?;
+    final portsText = row['Ports'] as String?;
+    final publishersRaw = row['Publishers'];
+    final publishers = <PublishedPort>[];
+    if (publishersRaw is List) {
+      for (final entry in publishersRaw) {
+        if (entry is! Map) continue;
+        publishers.add(
+          PublishedPort(
+            hostAddress: entry['URL'] as String? ?? '',
+            hostPort: (entry['PublishedPort'] as num?)?.toInt() ?? 0,
+            containerPort: (entry['TargetPort'] as num?)?.toInt() ?? 0,
+            proto: entry['Protocol'] as String? ?? 'tcp',
+          ),
+        );
+      }
+    }
+    return ComposeServiceStatus(
+      id: row['ID'] as String? ?? row['Id'] as String? ?? '',
+      name: row['Name'] as String? ?? '',
+      service: row['Service'] as String? ?? '',
+      project: row['Project'] as String? ?? '',
+      image: row['Image'] as String? ?? '',
+      state: row['State'] as String? ?? '',
+      status: row['Status'] as String? ?? '',
+      health: health == null || health.isEmpty ? null : health,
+      exitCode: (row['ExitCode'] as num?)?.toInt(),
+      publishers: List<PublishedPort>.unmodifiable(publishers),
+      portsText: portsText == null || portsText.isEmpty ? null : portsText,
+    );
+  }
+
   Future<BridgeExecResult> _captureService(
     ComposeProjectInput input,
     String path,
@@ -1260,12 +1570,17 @@ class ComposeService {
           verified = false;
           break;
         }
-        for (final value in networks.values) {
+        for (final netEntry in networks.entries) {
+          final value = netEntry.value;
           if (value is! Map || value['NetworkID'] is! String) {
             verified = false;
             break;
           }
-          if (value['NetworkID'] == entry.key) {
+          final networkId = value['NetworkID'] as String;
+          if (networkId == entry.key ||
+              (networkId.isEmpty &&
+                  container.state != ContainerState.running &&
+                  netEntry.key == row['Name'])) {
             observed.add(container.dockerId!);
             if (container.labels[projectLabel] != scope.project ||
                 !owned.contains(container.dockerId)) {
@@ -1274,10 +1589,7 @@ class ComposeService {
           }
         }
       }
-      if (verified &&
-          observed.isNotEmpty &&
-          observed.length == attached.length &&
-          observed.containsAll(attached.keys)) {
+      if (verified && observed.containsAll(attached.keys)) {
         ids.add(entry.key);
       }
     }
@@ -1452,12 +1764,63 @@ class ComposeService {
     return _run(arguments, 'down');
   }
 
+  /// Stops and removes resources for [input] (`docker compose down`).
+  ///
+  /// [removeVolumes] defaults strictly to `false`.
+  Future<ComposeRunResult> downProject(
+    ComposeProjectInput input, {
+    String? path,
+    bool removeOrphans = false,
+    bool removeVolumes = false,
+    String? removeImages,
+    int? timeoutSeconds,
+  }) {
+    if (removeImages != null &&
+        removeImages != 'all' &&
+        removeImages != 'local') {
+      throw GcmException(
+        GcmErrorCode.invalidArgument,
+        'Invalid removeImages value "$removeImages".',
+        hint: 'Allowed values: all, local.',
+      );
+    }
+    if (timeoutSeconds != null &&
+        (timeoutSeconds < 0 || timeoutSeconds > 3600)) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Compose down timeoutSeconds must be between 0 and 3600.',
+      );
+    }
+    final command = <String>[
+      'down',
+      if (removeOrphans) '--remove-orphans',
+      if (removeVolumes) '--volumes',
+      if (removeImages != null) ...['--rmi', removeImages],
+      if (timeoutSeconds != null) ...['--timeout', '$timeoutSeconds'],
+    ];
+    if (path == null) {
+      return _run([...input.arguments, ...command], 'down');
+    }
+    return _withManagedProject(
+      input,
+      path,
+      (scope) async => _runResult(
+        await _bridge.composeRun([...scope.arguments, ...command]),
+        'down',
+      ),
+    );
+  }
+
   Future<ComposeRunResult> _run(
     List<String> arguments,
-    String operation,
-  ) async {
+    String operation, {
+    Duration? timeout,
+  }) async {
     await _requirePlugin();
-    return _runResult(await _bridge.composeRun(arguments), operation);
+    return _runResult(
+      await _bridge.composeRun(arguments, timeout: timeout),
+      operation,
+    );
   }
 
   ComposeRunResult _runResult(
@@ -1474,6 +1837,8 @@ class ComposeService {
         source: 'cli',
       );
     }
+    _staticSnapshotCache = null;
+    onChanged?.call();
     final truncated = _truncate(output);
     return ComposeRunResult(
       exitCode: result.exitCode,

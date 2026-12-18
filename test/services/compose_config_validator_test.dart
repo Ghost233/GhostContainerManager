@@ -126,4 +126,19 @@ void main() {
     );
     expect(bridge.calls, isEmpty);
   });
+
+  test('allows local env_file and nested provider/env_file keys', () async {
+    await input.writeAsString(
+      'services:\n'
+      '  sample:\n'
+      '    image: alpine\n'
+      '    env_file: .env\n'
+      '    environment:\n'
+      '      provider: local\n'
+      '    labels:\n'
+      '      env_file: metadata\n',
+    );
+    expect(await validator.validate(input.path), {'valid': true});
+    expect(bridge.calls, hasLength(1));
+  });
 }

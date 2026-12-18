@@ -78,14 +78,31 @@ extension ProjectImageHistory on ProjectCleanup {
     return rows;
   }
 
+  static bool _hasBuildPredecessor(
+    String? startId,
+    String targetId,
+    List<_Resource> records,
+  ) {
+    final byId = {for (final row in records) row.id: row};
+    final visited = <String>{};
+    var cursor = startId;
+    while (cursor != null && visited.add(cursor)) {
+      if (cursor == targetId) return true;
+      cursor = byId[cursor]?.data['buildPredecessor'] as String?;
+    }
+    return false;
+  }
+
   Future<Map<String, Object?>> reclaimImageHistory(
     DirectoryRegistry registry,
     DirectoryCleanupPolicy policy,
     String project,
     ImageHistoryReplacement replacement,
     ReadImageHistoryReplacement readReplacement,
-    Future<KubernetesImageReferences> Function() readKubernetesImages,
-  ) => _images.serializeImageRetention(() async {
+    Future<KubernetesImageReferences> Function() readKubernetesImages, {
+    bool requireKubernetes = true,
+  }) => _images.serializeImageRetention(() async {
+    String? kubernetesNote;
     Map<String, Object?> outcome(
       String reason, {
       String result = 'retained',
@@ -99,6 +116,7 @@ extension ProjectImageHistory on ProjectCleanup {
       'reason': reason,
       'result': result,
       'references': references,
+      'note': ?kubernetesNote,
     };
     _Resource? knownPrevious;
     try {
@@ -134,7 +152,12 @@ extension ProjectImageHistory on ProjectCleanup {
         return outcome('buildOwnershipUnverified', previous: previous);
       }
       final sameTag = previous.reference == current.reference;
-      if (sameTag && current.data['buildPredecessor'] != previous.id) {
+      if (sameTag &&
+          !_hasBuildPredecessor(
+            current.data['buildPredecessor'] as String?,
+            previous.id,
+            records,
+          )) {
         return outcome('buildPredecessorUnverified', previous: previous);
       }
       if (!policy.imageHistoryEnabled) {
@@ -205,12 +228,12 @@ extension ProjectImageHistory on ProjectCleanup {
           );
         }
       }
-      final aliases = {
+      final tags = {
         for (final image in old)
           if (image.reference != previous.identity) image.reference,
-        for (final image in old) ...image.repoDigests,
       };
-      final oldTag = aliases.contains(previous.reference);
+      final aliases = {...tags, for (final image in old) ...image.repoDigests};
+      final oldTag = tags.contains(previous.reference);
       if (sameTag && oldTag ||
           !sameTag &&
               images.any(
@@ -220,11 +243,13 @@ extension ProjectImageHistory on ProjectCleanup {
               )) {
         return outcome('identityChanged', previous: previous);
       }
-      if (!oldTag && aliases.isNotEmpty) {
+      final conflictingTags =
+          tags.where((tag) => tag != previous.reference).toList()..sort();
+      if (!oldTag && conflictingTags.isNotEmpty) {
         return outcome(
           'imageAlias',
           previous: previous,
-          references: aliases.toList()..sort(),
+          references: conflictingTags,
         );
       }
       final transition = (
@@ -246,12 +271,32 @@ extension ProjectImageHistory on ProjectCleanup {
           references: staticReferences,
         );
       }
-      final kube = await readKubernetesImages();
-      final protection = kube.protectionFor(
-        previous.identity,
-        knownReferences: {previous.reference, ...aliases},
-        verifiedLocalDigests: digests,
-      );
+      Future<({List<String> reasons, List<String> references})> checkKubernetes(
+        Set<String> knownRefs,
+        Set<String> localDigests,
+      ) async {
+        try {
+          final kube = await readKubernetesImages();
+          return kube.protectionFor(
+            previous.identity,
+            knownReferences: knownRefs,
+            verifiedLocalDigests: localDigests,
+          );
+        } on GcmException catch (error) {
+          if (!requireKubernetes &&
+              (error.code == GcmErrorCode.runtimeUnavailable ||
+                  error.code == GcmErrorCode.notFound)) {
+            kubernetesNote = 'kubernetesUnavailableSkipped';
+            return (reasons: const <String>[], references: const <String>[]);
+          }
+          rethrow;
+        }
+      }
+
+      final protection = await checkKubernetes({
+        previous.reference,
+        ...aliases,
+      }, digests);
       if (protection.reasons.isNotEmpty) {
         return outcome(
           protection.reasons.first,
@@ -278,24 +323,23 @@ extension ProjectImageHistory on ProjectCleanup {
               '提交前检测到新的静态引用。',
             );
           }
-          final currentKubernetes = await readKubernetesImages();
-          final currentProtection = currentKubernetes.protectionFor(
-            previous.identity,
-            knownReferences: {previous.reference, ...aliases},
-            verifiedLocalDigests: digests,
-          );
-          if (currentProtection.reasons.isNotEmpty) {
-            throw ImageDeletionBlocked(
-              currentProtection.reasons.first,
-              '提交前检测到 Kubernetes 镜像保护。',
-            );
-          }
           final latest = await _images.inspect(current.reference);
           if (_images.requireImageId(latest) != current.identity ||
               latest.labels[_projectLabel] != project) {
             throw const ImageDeletionBlocked('identityChanged', '替代镜像发生变化。');
           }
           final now = await _images.listImages();
+          final currentDigests = <String>{};
+          for (final image in now) {
+            final id = image.digest;
+            if (id != null && isFullImageId(id)) {
+              currentDigests.add(id);
+            }
+            for (final reference in image.repoDigests) {
+              final digest = reference.split('@').last;
+              if (isFullImageId(digest)) currentDigests.add(digest);
+            }
+          }
           final currentAliases = {
             for (final image in now.where(
               (row) => row.digest == previous.identity,
@@ -307,6 +351,16 @@ extension ProjectImageHistory on ProjectCleanup {
           if (currentAliases.length != aliases.length ||
               !currentAliases.containsAll(aliases)) {
             throw const ImageDeletionBlocked('identityChanged', '旧镜像的引用发生变化。');
+          }
+          final currentProtection = await checkKubernetes({
+            previous.reference,
+            ...currentAliases,
+          }, currentDigests);
+          if (currentProtection.reasons.isNotEmpty) {
+            throw ImageDeletionBlocked(
+              currentProtection.reasons.first,
+              '提交前检测到 Kubernetes 镜像保护。',
+            );
           }
         },
         authorizeSubmission: (submit) =>

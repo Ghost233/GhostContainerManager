@@ -29,6 +29,7 @@ import '../../services/registry_service.dart';
 import '../../services/system_service.dart';
 import '../catalog_revision.dart';
 import '../tool_catalog.dart';
+import '../tool_example.dart';
 import '../tool_registrar.dart';
 import '../tool_registry.dart';
 import 'compose_tools.dart';
@@ -56,12 +57,29 @@ ToolCallbackRegistry buildBusinessToolRegistry({
   KubernetesService? kubernetesService,
 }) {
   final registry = ToolCallbackRegistry();
-  registerSystemTools(registry, systemService);
+  registerSystemTools(
+    registry,
+    systemService,
+    containerService: containerService,
+    composeService: composeService,
+  );
   registerContainerTools(registry, containerService);
   final image = imageService;
   if (image != null) registerImageTools(registry, image);
   final mount = mountService;
-  if (mount != null) registerMountTools(registry, mount);
+  if (mount != null) {
+    final project = projectService;
+    registerMountTools(
+      registry,
+      mount,
+      readProtection: project == null
+          ? null
+          : (kind) => project.readResourceProtection(
+              kind,
+              kubernetes: kubernetesService,
+            ),
+    );
+  }
   final network = networkService;
   if (network != null) registerNetworkTools(registry, network);
   final compose = composeService;
@@ -78,17 +96,10 @@ ToolCallbackRegistry buildBusinessToolRegistry({
   return registry;
 }
 
-const _readOnly = ToolAnnotations(
-  readOnlyHint: true,
-  destructiveHint: false,
-  idempotentHint: true,
-  openWorldHint: false,
-);
-
 /// gcm_help tool 模式的定义查找面（kToolCatalog 的按名索引视图）。
 final GcmToolRegistry _helpToolRegistry = GcmToolRegistry();
 
-/// Registers the two slim entry tools on [server].
+/// Registers the slim entry tools (`gcm_help`, `gcm_query`, `gcm_call`) on [server].
 void registerCatalogTools(
   McpServer server,
   ToolCallbackRegistry businessTools,
@@ -97,60 +108,79 @@ void registerCatalogTools(
     'gcm_help',
     title: 'List GCM Tools',
     description:
-        '列出本应用提供的全部容器管理工具（按域分组，含参数要点与风险注解）。'
-        '先用本工具找到目标工具名与参数，再通过 gcm_call 调用。'
-        '三种模式：不带参数返回总目录；domain 过滤单个域'
-        '（system/container/image/mount/network/compose/project/registry/kubernetes）；'
-        'tool 返回单个工具的完整定义（inputSchema/outputSchema/注解/meta）。'
-        'domain 与 tool 互斥，不能同时传入。'
+        '列出本应用提供的全部容器管理工具（按域分组，含必填参数与风险注解）。'
+        '先用本工具找到目标工具名与参数，再通过 gcm_query（只读工具）或 gcm_call 调用。'
+        '支持模式：不带参数返回总目录；domain 过滤单个域；query 按关键字搜索工具；'
+        'tool 返回单个工具完整定义；tools 批量返回最多 10 个工具完整定义。'
         '响应带 catalogRevision（注册表内容哈希，目录不变则不变）。',
     inputSchema: JsonObject(
       properties: <String, JsonSchema>{
         'domain': const JsonString(
           description:
-              '只返回该域的工具（与 tool 互斥）；合法域：system/container/'
-              'image/mount/network/compose/project/registry/kubernetes。'
-              '不带 enum 约束——未知域由 handler 返回中文结构化错误'
-              '（issue #35），不走协议层英文 -32602。',
+              '只返回该域的工具（与 tool/tools 互斥）；合法域：system/container/'
+              'image/mount/network/compose/project/registry/kubernetes。',
         ),
         'tool': const JsonString(
           description:
-              '只返回该工具的完整定义（inputSchema/outputSchema/注解/meta）；'
-              '与 domain 互斥',
+              '只返回该工具的完整定义（inputSchema/outputSchema/注解/meta/example）；'
+              '与 domain/tools/query 互斥',
+        ),
+        'tools': const JsonArray(
+          description: '批量返回最多 10 个工具的完整定义；与 domain/tool/query 互斥',
+          items: JsonString(minLength: 1),
+          minItems: 1,
+          maxItems: 10,
+        ),
+        'query': const JsonString(
+          description:
+              '按子串过滤工具（匹配 name/title/domain/description，不区分大小写）；'
+              '可与 domain 组合，与 tool/tools 互斥',
         ),
       },
       additionalProperties: false,
     ),
-    annotations: _readOnly,
+    annotations: const ToolAnnotations(
+      title: 'List GCM Tools',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    ),
     callback: (args, extra) async {
       final domain = args['domain'] as String?;
       final tool = args['tool'] as String?;
-      // issue #30：三种模式的响应都带 catalogRevision（注册表内容规范化
-      // 哈希），客户端可据此判断已发现的目录是否过期。
+      final rawTools = args['tools'] as List?;
+      final toolsList = rawTools?.cast<String>();
+      final query = args['query'] as String?;
       final revision = catalogRevision();
-      // domain 与 tool 互斥：同传是调用方歧义，明确拒绝而非默默选一个。
-      if (domain != null && tool != null) {
+
+      if (tool != null &&
+          (domain != null || toolsList != null || query != null)) {
         return _catalogError(
           GcmErrorCode.invalidArgument,
-          'gcm_help 的 domain 与 tool 参数互斥，不能同时传入。',
-          hint:
-              '二选一：domain 过滤单个域、tool 查看单个工具完整定义；'
-              '都不传则返回总目录。',
+          'gcm_help 的 tool 参数与 domain/tools/query 互斥，不能同时传入。',
+          hint: '查看单个工具请只传 tool；按域或关键字过滤请传 domain/query；批量查看请只传 tools。',
         );
       }
-      // issue #35（总审查 P2 修复）：未知 domain 不能再靠 schema enum 走
-      // SDK 英文 -32602——handler 级给出中文结构化错误与合法域清单。
-      const knownDomains = [
-        'system',
-        'container',
-        'image',
-        'mount',
-        'network',
-        'compose',
-        'project',
-        'registry',
-        'kubernetes',
-      ];
+      if (toolsList != null && (domain != null || query != null)) {
+        return _catalogError(
+          GcmErrorCode.invalidArgument,
+          'gcm_help 的 tools 参数与 domain/tool/query 互斥，不能同时传入。',
+          hint: '批量查看最多 10 个工具请只传 tools 数组。',
+        );
+      }
+      if (toolsList != null && (toolsList.isEmpty || toolsList.length > 10)) {
+        return _catalogError(
+          GcmErrorCode.invalidArgument,
+          'gcm_help 的 tools 参数必须包含 1 到 10 个工具名。',
+          hint: '请传入 1 至 10 个工具名，或使用 domain/query 过滤目录。',
+        );
+      }
+
+      final knownDomains = kToolCatalog
+          .map((e) => e.domain)
+          .toSet()
+          .toList(growable: false);
       if (domain != null && !knownDomains.contains(domain)) {
         return _catalogError(
           GcmErrorCode.invalidArgument,
@@ -158,20 +188,18 @@ void registerCatalogTools(
           hint: '合法域：${knownDomains.join(', ')}。也可调用 gcm_help（不带参数）查看总目录。',
         );
       }
-      // tool 模式：返回单个工具的完整定义。定义取自主注册表的按名索引
-      // 视图（GcmToolRegistry → kToolCatalog，元数据单一事实来源）——
-      // 帮助是定义性文档，与当前进程是否接线该域无关；default/domain
-      // 目录仍只列已接线工具。
+
       if (tool != null) {
         final definition = tool.isEmpty ? null : _helpToolRegistry.lookup(tool);
         if (definition == null) {
           return _catalogError(
             GcmErrorCode.notFound,
             '未知工具：$tool',
-            hint:
-                '已登记工具（共 ${kToolCatalog.length} 个）：'
-                '${kToolCatalog.map((e) => e.name).join(', ')}。'
-                '也可调用 gcm_help（不带参数）查看按域分组的总目录。',
+            hint: _unknownToolHint(
+              tool,
+              kToolCatalog.map((e) => e.name),
+              includeAll: true,
+            ),
           );
         }
         final detail = <String, Object?>{
@@ -179,25 +207,58 @@ void registerCatalogTools(
           'catalogRevision': revision,
           'tool': definition.toJson(),
         };
+        final entryPoint = definition.annotations.readOnlyHint
+            ? 'gcm_query'
+            : 'gcm_call';
+        final summary =
+            '${definition.name}（${definition.domain} 域）：${definition.title}。'
+            '调用方式：$entryPoint({tool: "${definition.name}", arguments: {...}})。';
         return CallToolResult(
-          content: [
-            TextContent(
-              text:
-                  '${definition.name}（${definition.domain} 域）：${definition.title}。'
-                  '完整 inputSchema/outputSchema/注解见 structuredContent。'
-                  '调用方式：gcm_call({tool: "${definition.name}", arguments: {...}})。',
-            ),
-          ],
+          content: [TextContent(text: '$summary\n${jsonEncode(detail)}')],
           structuredContent: detail,
         );
       }
-      // 目录成员来自 ToolCallbackRegistry 的注册快照（只含实际接线的
-      // 工具）；渲染数据仍取自主注册表条目，元数据单一事实来源不变。
+
+      if (toolsList != null) {
+        final definitions = <Map<String, Object?>>[];
+        for (final name in toolsList) {
+          final definition = name.isEmpty
+              ? null
+              : _helpToolRegistry.lookup(name);
+          if (definition == null) {
+            return _catalogError(
+              GcmErrorCode.notFound,
+              '未知工具：$name',
+              hint: _unknownToolHint(
+                name,
+                kToolCatalog.map((e) => e.name),
+                includeAll: true,
+              ),
+            );
+          }
+          definitions.add(definition.toJson());
+        }
+        final detail = <String, Object?>{
+          'mode': 'tools',
+          'catalogRevision': revision,
+          'tools': definitions,
+        };
+        final summary =
+            '已返回 ${definitions.length} 个工具的完整定义：${toolsList.join(', ')}。';
+        return CallToolResult(
+          content: [TextContent(text: '$summary\n${jsonEncode(detail)}')],
+          structuredContent: detail,
+        );
+      }
+
+      final normalizedQuery = query?.trim().toLowerCase();
+      final hasQuery = normalizedQuery != null && normalizedQuery.isNotEmpty;
       final grouped = <String, List<ToolCatalogEntry>>{};
       for (final name in businessTools.tools.keys) {
         final entry = catalogEntryByName(name);
-        // registerCatalogTool 对未知名直接抛错，这里不可能为空。
         if (entry == null) continue;
+        if (domain != null && entry.domain != domain) continue;
+        if (hasQuery && !_matchesQuery(entry, normalizedQuery)) continue;
         grouped
             .putIfAbsent(entry.domain, () => <ToolCatalogEntry>[])
             .add(entry);
@@ -205,7 +266,6 @@ void registerCatalogTools(
       final domains = <String, Object?>{};
       var total = 0;
       for (final entry in grouped.entries) {
-        if (domain != null && entry.key != domain) continue;
         domains[entry.key] = entry.value
             .map((t) => t.toJson())
             .toList(growable: false);
@@ -213,29 +273,52 @@ void registerCatalogTools(
       }
       final result = <String, Object?>{
         'catalogRevision': revision,
+        'query': ?query,
         'usage':
-            '调用方式：gcm_call({tool: "<工具名>", arguments: {...}})。'
+            '只读工具可用 gcm_query({tool: "<工具名>", arguments: {...}}) 调用；'
+            '写/变更工具请用 gcm_call({tool: "<工具名>", arguments: {...}})。'
             'destructiveHint=true 的工具请先与用户确认。',
         'totalTools': total,
         'domains': domains,
       };
-      // issue #31：structuredContent 保留完整目录，文本通道降级为一行摘要，
-      // 不再内嵌整份 JSON。
       final domainCounts = domains.entries
           .map((e) => '${e.key}(${(e.value as List).length})')
           .join('、');
       final summary = domains.isEmpty
           ? '共 0 个工具'
           : '共 $total 个工具（${domains.length} 个域）：$domainCounts';
+      final text =
+          'GCM 工具目录：$summary。调用方式：gcm_query / gcm_call({tool, arguments})。';
       return CallToolResult(
-        content: [
-          TextContent(
-            text: 'GCM 工具目录：$summary。调用方式：gcm_call({tool, arguments})。',
-          ),
-        ],
+        content: [TextContent(text: '$text\n${jsonEncode(result)}')],
         structuredContent: result,
       );
     },
+  );
+
+  server.registerTool(
+    'gcm_query',
+    title: 'Query GCM Read-Only Tool',
+    description:
+        '按名调用一个只读业务工具（readOnlyHint=true；工具名与参数见 gcm_help 输出）。'
+        '若目标工具非只读，服务端将拒绝并提示改用 gcm_call。',
+    inputSchema: JsonObject(
+      properties: <String, JsonSchema>{
+        'tool': const JsonString(description: '只读业务工具名，见 gcm_help'),
+        'arguments': const JsonObject(description: '该工具的参数对象'),
+      },
+      required: ['tool'],
+      additionalProperties: false,
+    ),
+    annotations: const ToolAnnotations(
+      title: 'Query GCM Read-Only Tool',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    ),
+    callback: (args, extra) =>
+        _dispatchToolCall(businessTools, args, extra, readOnlyOnly: true),
   );
 
   server.registerTool(
@@ -261,66 +344,150 @@ void registerCatalogTools(
       idempotentHint: false,
       openWorldHint: true,
     ),
-    callback: (args, extra) async {
-      final tool = args['tool'] as String?;
-      if (tool == null || tool.isEmpty) {
-        return _catalogError(
-          GcmErrorCode.invalidArgument,
-          'gcm_call requires a non-empty "tool" argument.',
-          hint: '先调用 gcm_help 查看可用工具名。',
-        );
-      }
-      final definition = businessTools.tools[tool];
-      if (definition == null) {
-        return _catalogError(
-          GcmErrorCode.notFound,
-          '未知工具：$tool',
-          hint: '先调用 gcm_help 查看可用工具名。',
-        );
-      }
-      final rawArgs = args['arguments'];
-      final toolArgs = switch (rawArgs) {
-        null => <String, dynamic>{},
-        Map() => Map<String, dynamic>.from(rawArgs),
-        _ => null,
-      };
-      if (toolArgs == null) {
-        return _catalogError(
-          GcmErrorCode.invalidArgument,
-          'gcm_call 的 arguments 必须是对象。',
-        );
-      }
-      // ADR-0002 分发前校验：用注册快照里的 inputSchema（即注册表条目
-      // 声明的 schema）+ mcp_dart 内建校验器（JsonSchemaValidation，
-      // draft 2020-12）校验业务参数；失败时 handler 不得执行。业务特有
-      // 限制（非空命令、绝对路径、project/path 选择规则）仍由 handler
-      // 内紧邻的业务校验负责。
-      final inputSchema = definition.inputSchema;
-      if (inputSchema != null) {
-        try {
-          inputSchema.validate(toolArgs);
-        } on JsonSchemaValidationException catch (error) {
-          final where = error.path.isEmpty
-              ? ''
-              : '（字段 ${error.path.join('/')}）';
-          return _catalogError(
-            GcmErrorCode.invalidArgument,
-            '工具 $tool 的参数未通过 schema 校验$where：${error.message}',
-            hint: '先调用 gcm_help 查看 $tool 的参数定义后修正调用。',
-          );
-        }
-      }
-      // extra 原样透传（issue #32 长任务核对）：长任务工具会消费
-      // RequestHandlerExtra——image_pull / project_build / project_test /
-      // project_publish / project_restore / registry_start 读
-      // extra.signal（取消）与 extra.sendProgress（依赖
-      // extra.meta['progressToken']）。原样透传保证 gcm_call 请求上的
-      // cancelled 通知与 _meta.progressToken 直接作用于业务工具。核对
-      // 结论与已知限制见 test/mcp/long_task_semantics_test.dart 的文件
-      // 头注释。
-      return definition.callback(toolArgs, extra);
-    },
+    callback: (args, extra) =>
+        _dispatchToolCall(businessTools, args, extra, readOnlyOnly: false),
   );
+}
+
+bool _matchesQuery(ToolCatalogEntry entry, String lowerQuery) {
+  return entry.name.toLowerCase().contains(lowerQuery) ||
+      entry.title.toLowerCase().contains(lowerQuery) ||
+      entry.domain.toLowerCase().contains(lowerQuery) ||
+      entry.description.toLowerCase().contains(lowerQuery);
+}
+
+Future<CallToolResult> _dispatchToolCall(
+  ToolCallbackRegistry businessTools,
+  Map<String, dynamic> args,
+  RequestHandlerExtra extra, {
+  required bool readOnlyOnly,
+}) async {
+  final entryName = readOnlyOnly ? 'gcm_query' : 'gcm_call';
+  final tool = args['tool'] as String?;
+  if (tool == null || tool.isEmpty) {
+    return _catalogError(
+      GcmErrorCode.invalidArgument,
+      '$entryName requires a non-empty "tool" argument.',
+      hint: '先调用 gcm_help 查看可用工具名。',
+    );
+  }
+  final definition = businessTools.tools[tool];
+  if (definition == null) {
+    return _catalogError(
+      GcmErrorCode.notFound,
+      '未知工具：$tool',
+      hint: _unknownToolHint(tool, businessTools.tools.keys),
+    );
+  }
+  if (readOnlyOnly && definition.annotations?.readOnlyHint != true) {
+    return _catalogError(
+      GcmErrorCode.invalidArgument,
+      '工具 $tool 不是只读工具（readOnlyHint != true），不能通过 gcm_query 调用。',
+      hint: '请改用 gcm_call({tool: "$tool", arguments: ...}) 调用非只读工具。',
+    );
+  }
+  final rawArgs = args['arguments'];
+  final toolArgs = switch (rawArgs) {
+    null => <String, dynamic>{},
+    Map() => Map<String, dynamic>.from(rawArgs),
+    _ => null,
+  };
+  if (toolArgs == null) {
+    return _catalogError(
+      GcmErrorCode.invalidArgument,
+      '$entryName 的 arguments 必须是对象。',
+    );
+  }
+  final inputSchema = definition.inputSchema;
+  if (inputSchema != null) {
+    try {
+      inputSchema.validate(toolArgs);
+    } on JsonSchemaValidationException catch (error) {
+      final where = error.path.isEmpty ? '' : '（字段 ${error.path.join('/')}）';
+      final reason =
+          error.message == 'Boolean schema is false' && error.path.isNotEmpty
+          ? '未知字段 ${error.path.join('/')}'
+          : error.message;
+      return _catalogError(
+        GcmErrorCode.invalidArgument,
+        '工具 $tool 的参数未通过 schema 校验$where：$reason',
+        hint: _validationHint(tool, inputSchema),
+      );
+    }
+  }
+  return definition.callback(toolArgs, extra);
+}
+
+String _validationHint(String tool, JsonObject inputSchema) {
+  final required = inputSchema.required ?? const <String>[];
+  final allowed =
+      inputSchema.properties?.keys.toList(growable: false) ?? const <String>[];
+  final example = exampleForSchema(inputSchema);
+  return 'required: ${jsonEncode(required)}; '
+      'allowed: ${jsonEncode(allowed)}; '
+      'example: ${jsonEncode(example)}。'
+      '也可调用 gcm_help({tool: "$tool"}) 查看完整 schema。';
+}
+
+String _unknownToolHint(
+  String query,
+  Iterable<String> availableTools, {
+  bool includeAll = false,
+}) {
+  final suggestions = _suggestToolNames(query, availableTools);
+  final parts = <String>[];
+  if (suggestions.isNotEmpty) {
+    parts.add('相近工具：${suggestions.join(', ')}。');
+  }
+  if (includeAll) {
+    final all = availableTools.toList(growable: false);
+    parts.add('已登记工具（共 ${all.length} 个）：${all.join(', ')}。');
+  }
+  parts.add('也可调用 gcm_help（不带参数或传 query）查看可用工具。');
+  return parts.join('');
+}
+
+List<String> _suggestToolNames(String query, Iterable<String> candidates) {
+  final trimmed = query.trim().toLowerCase();
+  if (trimmed.isEmpty) return const <String>[];
+  final scored = <({String name, int score})>[];
+  for (final name in candidates) {
+    final lower = name.toLowerCase();
+    final distance = _levenshtein(trimmed, lower);
+    final containsBonus = lower.contains(trimmed) || trimmed.contains(lower)
+        ? -4
+        : 0;
+    scored.add((name: name, score: distance + containsBonus));
+  }
+  scored.sort((a, b) {
+    final cmp = a.score.compareTo(b.score);
+    return cmp != 0 ? cmp : a.name.compareTo(b.name);
+  });
+  return scored.take(3).map((e) => e.name).toList(growable: false);
+}
+
+int _levenshtein(String a, String b) {
+  if (a == b) return 0;
+  if (a.isEmpty) return b.length;
+  if (b.isEmpty) return a.length;
+  var prev = List<int>.generate(b.length + 1, (i) => i);
+  var curr = List<int>.filled(b.length + 1, 0);
+  for (var i = 0; i < a.length; i++) {
+    curr[0] = i + 1;
+    for (var j = 0; j < b.length; j++) {
+      final cost = a.codeUnitAt(i) == b.codeUnitAt(j) ? 0 : 1;
+      final del = prev[j + 1] + 1;
+      final ins = curr[j] + 1;
+      final sub = prev[j] + cost;
+      curr[j + 1] = del < ins
+          ? (del < sub ? del : sub)
+          : (ins < sub ? ins : sub);
+    }
+    final tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[b.length];
 }
 
 CallToolResult _catalogError(

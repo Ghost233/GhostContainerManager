@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -197,7 +198,9 @@ void main() {
           },
         );
         final format = args.indexOf('--format');
-        if (format >= 0) expect(args[format + 1], isNot(contains('Config')));
+        if (format >= 0) {
+          expect(args[format + 1], contains('Config.Labels'));
+        }
         return BridgeCommandResult(
           exitCode: 0,
           stdout: format >= 0
@@ -223,6 +226,7 @@ void main() {
       'repoDigests': [repoDigest],
       'sizeBytes': 8193,
       'createdAt': created,
+      'labels': const <String, String>{},
     });
     expect(rows.last, {
       'reference': ids.last,
@@ -230,6 +234,7 @@ void main() {
       'repoDigests': null,
       'sizeBytes': 8193,
       'createdAt': created,
+      'labels': const <String, String>{},
     });
   });
 
@@ -264,6 +269,7 @@ void main() {
         'repoDigests': null,
         'sizeBytes': null,
         'createdAt': null,
+        'labels': const <String, String>{},
       },
     ]);
   });
@@ -481,46 +487,43 @@ void main() {
     expect(result.stdoutTruncated, isTrue);
     expect(result.exitCode, 0);
   });
-  test(
-    'reads bounded, timestamped logs with Docker cursor arguments',
-    () async {
-      const timestamp = '2026-12-02T13:00:00.123456789Z';
-      final prefix = '$timestamp ${'a' * (65534 - timestamp.length)}';
-      final commands = <List<String>>[];
-      final bridge = DockerContainerBridge(
-        processStarter: (args) {
-          commands.add(args);
-          return Process.start('/bin/sh', [
-            '-c',
-            r'printf "%s" "$1"; printf "%s" "$2" >&2',
-            'fixture',
-            '$prefix界',
-            '$timestamp stderr\n',
-          ]);
-        },
-      );
-      final result = await bridge.containerReadLogs(
-        'fixture',
-        tail: 9,
-        since: timestamp,
-      );
-      expect(commands.single, [
-        'container',
-        'logs',
-        '--timestamps',
-        '--tail',
-        '9',
-        '--since',
-        timestamp,
-        'fixture',
-      ]);
-      expect(result.exitCode, 0);
-      expect(result.stdout, prefix);
-      expect(result.stdoutTruncated, isTrue);
-      expect(result.stderr, '$timestamp stderr\n');
-      expect(result.stderrTruncated, isFalse);
-    },
-  );
+  test('reads bounded, timestamped logs preserving tail with Docker cursor arguments', () async {
+    const timestamp = '2026-12-02T13:00:00.123456789Z';
+    final tailContent = '${'a' * (65536 - 3)}界'; // 65536 bytes
+    final commands = <List<String>>[];
+    final bridge = DockerContainerBridge(
+      processStarter: (args) {
+        commands.add(args);
+        return Process.start('/bin/sh', [
+          '-c',
+          r'printf "%s" "$1"; printf "%s" "$2" >&2',
+          'fixture',
+          'OLD_LOG_PREFIX_界$tailContent',
+          '$timestamp stderr\n',
+        ]);
+      },
+    );
+    final result = await bridge.containerReadLogs(
+      'fixture',
+      tail: 9,
+      since: timestamp,
+    );
+    expect(commands.single, [
+      'container',
+      'logs',
+      '--timestamps',
+      '--tail',
+      '9',
+      '--since',
+      timestamp,
+      'fixture',
+    ]);
+    expect(result.exitCode, 0);
+    expect(result.stdout, tailContent);
+    expect(result.stdoutTruncated, isTrue);
+    expect(result.stderr, '$timestamp stderr\n');
+    expect(result.stderrTruncated, isFalse);
+  });
 
   test('exec timeout remains failure and terminates its client', () async {
     final bridge = DockerContainerBridge(
@@ -624,6 +627,261 @@ void main() {
       );
       expect(snapshot.publishedPorts.single.hostPort, 8080);
       expect(snapshot.rawConfiguration['docker'], raw);
+    },
+  );
+
+  test('replay buffer does not overflow at exact 5000 lines', () async {
+    final bridge = DockerContainerBridge(
+      processStarter: (_) => Process.start('/bin/sh', [
+        '-c',
+        'i=0; while [ \$i -lt 5000 ]; do echo line; i=\$((i+1)); done',
+      ]),
+    );
+    final result = await bridge.cliRun(['ignored']);
+    expect(result.ok, isTrue);
+    expect(result.outputMayBeIncomplete, isFalse);
+  });
+
+  test('streamLogs forwards --tail by default and when overridden', () async {
+    final seen = <List<String>>[];
+    final bridge = DockerContainerBridge(
+      processStarter: (args) {
+        seen.add(args);
+        return Process.start('/usr/bin/true', []);
+      },
+    );
+    await bridge.streamLogs('web').toList();
+    await bridge.streamLogs('web', tail: 42).toList();
+    await bridge.streamLogs('web', tail: null).toList();
+    expect(seen, [
+      ['container', 'logs', '--follow', '--timestamps', '--tail', '500', 'web'],
+      ['container', 'logs', '--follow', '--timestamps', '--tail', '42', 'web'],
+      ['container', 'logs', '--follow', '--timestamps', 'web'],
+    ]);
+  });
+
+  test(
+    'containerCreate supports bind/volume/tmpfs and rejects CSV injection',
+    () async {
+      final seen = <List<String>>[];
+      final bridge = DockerContainerBridge(
+        runner: (args, _) async {
+          seen.add(args);
+          return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+        },
+      );
+      await bridge.containerCreate(
+        id: 'app',
+        image: 'app:v1',
+        ports: const ['127.0.0.1:8080:80/tcp', '[::1]:8443:443'],
+        mounts: const [
+          {'type': 'volume', 'source': 'data-vol', 'target': '/data'},
+          {'type': 'tmpfs', 'target': '/tmp/run', 'readonly': true},
+        ],
+      );
+      expect(
+        seen.single,
+        containsAllInOrder([
+          '--publish',
+          '127.0.0.1:8080:80/tcp',
+          '--publish',
+          '[::1]:8443:443',
+          '--mount',
+          'type=volume,source=data-vol,target=/data',
+          '--mount',
+          'type=tmpfs,target=/tmp/run,readonly',
+        ]),
+      );
+
+      expect(
+        () => bridge.containerCreate(
+          id: 'app',
+          image: 'app:v1',
+          mounts: const [
+            {'source': '/bad,readonly=false', 'target': '/data'},
+          ],
+        ),
+        throwsA(isA<BridgeCallException>()),
+      );
+      expect(
+        () => bridge.containerCreate(
+          id: 'app',
+          image: 'app:v1',
+          mounts: const [
+            {'source': '/bad\npath', 'target': '/data'},
+          ],
+        ),
+        throwsA(isA<BridgeCallException>()),
+      );
+    },
+  );
+
+  test(
+    'terminate during Process.start race kills process and awaits exit',
+    () async {
+      final gate = Completer<Process>();
+      final bridge = DockerContainerBridge(processStarter: (_) => gate.future);
+      final proc = bridge.cliStart(['ignored']);
+      final terminating = proc.terminate();
+      final started = await Process.start('/bin/sleep', ['10']);
+      gate.complete(started);
+      await terminating.timeout(const Duration(seconds: 3));
+      expect(await proc.exitCode, isNot(0));
+    },
+  );
+
+  test(
+    'Wave 2a bridge methods build exact non-shell Docker CLI argv',
+    () async {
+      final recorded = <({List<String> args, Duration? timeout})>[];
+      final bridge = DockerContainerBridge(
+        runner: (args, timeout) async {
+          recorded.add((args: args, timeout: timeout));
+          return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+        },
+      );
+
+      await bridge.containerPause('web');
+      await bridge.containerUnpause('web');
+      await bridge.containerRename('web', 'web2');
+      await bridge.containerCopyFrom(
+        'web',
+        containerPath: '/app/out.txt',
+        hostPath: '/tmp/out.txt',
+        archive: true,
+        followLink: true,
+      );
+      await bridge.containerCopyTo(
+        'web',
+        hostPath: '/tmp/in.txt',
+        containerPath: '/app/in.txt',
+      );
+      await bridge.containerPrune(filters: const ['label=env=test']);
+      await bridge.containerTop('web', psArgs: const ['aux']);
+      await bridge.containerDiff('web');
+
+      await bridge.imageBuild(
+        contextDir: '/tmp/ctx',
+        dockerfile: 'Dockerfile.prod',
+        tag: 'app:v2',
+        buildArgs: const {'GO_ENV': 'prod'},
+        target: 'final',
+        noCache: true,
+        platform: 'linux/arm64',
+      );
+      await bridge.imageTag(source: 'app:v2', target: 'app:latest');
+      await bridge.imagePush('app:v2');
+      await bridge.imageInspectRaw('app:v2');
+      await bridge.imageHistory('app:v2');
+      await bridge.imagePrune(all: true, filters: const ['until=24h']);
+
+      await bridge.volumeCreate(
+        name: 'data',
+        driver: 'local',
+        labels: const {'env': 'dev'},
+        opts: const {'type': 'tmpfs'},
+      );
+      await bridge.volumeInspect('data');
+      await bridge.volumeDelete('data', force: true);
+      await bridge.volumePrune(all: true);
+
+      await bridge.networkCreate(
+        name: 'net1',
+        driver: 'bridge',
+        subnet: '10.10.0.0/24',
+        gateway: '10.10.0.1',
+        internal: true,
+        labels: const {'tier': 'be'},
+      );
+      await bridge.networkDelete('net1');
+      await bridge.networkConnect('net1', 'web', aliases: const ['api']);
+      await bridge.networkDisconnect('net1', 'web', force: true);
+      await bridge.networkPrune(filters: const ['label=tmp=1']);
+
+      await bridge.composeVersion();
+      await bridge.systemDiskUsage(verbose: true);
+      await bridge.systemContextShow();
+      await bridge.systemContexts();
+      await bridge.systemPrune(all: true, volumes: true);
+      await bridge.builderPrune(all: true);
+
+      final argvs = recorded.map((entry) => entry.args).toList();
+      expect(argvs, [
+        ['container', 'pause', 'web'],
+        ['container', 'unpause', 'web'],
+        ['container', 'rename', 'web', 'web2'],
+        [
+          'cp',
+          '--archive',
+          '--follow-link',
+          'web:/app/out.txt',
+          '/tmp/out.txt',
+        ],
+        ['cp', '/tmp/in.txt', 'web:/app/in.txt'],
+        ['container', 'prune', '--force', '--filter', 'label=env=test'],
+        ['container', 'top', 'web', 'aux'],
+        ['container', 'diff', 'web'],
+        [
+          'build',
+          '--file',
+          'Dockerfile.prod',
+          '--tag',
+          'app:v2',
+          '--build-arg',
+          'GO_ENV=prod',
+          '--target',
+          'final',
+          '--no-cache',
+          '--platform',
+          'linux/arm64',
+          '/tmp/ctx',
+        ],
+        ['image', 'tag', 'app:v2', 'app:latest'],
+        ['image', 'push', 'app:v2'],
+        ['image', 'inspect', 'app:v2'],
+        ['image', 'history', '--no-trunc', '--format', '{{json .}}', 'app:v2'],
+        ['image', 'prune', '--force', '--all', '--filter', 'until=24h'],
+        [
+          'volume',
+          'create',
+          '--driver',
+          'local',
+          '--opt',
+          'type=tmpfs',
+          '--label',
+          'env=dev',
+          'data',
+        ],
+        ['volume', 'inspect', 'data'],
+        ['volume', 'rm', '--force', 'data'],
+        ['volume', 'prune', '--force', '--all'],
+        [
+          'network',
+          'create',
+          '--driver',
+          'bridge',
+          '--subnet',
+          '10.10.0.0/24',
+          '--gateway',
+          '10.10.0.1',
+          '--internal',
+          '--label',
+          'tier=be',
+          'net1',
+        ],
+        ['network', 'rm', 'net1'],
+        ['network', 'connect', '--alias', 'api', 'net1', 'web'],
+        ['network', 'disconnect', '--force', 'net1', 'web'],
+        ['network', 'prune', '--force', '--filter', 'label=tmp=1'],
+        ['compose', 'version', '--format', 'json'],
+        ['system', 'df', '--verbose', '--format', 'json'],
+        ['context', 'show'],
+        ['context', 'ls', '--format', 'json'],
+        ['system', 'prune', '--force', '--all', '--volumes'],
+        ['builder', 'prune', '--force', '--all'],
+      ]);
+      expect(recorded[3].timeout, const Duration(minutes: 5));
+      expect(recorded[8].timeout, const Duration(minutes: 20));
     },
   );
 }

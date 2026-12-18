@@ -269,16 +269,196 @@ void registerComposeTools(
     service,
     'compose_down',
     callback: (args, extra) => guardToolCall(() async {
-      final result = await composeService.down(
-        file: args['file'] as String?,
-        projectName: args['projectName'] as String?,
-        removeOrphans: args['removeOrphans'] == true,
+      final file = args['file'] as String?;
+      final projectName = args['projectName'] as String?;
+      final removeOrphans = args['removeOrphans'] == true;
+      final removeVolumes = args['removeVolumes'] == true;
+      final hasFile = file != null && file.isNotEmpty;
+      final ComposeRunResult result;
+      if (hasFile) {
+        result = await composeService.downProject(
+          ComposeProjectInput(
+            files: <String>[file],
+            projectName: projectName == null || projectName.isEmpty
+                ? null
+                : projectName,
+          ),
+          removeOrphans: removeOrphans,
+          removeVolumes: removeVolumes,
+        );
+      } else if (removeVolumes) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          'compose_down 启用 removeVolumes 时必须提供 file（Compose 文件绝对路径）。',
+        );
+      } else {
+        result = await composeService.down(
+          file: file,
+          projectName: projectName,
+          removeOrphans: removeOrphans,
+        );
+      }
+      return (
+        data: result.toWire(),
+        summary:
+            'compose down 完成（exit ${result.exitCode}'
+            '${removeVolumes ? '，已请求删除关联卷' : ''}）'
+            '${result.truncated ? '，输出已截断' : ''}。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'compose_detect',
+    callback: (args, extra) => guardToolCall(() async {
+      final status = await composeService.detect();
+      return (
+        data: <String, Object?>{
+          'installed': status.installed,
+          'detail': status.detail,
+        },
+        summary: status.installed
+            ? 'Docker Compose 插件可用。'
+            : 'Docker Compose 插件不可用。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'compose_build',
+    callback: (args, extra) => guardToolCall(() async {
+      final timeoutSeconds = args['timeoutSeconds'] as int?;
+      final buildArgs =
+          (args['buildArgs'] as Map?)?.map(
+            (key, value) => MapEntry(key as String, value as String),
+          ) ??
+          const <String, String>{};
+      final result = await composeService.buildServices(
+        composeProjectInputFromArgs(args),
+        path: args['path'] as String?,
+        services:
+            (args['services'] as List?)?.cast<String>() ?? const <String>[],
+        noCache: args['noCache'] == true,
+        pull: args['pull'] == true,
+        buildArgs: buildArgs,
+        timeout: timeoutSeconds == null
+            ? null
+            : Duration(seconds: timeoutSeconds),
       );
       return (
         data: result.toWire(),
         summary:
-            'compose down 完成（exit ${result.exitCode}）'
+            'compose build 完成（exit ${result.exitCode}）'
             '${result.truncated ? '，输出已截断' : ''}。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'compose_pull',
+    callback: (args, extra) => guardToolCall(() async {
+      final timeoutSeconds = args['timeoutSeconds'] as int?;
+      final result = await composeService.pullServices(
+        composeProjectInputFromArgs(args),
+        path: args['path'] as String?,
+        services:
+            (args['services'] as List?)?.cast<String>() ?? const <String>[],
+        ignorePullFailures: args['ignorePullFailures'] == true,
+        policy: args['policy'] as String?,
+        timeout: timeoutSeconds == null
+            ? null
+            : Duration(seconds: timeoutSeconds),
+      );
+      return (
+        data: result.toWire(),
+        summary:
+            'compose pull 完成（exit ${result.exitCode}）'
+            '${result.truncated ? '，输出已截断' : ''}。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'compose_restart',
+    callback: (args, extra) => guardToolCall(() async {
+      final result = await composeService.restartServices(
+        composeProjectInputFromArgs(args),
+        path: args['path'] as String?,
+        services:
+            (args['services'] as List?)?.cast<String>() ?? const <String>[],
+        timeoutSeconds: args['timeoutSeconds'] as int?,
+        noDeps: args['noDeps'] == true,
+      );
+      return (
+        data: result.toWire(),
+        summary:
+            'compose restart 完成（exit ${result.exitCode}）'
+            '${result.truncated ? '，输出已截断' : ''}。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'compose_ps',
+    callback: (args, extra) => guardToolCall(() async {
+      final rows = await composeService.psServices(
+        composeProjectInputFromArgs(args),
+        path: args['path'] as String?,
+        services:
+            (args['services'] as List?)?.cast<String>() ?? const <String>[],
+        all: args['all'] != false,
+      );
+      final page = listPageArguments(args);
+      final slice = listPageSlice(rows, limit: page.limit, offset: page.offset);
+      return (
+        data: <String, Object?>{
+          'containers': slice
+              .map((row) => row.toWire())
+              .toList(growable: false),
+          ...listPageEnvelope(
+            total: rows.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary:
+            'compose ps 共 ${rows.length} 个服务容器，本页 ${slice.length} 个'
+            '${listSummaryPreview(slice.map((r) => '${r.service}(${r.state})'))}。',
+      );
+    }),
+  );
+
+  registerCatalogTool(
+    service,
+    'compose_task_list',
+    callback: (args, extra) => guardToolCall(() async {
+      final tasks = composeService.listTasks(
+        project: args['project'] as String?,
+        includeCompleted: args['includeCompleted'] != false,
+      );
+      final page = listPageArguments(args);
+      final slice = listPageSlice(
+        tasks,
+        limit: page.limit,
+        offset: page.offset,
+      );
+      return (
+        data: <String, Object?>{
+          'tasks': slice,
+          ...listPageEnvelope(
+            total: tasks.length,
+            returned: slice.length,
+            offset: page.offset,
+          ),
+        },
+        summary:
+            '共 ${tasks.length} 个后台 Compose 任务，本页 ${slice.length} 个'
+            '${listSummaryPreview(slice.map((t) => '${t['taskId']}(${t['state']})'))}。',
       );
     }),
   );

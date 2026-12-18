@@ -62,12 +62,14 @@ class RegistryService {
     required ProjectCli cli,
     String? dataDirectory,
     Future<bool> Function(int port)? probe,
+    void Function()? onChanged,
   }) => RegistryService._(
     containers,
     images,
     cli,
     dataDirectory: dataDirectory,
     probe: probe,
+    onChanged: onChanged,
   );
 
   RegistryService._(
@@ -76,8 +78,11 @@ class RegistryService {
     this._cli, {
     String? dataDirectory,
     Future<bool> Function(int port)? probe,
+    void Function()? onChanged,
   }) : _dataDirectory = dataDirectory ?? _defaultDataDirectory(),
-       _probe = probe ?? _httpProbe;
+       _probe = probe ?? _httpProbe,
+       // ignore: prefer_initializing_formals
+       _onChanged = onChanged;
 
   static const containerName = 'gcm-registry';
   static const imageReference = 'registry:2';
@@ -88,6 +93,7 @@ class RegistryService {
   final ProjectCli _cli;
   final String _dataDirectory;
   final Future<bool> Function(int port) _probe;
+  final void Function()? _onChanged;
 
   int _port = 5056;
   int? _startingPort;
@@ -131,16 +137,17 @@ class RegistryService {
     }
     late final Future<RegistryStatus> future;
     future =
-        _start(
-          port: port,
-          cancellation: cancellation,
-          onProgress: onProgress,
-        ).whenComplete(() {
-          if (identical(_startFuture, future)) {
-            _startFuture = null;
-            _startingPort = null;
-          }
-        });
+        _start(port: port, cancellation: cancellation, onProgress: onProgress)
+            .then((status) {
+              _onChanged?.call();
+              return status;
+            })
+            .whenComplete(() {
+              if (identical(_startFuture, future)) {
+                _startFuture = null;
+                _startingPort = null;
+              }
+            });
     _startingPort = port;
     _startFuture = future;
     return future;
@@ -159,6 +166,7 @@ class RegistryService {
     final container = await _findRegistry();
     if (container != null && container.state != ContainerState.stopped) {
       await _containers.stop(container.id);
+      _onChanged?.call();
     }
     return status();
   }

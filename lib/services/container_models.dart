@@ -81,6 +81,13 @@ class PublishedPort {
       proto: map['proto'] as String? ?? 'tcp',
     );
   }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'hostAddress': hostAddress,
+    'hostPort': hostPort,
+    'containerPort': containerPort,
+    'proto': proto,
+  };
 }
 
 class ContainerSnapshotInfo {
@@ -165,6 +172,21 @@ class ContainerSnapshotInfo {
     final status = health is Map ? health['Status'] : null;
     return status is String && status.isNotEmpty ? status : null;
   }
+
+  /// Convenience alias for [dockerHealth].
+  String? get health => dockerHealth;
+
+  /// Convenience alias for [publishedPorts].
+  List<PublishedPort> get ports => publishedPorts;
+
+  /// Raw Docker `State.Status` (e.g. `running`, `paused`, `exited`, `created`).
+  String? get dockerStatus {
+    final status = dockerState?['Status'];
+    return status is String && status.isNotEmpty ? status : null;
+  }
+
+  /// True when the Docker daemon reports the container as paused.
+  bool get paused => dockerStatus == 'paused' || dockerState?['Paused'] == true;
 
   /// Parses one bridge payload entry.
   ///
@@ -312,6 +334,63 @@ class ContainerStatsSample {
   final int? networkTxBytes;
   final int? diskReadBytes;
   final int? diskWriteBytes;
+}
+
+/// Result of `docker container prune --force`.
+class ContainerPruneResult {
+  const ContainerPruneResult({
+    required this.deletedIds,
+    this.reclaimedBytes,
+    required this.rawOutput,
+  });
+
+  final List<String> deletedIds;
+  final int? reclaimedBytes;
+  final String rawOutput;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'deletedIds': deletedIds,
+    'reclaimedBytes': ?reclaimedBytes,
+    'rawOutput': rawOutput,
+  };
+}
+
+/// Parsed process table returned by `docker container top`.
+class ContainerTopResult {
+  const ContainerTopResult({required this.titles, required this.processes});
+
+  final List<String> titles;
+  final List<List<String>> processes;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'titles': titles,
+    'processes': processes,
+  };
+}
+
+/// Change type reported by `docker container diff`.
+enum ContainerDiffKind {
+  modified('C'),
+  added('A'),
+  deleted('D');
+
+  const ContainerDiffKind(this.code);
+
+  final String code;
+}
+
+/// One filesystem change reported by `docker container diff`.
+class ContainerDiffEntry {
+  const ContainerDiffEntry({required this.kind, required this.path});
+
+  final ContainerDiffKind kind;
+  final String path;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'kind': kind.name,
+    'code': kind.code,
+    'path': path,
+  };
 }
 
 Map<String, String> _stringMap(Object? value) {

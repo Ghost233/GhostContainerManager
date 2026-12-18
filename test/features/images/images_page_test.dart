@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -43,8 +44,12 @@ Map<String, Object?> imagePayload({
 /// fake 默认就绪（1.6.0/running/内核在），refresh 后页面进数据态。
 Future<(FakeContainerBridge, ImageService)> _pumpPage(
   WidgetTester tester,
-  FakeContainerBridge fake,
-) async {
+  FakeContainerBridge fake, {
+  ReadResourceProtection? readProtection,
+  ValueChanged<String>? onRunFromImage,
+  ValueChanged<String>? onOpenContainer,
+  ValueChanged<String>? onOpenDirectory,
+}) async {
   for (final row in fake.images) {
     fake.imageInspectResponses.putIfAbsent(
       row['reference'] as String,
@@ -64,11 +69,16 @@ Future<(FakeContainerBridge, ImageService)> _pumpPage(
           service: service,
           controller: readiness,
           onOpenRuntime: () {},
-          readProtection: (_) async => {
-            for (final row in fake.images)
-              (kind: 'image', identity: row['digest']! as String):
-                  const ResourceProtection(),
-          },
+          onRunFromImage: onRunFromImage,
+          onOpenContainer: onOpenContainer,
+          onOpenDirectory: onOpenDirectory,
+          readProtection:
+              readProtection ??
+              (_) async => {
+                for (final row in fake.images)
+                  (kind: 'image', identity: row['digest']! as String):
+                      const ResourceProtection(),
+              },
         ),
       ),
     ),
@@ -96,9 +106,9 @@ void main() {
       expect(find.text('待确认'), findsOneWidget);
       await tester.tap(find.text('demo:one'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('镜像标签'));
+      await tester.tap(find.text('标签/层'));
       await tester.pumpAndSettle();
-      expect(find.text('demo:two'), findsOneWidget);
+      expect(find.widgetWithText(CopyValue, 'demo:two'), findsOneWidget);
     });
 
     testWidgets('展示镜像行、悬空标记与计数', (tester) async {
@@ -183,7 +193,7 @@ void main() {
       expect(find.text('PATH'), findsOneWidget);
       expect(find.text('⦿⦿⦿⦿⦿⦿'), findsOneWidget);
       expect(find.text('/usr/bin'), findsNothing);
-      final maskToggle = find.byKey(const Key('masked-toggle-/usr/bin'));
+      final maskToggle = find.byKey(const Key('masked-toggle'));
       expect(maskToggle, findsOneWidget);
       await tester.tap(maskToggle);
       await tester.pump();
@@ -196,9 +206,8 @@ void main() {
       expect(find.text('com.ghost233.project'), findsOneWidget);
       expect(find.text('demo'), findsOneWidget);
 
-      await tester.tap(find.text('返回镜像列表'));
-      await tester.pumpAndSettle();
-      expect(find.text('共 1 个镜像（悬空 0）'), findsOneWidget);
+      // 宽屏（1200x900 >= 720）隐藏返回按钮。
+      expect(find.text('返回镜像列表'), findsNothing);
     });
   });
 
@@ -383,6 +392,186 @@ void main() {
 
       expect(fake.pullCancelCalls, hasLength(1));
       expect(find.byType(AlertDialog), findsNothing);
+    });
+  });
+
+  group('ImagesPage Wave 2b 操作', () {
+    testWidgets('支持筛选 chip、从此镜像运行、标签/层历史、引用跳转、打标签、推送与构建横幅', (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      String? runImage;
+      String? openedContainer;
+      String? openedDir;
+      const digestA =
+          'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const digestB =
+          'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      final fake = FakeContainerBridge()
+        ..images = [
+          imagePayload(reference: 'demo:v1', digestCharacter: 'a'),
+          imagePayload(reference: 'orphan', digestCharacter: 'b'),
+        ]
+        ..imageHistoryResults['demo:v1'] = BridgeCommandResult(
+          exitCode: 0,
+          stdout: jsonEncode([
+            {
+              'ID': 'sha256:111111111111',
+              'CreatedSince': '2 days ago',
+              'CreatedBy': 'CMD ["nginx"]',
+              'Size': '12MB',
+            },
+          ]),
+          stderr: '',
+        )
+        ..imageBuildResult = const BridgeCommandResult(
+          exitCode: 0,
+          stdout: 'built ok',
+          stderr: '',
+        )
+        ..imagePushResult = const BridgeCommandResult(
+          exitCode: 0,
+          stdout: 'pushed ok',
+          stderr: '',
+        );
+
+      await _pumpPage(
+        tester,
+        fake,
+        onRunFromImage: (ref) => runImage = ref,
+        onOpenContainer: (id) => openedContainer = id,
+        onOpenDirectory: (path) => openedDir = path,
+        readProtection: (_) async => const {
+          (kind: 'image', identity: digestA): ResourceProtection(
+            inUse: true,
+            directories: {'/work/demo'},
+            references: {'web-ctr'},
+            reasons: {'containerReference'},
+          ),
+          (kind: 'image', identity: digestB): ResourceProtection(
+            eligible: true,
+          ),
+        },
+      );
+
+      // Filter chips.
+      await tester.tap(find.byKey(const Key('images-filter-dangling')));
+      await tester.pumpAndSettle();
+      expect(find.text('orphan:<none>'), findsOneWidget);
+      expect(find.text('demo:v1'), findsNothing);
+      await tester.tap(find.text('清除筛选'));
+      await tester.pumpAndSettle();
+
+      // Open demo:v1 and verify run callback.
+      await tester.tap(find.text('demo:v1'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('从此镜像运行'));
+      expect(runImage, 'demo:v1');
+
+      // Tag & push.
+      await tester.tap(find.text('打标签'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('image-tag-target')),
+        'demo:latest',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '添加标签'));
+      await tester.pumpAndSettle();
+      expect(fake.imageTagRequests.single, (
+        source: 'demo:v1',
+        target: 'demo:latest',
+      ));
+
+      await tester.tap(find.widgetWithText(OutlinedButton, '推送'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+            .autofocus,
+        isTrue,
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '推送'));
+      await tester.pumpAndSettle();
+      expect(fake.imagePushCalls, ['demo:v1']);
+      expect(find.textContaining('镜像推送完成'), findsOneWidget);
+
+      // Layers tab.
+      await tester.tap(find.text('标签/层'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('CMD ["nginx"]'), findsOneWidget);
+
+      // References tab links.
+      await tester.tap(find.text('引用关系'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('打开管理目录'));
+      expect(openedDir, '/work/demo');
+      await tester.tap(find.byTooltip('打开容器 web-ctr'));
+      expect(openedContainer, 'web-ctr');
+
+      // Audit tab.
+      await tester.tap(find.text('审计'));
+      await tester.pumpAndSettle();
+      expect(find.text('当前镜像暂无删除审计记录'), findsOneWidget);
+
+      // Build dialog -> non-blocking banner.
+      await tester.tap(find.text('构建镜像'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('image-build-context')),
+        '/work/app',
+      );
+      await tester.enterText(
+        find.byKey(const Key('image-build-tag')),
+        'app:built',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '开始构建'));
+      await tester.pumpAndSettle();
+      expect(fake.imageBuildRequests.single['contextDir'], '/work/app');
+      expect(find.textContaining('镜像构建完成'), findsOneWidget);
+    });
+
+    testWidgets('清理镜像遇到 keep 保留保护时显示阻止提示对话框', (tester) async {
+      final fake = FakeContainerBridge()
+        ..images = [imagePayload(reference: 'orphan', digestCharacter: 'b')];
+      final (_, service) = await _pumpPage(tester, fake);
+      service.bindImageRetention((_, _) async => (keep: true, project: 'demo'));
+
+      await tester.tap(find.text('清理镜像'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+            .autofocus,
+        isTrue,
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '确认清理'));
+      await tester.pumpAndSettle();
+      expect(find.text('清理已阻止（受保留保护）'), findsOneWidget);
+    });
+
+    testWidgets('拉取支持转入后台横幅', (tester) async {
+      final fake = FakeContainerBridge()..pullBlocker = Completer<void>();
+      await _pumpPage(tester, fake);
+      await tester.tap(find.text('拉取镜像').first);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, '镜像引用').first,
+        'busybox:latest',
+      );
+      await tester.tap(find.widgetWithText(FilledButton, '拉取'));
+      await tester.pump();
+      await tester.tap(find.text('后台运行'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.textContaining('正在拉取：busybox:latest'), findsOneWidget);
+      fake.pullBlocker!.complete();
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('busybox:latest'), findsOneWidget);
     });
   });
 }

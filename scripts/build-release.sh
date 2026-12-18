@@ -2,7 +2,8 @@
 # build-release.sh — 构建 GhostContainerManager 发布 DMG 与清单
 #
 # 流程：读取 pubspec.yaml 版本（semver 部分）→ flutter build macos --release →
-# 校验 .app（非空、bundle id 匹配）→ 组装 DMG 内容（.app + 中文 README +
+# 编译并内嵌 gcm-mcp-proxy（Contents/MacOS/gcm-mcp-proxy，arm64）→
+# 校验 .app（非空、bundle id 匹配、arm64 架构）→ 组装 DMG 内容（.app + 中文 README +
 # /Applications 符号链接）→ hdiutil 生成 DMG → 写 manifest.json 与 SHA256SUMS
 # 到 dist/（dist/ 已在 .gitignore 中）。
 #
@@ -85,6 +86,7 @@ VERSION="$full_version"
 DMG_NAME="${ARTIFACT_STEM}-${VERSION}.dmg"
 STAGING_DIR=""
 APP_PATH=""
+REQUIRE_MCP_PROXY=""
 
 cleanup() {
   # 显式保留触发 trap 时的退出码，避免清理逻辑把失败掩盖成成功。
@@ -104,7 +106,8 @@ if [ -n "$PREBUILT_APP" ]; then
   APP_PATH="$PREBUILT_APP"
   info "跳过 flutter build，使用预构建产物: $APP_PATH"
 else
-  command -v "$FLUTTER_BIN" >/dev/null 2>&1 \
+  flutter_resolved="$(command -v "$FLUTTER_BIN" 2>/dev/null || true)"
+  [ -n "$flutter_resolved" ] \
     || die "未找到 flutter（可通过 FLUTTER_BIN 指定路径）"
   # 构建号由调用方注入（CI 传 github.run_number）；缺省不传，Flutter 以版本号兜底。
   build_args=(build macos --release --dart-define "GCM_APP_VERSION=${VERSION}")
@@ -114,6 +117,36 @@ else
   info "执行 flutter ${build_args[*]} …"
   FLUTTER_MACOS_ARM64_ONLY=true "$FLUTTER_BIN" "${build_args[@]}"
   APP_PATH="build/macos/Build/Products/Release/${APP_NAME}.app"
+
+  dart_bin=""
+  flutter_real="$(realpath "$flutter_resolved" 2>/dev/null || printf '%s' "$flutter_resolved")"
+  for candidate_dir in "$(dirname "$flutter_resolved")" "$(dirname "$flutter_real")"; do
+    if [ -x "$candidate_dir/cache/dart-sdk/bin/dart" ]; then
+      dart_bin="$candidate_dir/cache/dart-sdk/bin/dart"
+      break
+    elif [ -x "$candidate_dir/dart" ]; then
+      dart_bin="$candidate_dir/dart"
+      break
+    fi
+  done
+  [ -n "$dart_bin" ] \
+    || die "未找到与 ${FLUTTER_BIN} 同源的 dart 可执行文件"
+  [ -f lib/mcp/stdio_proxy.dart ] || die "缺少 lib/mcp/stdio_proxy.dart"
+  [ -d "$APP_PATH/Contents/MacOS" ] || die "缺少应用可执行目录: $APP_PATH/Contents/MacOS"
+  proxy_exe="$APP_PATH/Contents/MacOS/gcm-mcp-proxy"
+  info "编译 gcm-mcp-proxy → ${proxy_exe} …"
+  "$dart_bin" compile exe lib/mcp/stdio_proxy.dart -o "$proxy_exe"
+  REQUIRE_MCP_PROXY=1
+  if cs_info="$(/usr/bin/codesign -dv "$APP_PATH" 2>&1)"; then
+    if ! printf '%s\n' "$cs_info" | grep -q 'Signature=adhoc'; then
+      die "内嵌 gcm-mcp-proxy 后无法保留非 ad-hoc 签名，请重新签名 .app"
+    fi
+    info "重新 ad-hoc 签名 .app 以纳入 gcm-mcp-proxy …"
+    /usr/bin/codesign --force --sign - \
+      --preserve-metadata=identifier,entitlements "$APP_PATH"
+    /usr/bin/codesign --verify --deep --strict "$APP_PATH" \
+      || die ".app 签名校验失败: $APP_PATH"
+  fi
 fi
 
 # ---- 校验 .app ----
@@ -130,9 +163,20 @@ app_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$
   || die "应用版本不匹配：pubspec 为 ${VERSION}，实际 .app 为 ${app_version}"
 exe="$APP_PATH/Contents/MacOS/$APP_NAME"
 [ -s "$exe" ] || die "可执行文件缺失或为空: $exe"
-for binary in "$exe" \
-  "$APP_PATH/Contents/Frameworks/App.framework/App" \
-  "$APP_PATH/Contents/Frameworks/FlutterMacOS.framework/FlutterMacOS"; do
+proxy_exe="$APP_PATH/Contents/MacOS/gcm-mcp-proxy"
+if [ -n "$REQUIRE_MCP_PROXY" ]; then
+  [ -s "$proxy_exe" ] || die "内嵌 MCP stdio 代理缺失或为空: $proxy_exe"
+fi
+binaries=(
+  "$exe"
+  "$APP_PATH/Contents/Frameworks/App.framework/App"
+  "$APP_PATH/Contents/Frameworks/FlutterMacOS.framework/FlutterMacOS"
+)
+if [ -e "$proxy_exe" ]; then
+  [ -s "$proxy_exe" ] || die "内嵌 MCP stdio 代理为空: $proxy_exe"
+  binaries+=("$proxy_exe")
+fi
+for binary in "${binaries[@]}"; do
   architectures="$(/usr/bin/lipo -archs "$binary" 2>/dev/null)" \
     || die "无法验证二进制架构: $binary"
   [ "$architectures" = "arm64" ] \
@@ -157,15 +201,16 @@ ${APP_NAME} ${VERSION}
 首次打开
 --------
 本应用未使用 Apple 开发者证书签名，也未经过公证。
-首次打开时，请在访达中右键点击 ${APP_NAME}.app 并选择「打开」，
-在弹出的对话框中再次点击「打开」。
-若系统提示「无法打开，因为 Apple 无法检查其是否包含恶意软件」，
-同样通过右键「打开」绕过 Gatekeeper 检查。
+首次打开时，先在访达或「应用程序」中双击 ${APP_NAME}.app；
+若系统提示无法打开，请点击「完成」，
+再前往「系统设置 → 隐私与安全性」，
+在安全性区域点击「仍要打开」并按提示确认。
 
 系统要求
 --------
 macOS 26 或更高版本（Apple Silicon）。
 配置 Docker CLI、标准 Docker Compose 和可用端点；本安装包不安装或启动底层引擎。
+Kubernetes 功能支持已核实身份的本机回环集群（127.0.0.1 / localhost / ::1）。
 
 完整性校验
 ----------

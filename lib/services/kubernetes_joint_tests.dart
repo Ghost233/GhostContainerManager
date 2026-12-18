@@ -4,6 +4,46 @@ extension KubernetesJointTests on KubernetesService {
   Future<List<String>> listJointTestGroups() =>
       _jointRegistry.kubernetesJointTestGroups();
 
+  Future<List<JointTestGroup>> listJointTestDetails() async {
+    final registry = _jointRegistry;
+    final names = await registry.kubernetesJointTestGroups();
+    final groups = <JointTestGroup>[];
+    for (final name in names) {
+      final group = await registry.kubernetesJointTestGroup(name);
+      if (group != null) groups.add(group);
+    }
+    return groups;
+  }
+
+  Future<bool> unbindJointTest({
+    required String group,
+    required String directory,
+  }) async {
+    _checkJointGroupName(group);
+    final registry = _jointRegistry;
+    final workspace = await KubernetesService._canonicalWorkspace(
+      registry,
+      directory,
+    );
+    // Calls DirectoryRegistry method added by w1-docker-bridge.
+    final removed = await (registry as dynamic).removeJointTestMember(
+      group: group,
+      directory: workspace,
+    ) as bool;
+    if (removed) _notifyChanged();
+    return removed;
+  }
+
+  Future<bool> deleteJointTest(String group) async {
+    _checkJointGroupName(group);
+    final registry = _jointRegistry;
+    // Calls DirectoryRegistry method added by w1-docker-bridge.
+    final removed =
+        await (registry as dynamic).deleteJointTestGroup(group) as bool;
+    if (removed) _notifyChanged();
+    return removed;
+  }
+
   Future<JointTestGroup> bindJointTestMember({
     required String group,
     required String targetId,

@@ -216,12 +216,19 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
         policy.treeGrant,
         policy.longTermRetention,
         policy.imageHistoryRevision,
+        data.directoryIdentities[_imageHistoryKey(canonical)],
       );
-      final revision = policy.imageHistoryRevision;
-      if (revision != null &&
-          imageHistoryOverride != null &&
-          revision.isEven != imageHistoryOverride) {
-        policy.imageHistoryRevision = revision + 1;
+      final revision =
+          data.directoryIdentities[_imageHistoryKey(canonical)] == current
+          ? policy.imageHistoryRevision
+          : null;
+      if (imageHistoryOverride != null) {
+        if (revision == null) {
+          policy.imageHistoryRevision = imageHistoryOverride ? 0 : 1;
+          data.directoryIdentities[_imageHistoryKey(canonical)] = current;
+        } else if (revision.isEven != imageHistoryOverride) {
+          policy.imageHistoryRevision = revision + 1;
+        }
       }
       if (clearWorkspaceOverride || workspacePreauthorization != null) {
         policy.workspacePreauthorization = workspacePreauthorization;
@@ -244,6 +251,7 @@ extension DirectoryCleanupPolicies on DirectoryRegistry {
             policy.treeGrant,
             policy.longTermRetention,
             policy.imageHistoryRevision,
+            data.directoryIdentities[_imageHistoryKey(canonical)],
           )) {
         data.cleanupPolicies[canonical] = policy;
         await _write(data);

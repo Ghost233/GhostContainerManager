@@ -74,25 +74,35 @@ void main() {
       expect(bridge.calls, contains('networkList'));
     });
 
-    test('getNetwork returns members; unknown id → NOT_FOUND', () async {
-      bridge.containers = [snapshotPayload(id: 'web')];
+    test(
+      'getNetwork inspects directly without full networkList scan',
+      () async {
+        bridge.containers = [snapshotPayload(id: 'web')];
+        bridge.networkInspectResults['bridge'] = const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '[{"Name":"bridge","Scope":"local","Driver":"bridge","Labels":{},"IPAM":{"Config":[{"Subnet":"192.168.64.0/24","Gateway":"192.168.64.1"}]}}]',
+          stderr: '',
+        );
 
-      final detail = await service.getNetwork('bridge');
-      expect(detail.containers, hasLength(1));
-      expect(detail.containers.single.containerId, 'web');
-      expect(detail.containers.single.hostname, 'web');
+        final detail = await service.getNetwork('bridge');
+        expect(detail.containers, hasLength(1));
+        expect(detail.containers.single.containerId, 'web');
+        expect(detail.containers.single.hostname, 'web');
+        expect(bridge.calls, contains('networkInspect:bridge'));
+        expect(bridge.calls, isNot(contains('networkList')));
 
-      await expectLater(
-        service.getNetwork('nope'),
-        throwsA(
-          isA<GcmException>().having(
-            (e) => e.code,
-            'code',
-            GcmErrorCode.notFound,
+        await expectLater(
+          service.getNetwork('nope'),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.notFound,
+            ),
           ),
-        ),
-      );
-    });
+        );
+      },
+    );
 
     test('CLI failure surfaces as INTERNAL with stderr hint', () async {
       bridge.networkListResult = const BridgeCommandResult(
@@ -110,6 +120,83 @@ void main() {
               .having((e) => e.hint, 'hint', 'Error: service unavailable'),
         ),
       );
+    });
+  });
+
+  group('Wave 2a network mutations', () {
+    test('createNetwork, deleteNetwork (blocks builtin), connect, disconnect, prune', () async {
+      final bridgeId = '1' * 64;
+      final bridge = FakeContainerBridge()
+        ..networkListResult = BridgeCommandResult(
+          exitCode: 0,
+          stdout:
+              '[{"Name":"bridge","Id":"$bridgeId","Scope":"local","Driver":"bridge","Labels":{},"IPAM":{"Config":[]}}]',
+          stderr: '',
+        );
+      var changes = 0;
+      final service = NetworkService(
+        bridge: bridge,
+        containerService: ContainerService(bridge: bridge),
+        onChanged: () => changes++,
+      );
+
+      final created = await service.createNetwork(
+        name: 'app-net',
+        driver: 'bridge',
+        subnet: '10.20.0.0/24',
+        gateway: '10.20.0.1',
+        internal: true,
+        labels: const {'tier': 'api'},
+      );
+      expect(created.id, 'app-net');
+      expect(created.subnet, '10.20.0.0/24');
+      expect(created.gateway, '10.20.0.1');
+      expect(changes, 1);
+
+      // Gateway without subnet rejected.
+      await expectLater(
+        service.createNetwork(name: 'bad-net', gateway: '10.20.0.1'),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.invalidArgument,
+          ),
+        ),
+      );
+
+      // Built-in networks blocked by name and by full native ID.
+      for (final builtin in ['bridge', 'host', 'none', bridgeId]) {
+        await expectLater(
+          service.deleteNetwork(builtin),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.conflict,
+            ),
+          ),
+        );
+      }
+      expect(bridge.deletedNetworks, isEmpty);
+
+      await service.connectContainer('app-net', 'web', aliases: const ['api']);
+      expect(bridge.networkConnectRequests.single['aliases'], ['api']);
+      expect(changes, 2);
+
+      await service.disconnectContainer('app-net', 'web', force: true);
+      expect(bridge.networkDisconnectRequests.single['force'], isTrue);
+      expect(changes, 3);
+
+      await service.deleteNetwork('app-net');
+      expect(bridge.deletedNetworks, ['app-net']);
+      expect(changes, 4);
+
+      await service.createNetwork(name: 'temp-net');
+      changes = 0;
+      final pruned = await service.pruneNetworks();
+      expect(pruned.deletedNetworks, ['temp-net']);
+      expect(changes, 1);
     });
   });
 }

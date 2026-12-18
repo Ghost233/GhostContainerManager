@@ -8,6 +8,7 @@ import 'package:ghost_container_manager/bridge/project_cli_adapter.dart';
 import 'package:ghost_container_manager/features/projects/management_directories_page.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
+import 'package:ghost_container_manager/services/image_deletion_audit.dart';
 import 'package:ghost_container_manager/services/image_service.dart';
 import 'package:ghost_container_manager/services/project_service.dart';
 import 'package:ghost_container_manager/ui/desktop_layout.dart';
@@ -123,6 +124,225 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('读取管理目录失败'), findsNothing);
     expect(find.text('尚无已登记的管理目录'), findsOneWidget);
+  });
+
+  testWidgets('支持登记管理目录、按需初始化构建/镜像标签、确认移除登记及修复镜像记录字段', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final data = Directory.systemTemp.createTempSync('gcm-dir-consolidate-');
+    addTearDown(() => data.deleteSync(recursive: true));
+    final workspace = Directory('${data.path}/myapp')..createSync();
+    final registry = DirectoryRegistry(File('${data.path}/directory.json'));
+    final audit = ImageDeletionAudit(File('${data.path}/audit.db'));
+    addTearDown(audit.close);
+    final bridge = FakeContainerBridge();
+    final containers = ContainerService(bridge: bridge);
+    final images = ImageService(bridge: bridge, deletionAudit: audit);
+    final service = ProjectService(
+      cli: BridgeProjectCli(bridge),
+      containerService: containers,
+      imageService: images,
+      directoryRegistry: registry,
+    );
+    final layout = DesktopLayout();
+    addTearDown(layout.dispose);
+    addTearDown(containers.dispose);
+    final unregistered = <String>[];
+
+    await tester.runAsync(() async {
+      final canonical = await registry.canonicalPath(workspace.path);
+      audit.record(
+        source: ImageDeletionSource.automaticHistory,
+        project: canonical,
+        reference: 'myapp-go1:latest',
+        imageId: 'sha256:${'c' * 64}',
+        reason: 'verifiedReplacement',
+        result: ImageDeletionResult.tagRemoved,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ManagementDirectoriesPage(
+              service: service,
+              layout: layout,
+              containerService: containers,
+              imageService: images,
+              selectDirectory: () async => workspace.path,
+              onUnregisterDirectory: (path) async => unregistered.add(path),
+            ),
+          ),
+        ),
+      );
+      await _waitForVisible(tester, find.text('尚无已登记的管理目录'));
+
+      // 登记管理目录
+      await tester.tap(find.byKey(const Key('register-directory-button')));
+      await _waitForVisible(tester, find.text('已登记 · 1'));
+      await _waitForVisible(
+        tester,
+        find.byKey(const Key('overview-init-project-button')),
+      );
+    });
+    await tester.pumpAndSettle();
+
+    // 未创建 ghostcontainer.toml 或 Dockerfile 时，按 W6/Q9 隐藏「构建/镜像」标签。
+    expect(find.widgetWithText(ChoiceChip, '构建/镜像'), findsNothing);
+    expect(find.widgetWithText(ChoiceChip, '回收'), findsOneWidget);
+
+    // 通过概览初始化项目配置，随后解锁并切换到「构建/镜像」标签。
+    await tester.runAsync(() async {
+      await tester.ensureVisible(
+        find.byKey(const Key('overview-init-project-button')),
+      );
+      await tester.tap(find.byKey(const Key('overview-init-project-button')));
+      await _waitForVisible(tester, find.text('初始化'));
+      await tester.tap(find.widgetWithText(FilledButton, '初始化'));
+      await _waitForVisible(tester, find.text('项目：myapp'));
+    });
+    await tester.pumpAndSettle();
+    expect(File('${workspace.path}/ghostcontainer.toml').existsSync(), isTrue);
+    expect(find.widgetWithText(ChoiceChip, '构建/镜像'), findsOneWidget);
+    expect(find.byKey(const Key('directory-build-button')), findsOneWidget);
+    expect(
+      find.byKey(const Key('directory-failure-log-button')),
+      findsOneWidget,
+    );
+
+    // 「记录」标签正确读取 imageHistoryRecords 的 result 与 imageId 字段（F11）。
+    await tester.runAsync(() async {
+      await tester.tap(find.widgetWithText(ChoiceChip, '记录'));
+      await _waitForVisible(tester, find.text('myapp-go1:latest'));
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('仅移除标签 · 自动回收'), findsOneWidget);
+    await tester.tap(find.text('myapp-go1:latest'));
+    await tester.pumpAndSettle();
+    expect(find.text('资源身份：sha256:${'c' * 64}'), findsOneWidget);
+
+    // 「移除登记」弹窗默认聚焦「取消」，取消不执行；确认后调用回调。
+    final unregisterBtn = find.byKey(const Key('unregister-directory-button'));
+    await tester.ensureVisible(unregisterBtn);
+    await tester.tap(unregisterBtn);
+    await tester.pumpAndSettle();
+    expect(find.text('移除目录登记'), findsOneWidget);
+    expect(find.textContaining('不会删除磁盘文件'), findsOneWidget);
+    expect(
+      tester
+          .widget<TextButton>(find.widgetWithText(TextButton, '取消'))
+          .autofocus,
+      isTrue,
+    );
+    await tester.tap(find.widgetWithText(TextButton, '取消'));
+    await tester.pumpAndSettle();
+    expect(unregistered, isEmpty);
+
+    await tester.tap(unregisterBtn);
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.widgetWithText(FilledButton, '移除登记'));
+      await _waitForVisible(tester, find.text('选择管理目录以查看详情'));
+      await _waitForVisible(tester, find.text('已登记 · 1'));
+    });
+    expect(unregistered, hasLength(1));
+  });
+
+  testWidgets('取消目录选择不登记；未提供注销回调时按钮禁用；移除登记仅清元数据且不删磁盘文件', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1100, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final data = Directory.systemTemp.createTempSync('gcm-dir-meta-only-');
+    addTearDown(() => data.deleteSync(recursive: true));
+    final workspace = Directory('${data.path}/keep-me')..createSync();
+    final marker = File('${workspace.path}/README.txt')
+      ..writeAsStringSync('do-not-delete');
+    final registry = DirectoryRegistry(File('${data.path}/directory.json'));
+    final bridge = FakeContainerBridge();
+    final containers = ContainerService(bridge: bridge);
+    final service = ProjectService(
+      cli: BridgeProjectCli(bridge),
+      containerService: containers,
+      imageService: ImageService(bridge: bridge),
+      directoryRegistry: registry,
+    );
+    final layout = DesktopLayout();
+    addTearDown(layout.dispose);
+    addTearDown(containers.dispose);
+
+    String? picked;
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ManagementDirectoriesPage(
+              service: service,
+              layout: layout,
+              selectDirectory: () async => picked,
+            ),
+          ),
+        ),
+      );
+      await _waitForVisible(tester, find.text('尚无已登记的管理目录'));
+
+      // Cancelling the directory picker leaves the registry untouched.
+      await tester.tap(find.byKey(const Key('register-directory-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+    });
+    expect(find.text('尚无已登记的管理目录'), findsOneWidget);
+
+    // Registering without onUnregisterDirectory renders the unregister button disabled.
+    picked = workspace.path;
+    await tester.runAsync(() async {
+      await tester.tap(find.byKey(const Key('register-directory-button')));
+      await _waitForVisible(tester, find.text('已登记 · 1'));
+      await _waitForVisible(
+        tester,
+        find.byKey(const Key('unregister-directory-button')),
+      );
+    });
+    await tester.pump();
+    final disabledBtn = tester.widget<ButtonStyleButton>(
+      find.byKey(const Key('unregister-directory-button')),
+    );
+    expect(disabledBtn.onPressed, isNull);
+
+    // Confirming unregister removes only metadata and keeps the directory & file on disk.
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ManagementDirectoriesPage(
+              key: const ValueKey('with-unregister'),
+              service: service,
+              layout: layout,
+              onUnregisterDirectory: (path) async {
+                await registry.unregisterDirectory(path);
+              },
+            ),
+          ),
+        ),
+      );
+      await _waitForVisible(tester, find.text('已登记 · 1'));
+      await tester.tap(find.text('keep-me'));
+      await _waitForVisible(
+        tester,
+        find.byKey(const Key('unregister-directory-button')),
+      );
+      await _waitForVisible(
+        tester,
+        find.byKey(const Key('overview-init-project-button')),
+      );
+    });
+    final unregisterBtn = find.byKey(const Key('unregister-directory-button'));
+    await tester.ensureVisible(unregisterBtn);
+    await tester.tap(unregisterBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.runAsync(() async {
+      await tester.tap(find.widgetWithText(FilledButton, '移除登记'));
+      await _waitForVisible(tester, find.text('尚无已登记的管理目录'));
+    });
+    expect(workspace.existsSync(), isTrue);
+    expect(marker.readAsStringSync(), 'do-not-delete');
   });
 }
 
