@@ -1026,6 +1026,90 @@ void main() {
     expect(find.text('Docker 端点不可达，请检查 context 或引擎状态'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('切换侧栏路由时通过 TickerMode 暂停并恢复容器日志流与统计采样', (tester) async {
+    tester.view.physicalSize = const Size(1280, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final logControllers = <StreamController<BridgeLogEvent>>[];
+    var cancelledLogs = 0;
+    final fake =
+        _StreamTrackingBridge(() {
+            final controller = StreamController<BridgeLogEvent>(
+              onCancel: () => cancelledLogs++,
+            );
+            logControllers.add(controller);
+            return controller.stream;
+          })
+          ..containers = [
+            {
+              'status': 'running',
+              'configuration': {'id': 'web-shell'},
+            },
+          ];
+    addTearDown(() async {
+      for (final controller in logControllers) {
+        if (!controller.isClosed) await controller.close();
+      }
+    });
+
+    await _pumpApp(tester, fake);
+    await tester.tap(find.text('web-shell'));
+    await tester.pumpAndSettle();
+
+    // Open logs tab and verify switching away cancels the stream.
+    await tester.tap(find.text('日志'));
+    await tester.pumpAndSettle();
+    expect(logControllers, hasLength(1));
+
+    Finder navTile(String label) => find.descendant(
+      of: find.byKey(const Key('navigation-pane')),
+      matching: find.widgetWithText(ListTile, label),
+    );
+
+    await tester.tap(navTile('镜像'));
+    await tester.pumpAndSettle();
+    expect(cancelledLogs, 1);
+
+    await tester.tap(navTile('容器'));
+    await tester.pumpAndSettle();
+    expect(logControllers, hasLength(2));
+
+    // Switch to stats tab, confirm stats polling stops while on another route.
+    await tester.tap(find.text('统计'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 2));
+    final statsBeforeSwitch = fake.statsCalls;
+    expect(statsBeforeSwitch, greaterThan(0));
+
+    await tester.tap(navTile('镜像'));
+    await tester.pumpAndSettle();
+    final statsAtSwitch = fake.statsCalls;
+    await tester.pump(const Duration(seconds: 4));
+    expect(fake.statsCalls, statsAtSwitch);
+
+    await tester.tap(navTile('容器'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 2));
+    expect(fake.statsCalls, greaterThan(statsAtSwitch));
+  });
+}
+
+class _StreamTrackingBridge extends FakeContainerBridge {
+  _StreamTrackingBridge(this._logFactory);
+  final Stream<BridgeLogEvent> Function() _logFactory;
+  int statsCalls = 0;
+
+  @override
+  Stream<BridgeLogEvent> containerLogs(String id, {int? tail = 500}) =>
+      _logFactory();
+
+  @override
+  Future<Map<String, Object?>> containerStats(String id) {
+    statsCalls++;
+    return super.containerStats(id);
+  }
 }
 
 Future<void> _openAllKubernetesResources(WidgetTester tester) async {

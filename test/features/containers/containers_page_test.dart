@@ -12,6 +12,7 @@ import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
 import 'package:ghost_container_manager/features/containers/container_detail.dart';
 import 'package:ghost_container_manager/features/containers/containers_page.dart';
 import 'package:ghost_container_manager/features/system/readiness_controller.dart';
+import 'package:ghost_container_manager/services/container_models.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/directory_registry.dart';
 import 'package:ghost_container_manager/services/resource_events.dart';
@@ -1423,6 +1424,209 @@ void main() {
     expect(controllers, hasLength(2));
   });
 
+  testWidgets('ContainerLogTab 在 TickerMode 禁用时取消日志流，重新启用后恢复', (tester) async {
+    final controllers = <StreamController<BridgeLogEvent>>[];
+    var cancelledCount = 0;
+    final bridge = _StreamLogBridge(() {
+      final controller = StreamController<BridgeLogEvent>(
+        onCancel: () => cancelledCount++,
+      );
+      controllers.add(controller);
+      return controller.stream;
+    });
+    final service = ContainerService(bridge: bridge);
+    addTearDown(service.dispose);
+    addTearDown(() async {
+      for (final controller in controllers) {
+        if (!controller.isClosed) await controller.close();
+      }
+    });
+
+    Widget buildTab(bool tickerEnabled) => MaterialApp(
+      theme: GcmColors.desktopTheme(Brightness.light, null),
+      home: TickerMode(
+        enabled: tickerEnabled,
+        child: Scaffold(
+          body: ContainerLogTab(
+            service: service,
+            containerId: 'web-1',
+            active: true,
+          ),
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(buildTab(false));
+    await tester.pump();
+    expect(controllers, isEmpty);
+
+    await tester.pumpWidget(buildTab(true));
+    await tester.pump();
+    expect(controllers, hasLength(1));
+
+    await tester.pumpWidget(buildTab(false));
+    await tester.pump();
+    expect(cancelledCount, 1);
+
+    await tester.pumpWidget(buildTab(true));
+    await tester.pump();
+    expect(controllers, hasLength(2));
+  });
+
+  testWidgets('ContainerDetailView 统计流随 TickerMode 与标签暂停并保留已采样点，切容器时重置', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final bridge = _twoContainers();
+    final service = _TrackingStatsContainerService(bridge: bridge);
+    addTearDown(service.dispose);
+
+    Widget buildDetail({
+      required String containerId,
+      required bool tickerEnabled,
+    }) => MaterialApp(
+      theme: GcmColors.desktopTheme(Brightness.light, null),
+      home: TickerMode(
+        enabled: tickerEnabled,
+        child: Scaffold(
+          body: ContainerDetailView(
+            service: service,
+            containerId: containerId,
+            initialTab: 1,
+            onBack: () {},
+          ),
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(
+      buildDetail(containerId: 'web-frontend', tickerEnabled: true),
+    );
+    await tester.pumpAndSettle();
+    expect(service.setTargets, contains('web-frontend'));
+    expect(service.activeStatsListeners, 1);
+
+    final sample = ContainerStatsSample(
+      timestamp: DateTime.now().subtract(const Duration(seconds: 1)),
+      cpuPercent: 42.5,
+      memoryBytes: 64 * 1024 * 1024,
+    );
+    service.emitStats([sample]);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('42.5%'), findsWidgets);
+
+    // Offscreen route (TickerMode false) cancels subscription & clears target.
+    await tester.pumpWidget(
+      buildDetail(containerId: 'web-frontend', tickerEnabled: false),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(service.activeStatsListeners, 0);
+    expect(service.clearedTargets, contains('web-frontend'));
+
+    // Returning re-subscribes without clearing already-collected points.
+    await tester.pumpWidget(
+      buildDetail(containerId: 'web-frontend', tickerEnabled: true),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(service.activeStatsListeners, 1);
+    expect(find.text('42.5%'), findsWidgets);
+
+    // Switching detail tab cancels subscription; returning keeps points.
+    await tester.tap(find.text('概览'));
+    await tester.pump();
+    await tester.pump();
+    expect(service.activeStatsListeners, 0);
+    await tester.tap(find.text('统计'));
+    await tester.pump();
+    await tester.pump();
+    expect(service.activeStatsListeners, 1);
+    expect(find.text('42.5%'), findsWidgets);
+
+    // Switching containerId clears old points and restarts subscription.
+    final prevListenCount = service.statsListenCount;
+    await tester.pumpWidget(
+      buildDetail(containerId: 'cache', tickerEnabled: true),
+    );
+    await tester.pump();
+    expect(service.statsListenCount, greaterThan(prevListenCount));
+    expect(service.activeStatsListeners, 1);
+    expect(find.text('42.5%'), findsNothing);
+  });
+
+  testWidgets('容器搜索框在 IME 组合输入时按 Escape 透传且不关闭搜索', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final bridge = _twoContainers();
+    final service = ContainerService(bridge: bridge);
+    addTearDown(service.dispose);
+    final readiness = ReadinessController(
+      systemService: SystemService(bridge: bridge),
+      bridge: bridge,
+    );
+    addTearDown(readiness.dispose);
+    await readiness.refresh();
+    var parentSawEscapeDown = 0;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: GcmColors.desktopTheme(Brightness.light, null),
+        home: Focus(
+          onKeyEvent: (_, event) {
+            if (event is KeyDownEvent &&
+                event.logicalKey == LogicalKeyboardKey.escape) {
+              parentSawEscapeDown++;
+            }
+            return KeyEventResult.ignored;
+          },
+          child: Scaffold(
+            body: ContainersPage(
+              service: service,
+              controller: readiness,
+              onOpenRuntime: () {},
+              managePolling: true,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('搜索容器'));
+    await tester.pumpAndSettle();
+    final searchField = find.byWidgetPredicate(
+      (w) => w is TextField && w.decoration?.hintText == '名称、镜像或目录',
+    );
+    expect(searchField, findsOneWidget);
+    final controller = tester.widget<TextField>(searchField).controller!;
+    controller.value = const TextEditingValue(
+      text: 'ni',
+      selection: TextSelection.collapsed(offset: 2),
+      composing: TextRange(start: 0, end: 2),
+    );
+    await tester.pump();
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(parentSawEscapeDown, 1);
+    expect(searchField, findsOneWidget);
+
+    controller.value = const TextEditingValue(
+      text: '你',
+      selection: TextSelection.collapsed(offset: 1),
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(parentSawEscapeDown, 1);
+    expect(searchField, findsNothing);
+  });
+
   testWidgets('ContainerDetailView 仅在统计标签激活时设置 statsTarget，切走即清理', (
     tester,
   ) async {
@@ -1580,16 +1784,55 @@ class _TrackingStatsContainerService extends ContainerService {
   _TrackingStatsContainerService({required super.bridge});
   final List<String?> setTargets = <String?>[];
   final List<String> clearedTargets = <String>[];
+  final StreamController<List<ContainerStatsSample>> _trackedStats =
+      StreamController<List<ContainerStatsSample>>.broadcast();
+  int activeStatsListeners = 0;
+  int statsListenCount = 0;
+  List<ContainerStatsSample> _latestStats = const [];
+
+  @override
+  Stream<List<ContainerStatsSample>> get statsHistoryChanges =>
+      Stream<List<ContainerStatsSample>>.multi((controller) {
+        activeStatsListeners++;
+        statsListenCount++;
+        final sub = _trackedStats.stream.listen(
+          controller.addSync,
+          onError: controller.addErrorSync,
+          onDone: controller.closeSync,
+        );
+        controller.onCancel = () {
+          activeStatsListeners--;
+          return sub.cancel();
+        };
+      });
+
+  @override
+  List<ContainerStatsSample> statsHistoryFor(String id) =>
+      _latestStats.isEmpty ? super.statsHistoryFor(id) : _latestStats;
+
+  void emitStats(List<ContainerStatsSample> samples) {
+    _latestStats = samples;
+    if (!_trackedStats.isClosed) _trackedStats.add(samples);
+  }
 
   @override
   void setStatsTarget(String? id) {
     setTargets.add(id);
+    _latestStats = const [];
+    if (!_trackedStats.isClosed) _trackedStats.add(const []);
     super.setStatsTarget(id);
   }
 
   @override
   void clearStatsTarget(String id) {
     clearedTargets.add(id);
+    _latestStats = const [];
     super.clearStatsTarget(id);
+  }
+
+  @override
+  Future<void> dispose() async {
+    await _trackedStats.close();
+    await super.dispose();
   }
 }

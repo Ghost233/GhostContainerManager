@@ -420,4 +420,52 @@ void main() {
     expect(find.text('全选 A 级候选（2）'), findsOneWidget);
     expect(find.text('批量回收已选（1）'), findsOneWidget);
   });
+
+  testWidgets('搜索框在 IME 组合输入时按 Escape 透传且不清空输入', (tester) async {
+    final service = ReclamationFixture()..customDirectories = ['/workspace/a'];
+    var parentSawEscapeDown = 0;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Focus(
+          onKeyEvent: (_, event) {
+            if (event is KeyDownEvent &&
+                event.logicalKey == LogicalKeyboardKey.escape) {
+              parentSawEscapeDown++;
+            }
+            return KeyEventResult.ignored;
+          },
+          child: Scaffold(body: ReclamationPage(service: service)),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final search = find.byType(TextField);
+    await tester.tap(search);
+    await tester.pump();
+    final controller = tester.widget<TextField>(search).controller!;
+    controller.value = const TextEditingValue(
+      text: 'ni',
+      selection: TextSelection.collapsed(offset: 2),
+      composing: TextRange(start: 0, end: 2),
+    );
+    await tester.pump();
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(parentSawEscapeDown, 1);
+    expect(controller.text, 'ni');
+
+    controller.value = const TextEditingValue(
+      text: '你',
+      selection: TextSelection.collapsed(offset: 1),
+    );
+    await tester.pump();
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(parentSawEscapeDown, 1);
+    expect(controller.text, isEmpty);
+  });
 }
