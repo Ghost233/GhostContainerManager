@@ -506,7 +506,7 @@ final List<ToolCatalogEntry> kubernetesCatalog = <ToolCatalogEntry>[
     description:
         '只读读取本机 Kubernetes 单个资源的原始 JSON 对象（含 metadata.uid 与 metadata.resourceVersion）。'
         'Secret 的 data 与 stringData 默认脱敏为 [REDACTED] 并移除 last-applied-configuration 注解；'
-        '仅在显式传 includeSecretData: true 时返回明文/原始值。',
+        '仅在通过 gcm_call 显式传 includeSecretData: true 时返回明文/原始值（gcm_query 会拒绝，且禁止读取系统命名空间 Secret 明文）。',
     inputSchema: JsonObject(
       properties: <String, JsonSchema>{
         'kind': JsonString(

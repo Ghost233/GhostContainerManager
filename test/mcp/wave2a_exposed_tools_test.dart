@@ -754,18 +754,85 @@ void main() {
     expect(secretText, isNot(contains('RAW_TOKEN_SECRET')));
     expect(secretText, isNot(contains('SUPER_SECRET_VALUE')));
 
-    // Explicit includeSecretData: true returns raw data.
-    final secretRaw = await queryTool('kubernetes_resource_get', {
+    // gcm_query rejects includeSecretData: true with INVALID_ARGUMENT + gcm_call hint.
+    final secretViaQuery = await queryTool('kubernetes_resource_get', {
       'kind': 'Secret',
       'namespace': 'work',
       'name': 'db-cred',
       'includeSecretData': true,
     });
+    expect(secretViaQuery.isError, isTrue);
+    final secretQueryErr =
+        secretViaQuery.structuredContent!['error'] as Map<String, dynamic>;
+    expect(secretQueryErr['code'], 'INVALID_ARGUMENT');
+    expect(secretQueryErr['hint'] as String, contains('gcm_call'));
+    final secretQueryText = (secretViaQuery.content.single as TextContent).text;
+    expect(secretQueryText, isNot(contains('U1VQRVJfU0VDUkVUX1ZBTFVF')));
+
+    // Explicit includeSecretData: true via gcm_call returns raw data for non-system namespace.
+    final secretRaw = await callTool('kubernetes_resource_get', {
+      'kind': 'Secret',
+      'namespace': 'work',
+      'name': 'db-cred',
+      'includeSecretData': true,
+    });
+    expect(secretRaw.isError, isNot(true));
     expect(
       ((secretRaw.structuredContent!['resource'] as Map)['data']
           as Map)['password'],
       'U1VQRVJfU0VDUkVUX1ZBTFVF',
     );
+
+    // System namespaces forbid includeSecretData: true even via gcm_call, while redacted reads stay allowed.
+    for (final sysNs in const [
+      'kube-system',
+      'kube-public',
+      'kube-node-lease',
+    ]) {
+      k8sSession.objects['/api/v1/namespaces/$sysNs'] = {
+        'metadata': {'name': sysNs, 'uid': 'uid-$sysNs'},
+        'status': {'phase': 'Active'},
+      };
+      k8sSession.objects['/api/v1/namespaces/$sysNs/secrets/sys-cred'] = {
+        'metadata': {
+          'name': 'sys-cred',
+          'namespace': sysNs,
+          'uid': 'sec-$sysNs',
+          'resourceVersion': '1',
+        },
+        'data': {'token': 'U1lTVEVNX1NFQ1JFVA=='},
+      };
+      final sysDenied = await callTool('kubernetes_resource_get', {
+        'kind': 'Secret',
+        'namespace': sysNs,
+        'name': 'sys-cred',
+        'includeSecretData': true,
+      });
+      expect(sysDenied.isError, isTrue, reason: sysNs);
+      expect(
+        (sysDenied.structuredContent!['error'] as Map)['code'],
+        'PERMISSION_DENIED',
+        reason: sysNs,
+      );
+      expect(
+        (sysDenied.content.single as TextContent).text,
+        isNot(contains('U1lTVEVNX1NFQ1JFVA==')),
+        reason: sysNs,
+      );
+
+      final sysRedacted = await queryTool('kubernetes_resource_get', {
+        'kind': 'Secret',
+        'namespace': sysNs,
+        'name': 'sys-cred',
+      });
+      expect(sysRedacted.isError, isNot(true), reason: sysNs);
+      expect(
+        ((sysRedacted.structuredContent!['resource'] as Map)['data']
+            as Map)['token'],
+        '[REDACTED]',
+        reason: sysNs,
+      );
+    }
 
     // 4. kubernetes_workload_scale
     final scaled = await callTool('kubernetes_workload_scale', {

@@ -171,6 +171,8 @@ void main() {
         'compose_down': (false, true, true),
         'project_init': (false, false, false),
         'project_reclaim': (false, true, true),
+        'project_publish': (false, true, true),
+        'directory_unregister': (false, true, true),
         'registry_stop': (false, true, true),
       };
       for (final sample in expected.entries) {
@@ -868,6 +870,47 @@ void main() {
               .cast<String, dynamic>();
       expect(qRejectError['code'], 'INVALID_ARGUMENT');
       expect(qRejectError['hint'] as String, contains('gcm_call'));
+    });
+
+    test('gcm_help tool/tools 拒绝未接线工具，gcm_call 归一整数型 double 参数', () async {
+      await initialize();
+      final missingOne = await callTool('gcm_help', <String, dynamic>{
+        'tool': 'image_list',
+      });
+      expect(missingOne['isError'], isTrue);
+      final missingOneErr =
+          ((missingOne['structuredContent'] as Map)['error'] as Map)
+              .cast<String, dynamic>();
+      expect(missingOneErr['code'], 'NOT_FOUND');
+      expect(missingOneErr['hint'] as String, isNot(contains('image_list')));
+
+      final missingBatch = await callTool('gcm_help', <String, dynamic>{
+        'tools': ['system_status', 'image_list'],
+      });
+      expect(missingBatch['isError'], isTrue);
+      expect(
+        ((missingBatch['structuredContent'] as Map)['error'] as Map)['code'],
+        'NOT_FOUND',
+      );
+
+      final created = await callTool('gcm_call', <String, dynamic>{
+        'tool': 'container_create',
+        'arguments': <String, dynamic>{
+          'image': 'alpine:latest',
+          'name': 'double-int-test',
+          'ports': <Object?>[
+            <String, Object?>{'host': 8080.0, 'container': 80.0},
+          ],
+        },
+      });
+      expect(created['isError'], isNot(true));
+
+      final listed = await callTool('gcm_query', <String, dynamic>{
+        'tool': 'container_list',
+        'arguments': <String, dynamic>{'limit': 1.0, 'offset': 0.0},
+      });
+      expect(listed['isError'], isNot(true));
+      expect((listed['structuredContent'] as Map)['returned'], 1);
     });
   });
 }

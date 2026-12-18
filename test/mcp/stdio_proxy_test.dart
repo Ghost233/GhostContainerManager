@@ -316,4 +316,468 @@ void main() {
       Uri.parse('http://127.0.0.1:35731/mcp'),
     );
   });
+
+  test('resolveMcpEndpoint 校验 loopback http URL 与 pid 存活', () async {
+    final tempDir = await Directory.systemTemp.createTemp('gcm-ep-val-');
+    addTearDown(() => tempDir.delete(recursive: true));
+
+    // Reject non-http, non-loopback, and userinfo URLs.
+    for (final badUrl in const [
+      'https://127.0.0.1:41234/mcp',
+      'http://192.168.1.5:41234/mcp',
+      'http://127.0.0.1:41234@evil.example/mcp',
+      'file:///etc/passwd',
+    ]) {
+      final f = File('${tempDir.path}/bad.json')
+        ..writeAsStringSync(jsonEncode({'url': badUrl, 'port': 41234}));
+      expect(
+        resolveMcpEndpoint([], defaultEndpointFile: f, environment: {}),
+        Uri.parse('http://127.0.0.1:35731/mcp'),
+        reason: 'default file with $badUrl must fall back',
+      );
+      expect(
+        () => resolveMcpEndpoint(['--endpoint-file', f.path], environment: {}),
+        throwsFormatException,
+        reason: 'explicit --endpoint-file with $badUrl must throw',
+      );
+    }
+
+    // Accept localhost and [::1] with alive PID.
+    final ipv6File = File('${tempDir.path}/ipv6.json')
+      ..writeAsStringSync(
+        jsonEncode({'url': 'http://[::1]:43210/mcp', 'pid': pid}),
+      );
+    expect(
+      resolveMcpEndpoint([], defaultEndpointFile: ipv6File, environment: {}),
+      Uri.parse('http://[::1]:43210/mcp'),
+    );
+
+    // Stale file with dead PID is ignored (both injected check and real exited PID).
+    final staleFile = File('${tempDir.path}/stale.json')
+      ..writeAsStringSync(
+        jsonEncode({'url': 'http://127.0.0.1:44444/mcp', 'pid': 123456}),
+      );
+    expect(
+      resolveMcpEndpoint(
+        ['--endpoint-file', staleFile.path],
+        environment: {},
+        isPidAlive: (_) => false,
+      ),
+      Uri.parse('http://127.0.0.1:35731/mcp'),
+    );
+
+    final exited = await Process.start('/usr/bin/true', const []);
+    final deadPid = exited.pid;
+    await exited.exitCode;
+    final realStale = File('${tempDir.path}/real-stale.json')
+      ..writeAsStringSync(
+        jsonEncode({'url': 'http://127.0.0.1:45555/mcp', 'pid': deadPid}),
+      );
+    expect(
+      resolveMcpEndpoint([], defaultEndpointFile: realStale, environment: {}),
+      Uri.parse('http://127.0.0.1:35731/mcp'),
+    );
+  });
+
+  test('流水线 initialize + notifications/initialized + ping 严格串行初始化', () async {
+    final initStarted = Completer<void>();
+    final releaseInit = Completer<void>();
+    final received = <({String? method, String? sessionId})>[];
+    final mockHttp = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => mockHttp.close(force: true));
+
+    mockHttp.listen((req) async {
+      final body = await utf8.decoder.bind(req).join();
+      if (req.method == 'DELETE') {
+        req.response.statusCode = 200;
+        await req.response.close();
+        return;
+      }
+      final rpc = jsonDecode(body) as Map<String, dynamic>;
+      final method = rpc['method'] as String?;
+      received.add((
+        method: method,
+        sessionId: req.headers.value('mcp-session-id'),
+      ));
+      if (method == 'initialize') {
+        if (!initStarted.isCompleted) initStarted.complete();
+        await releaseInit.future;
+        req.response.headers.set('mcp-session-id', 'sess-pipe');
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': rpc['id'],
+            'result': {'protocolVersion': '2025-06-18'},
+          }),
+        );
+      } else if (method == 'notifications/initialized') {
+        req.response.statusCode = 202;
+      } else {
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(
+          jsonEncode({'jsonrpc': '2.0', 'id': rpc['id'], 'result': {}}),
+        );
+      }
+      await req.response.close();
+    });
+
+    final input = StreamController<List<int>>();
+    final emitted = <String>[];
+    final proxy = McpStdioProxy(port: mockHttp.port);
+    final runFuture = proxy.run(input: input.stream, onLine: emitted.add);
+
+    input.add(
+      utf8.encode(
+        '${jsonEncode({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}})}\n'
+        '${jsonEncode({'jsonrpc': '2.0', 'method': 'notifications/initialized'})}\n'
+        '${jsonEncode({'jsonrpc': '2.0', 'id': 2, 'method': 'ping'})}\n',
+      ),
+    );
+    await input.close();
+
+    await initStarted.future;
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(received.map((r) => r.method), ['initialize']);
+
+    releaseInit.complete();
+    await runFuture;
+
+    expect(received.map((r) => r.method), [
+      'initialize',
+      'notifications/initialized',
+      'ping',
+    ]);
+    expect(received[1].sessionId, 'sess-pipe');
+    expect(received[2].sessionId, 'sess-pipe');
+    expect(emitted.length, 2);
+  });
+
+  test(
+    '404 / 400(session) / 重启连接拒绝时重读端点并重放 initialize+initialized 重试一次',
+    () async {
+      Future<(HttpServer, List<String>)> startMock({
+        required String sessionId,
+        bool Function(int callNum)? fail404,
+        bool Function(int callNum)? fail400Session,
+      }) async {
+        final log = <String>[];
+        var callNum = 0;
+        final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => http.close(force: true));
+        http.listen((req) async {
+          final body = await utf8.decoder.bind(req).join();
+          if (req.method == 'DELETE') {
+            req.response.statusCode = 200;
+            await req.response.close();
+            return;
+          }
+          final rpc = jsonDecode(body) as Map<String, dynamic>;
+          final method = rpc['method'] as String;
+          log.add('$method:${req.headers.value('mcp-session-id') ?? '-'}');
+          if (method == 'initialize') {
+            req.response.headers.set('mcp-session-id', sessionId);
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'id': rpc['id'],
+                'result': {'protocolVersion': '2025-06-18'},
+              }),
+            );
+          } else if (method == 'notifications/initialized') {
+            req.response.statusCode = 202;
+          } else {
+            callNum++;
+            if (fail404?.call(callNum) == true) {
+              req.response.statusCode = 404;
+              req.response.write('Session not found');
+            } else if (fail400Session?.call(callNum) == true) {
+              req.response.statusCode = 400;
+              req.response.write('Bad Request: No valid session ID provided');
+            } else {
+              req.response.headers.contentType = ContentType.json;
+              req.response.write(
+                jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': rpc['id'],
+                  'result': {'session': sessionId},
+                }),
+              );
+            }
+          }
+          await req.response.close();
+        });
+        return (http, log);
+      }
+
+      final (s1, log1) = await startMock(
+        sessionId: 's1',
+        fail404: (n) => n == 1,
+      );
+      final (s2, log2) = await startMock(
+        sessionId: 's2',
+        fail400Session: (n) => n == 2,
+      );
+      final (s3, log3) = await startMock(sessionId: 's3');
+
+      var activeEndpoint = Uri.parse('http://127.0.0.1:${s1.port}/mcp');
+      final proxy = McpStdioProxy(
+        endpoint: activeEndpoint,
+        resolveEndpoint: () => activeEndpoint,
+      );
+      addTearDown(proxy.close);
+
+      final emitted = <String>[];
+      final initOut = await proxy.forward(
+        jsonEncode({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'}),
+      );
+      expect(initOut, isNotNull);
+      await proxy.forward(
+        jsonEncode({'jsonrpc': '2.0', 'method': 'notifications/initialized'}),
+      );
+
+      // Switch endpoint file target to s2; s1 returns 404 -> proxy recovers onto s2.
+      activeEndpoint = Uri.parse('http://127.0.0.1:${s2.port}/mcp');
+      final res1 = await proxy.forward(
+        jsonEncode({'jsonrpc': '2.0', 'id': 2, 'method': 'ping'}),
+      );
+      emitted.add(res1!);
+      expect((jsonDecode(res1) as Map)['id'], 2);
+      expect(((jsonDecode(res1) as Map)['result'] as Map)['session'], 's2');
+      expect(log2, ['initialize:-', 'notifications/initialized:s2', 'ping:s2']);
+
+      // s2 returns 400 mentioning session on call 2 -> proxy recovers onto s2 again.
+      final res2 = await proxy.forward(
+        jsonEncode({'jsonrpc': '2.0', 'id': 3, 'method': 'ping'}),
+      );
+      expect(((jsonDecode(res2!) as Map)['result'] as Map)['session'], 's2');
+
+      // Stop s2 and point endpoint to s3 -> stale keep-alive / connection refused triggers recovery onto s3.
+      await s2.close(force: true);
+      activeEndpoint = Uri.parse('http://127.0.0.1:${s3.port}/mcp');
+      final res3 = await proxy.forward(
+        jsonEncode({'jsonrpc': '2.0', 'id': 4, 'method': 'ping'}),
+      );
+      expect(res3, isNotNull);
+      expect(
+        ((jsonDecode(res3!) as Map)['result'] as Map?)?['session'],
+        's3',
+        reason: res3,
+      );
+      expect(log3, ['initialize:-', 'notifications/initialized:s3', 'ping:s3']);
+
+      // Fresh-socket connection refused (no keep-alive) also triggers recovery.
+      final (s4, log4) = await startMock(sessionId: 's4');
+      await s3.close(force: true);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      activeEndpoint = Uri.parse('http://127.0.0.1:${s4.port}/mcp');
+      final res4 = await proxy.forward(
+        jsonEncode({'jsonrpc': '2.0', 'id': 5, 'method': 'ping'}),
+      );
+      expect(
+        ((jsonDecode(res4!) as Map)['result'] as Map?)?['session'],
+        's4',
+        reason: res4,
+      );
+      expect(log4, ['initialize:-', 'notifications/initialized:s4', 'ping:s4']);
+      expect(log1, ['initialize:-', 'notifications/initialized:s1', 'ping:s1']);
+    },
+  );
+
+  test('持续 404 不陷入无限重试循环，仅恢复一次后返回错误', () async {
+    var initCount = 0;
+    final mockHttp = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => mockHttp.close(force: true));
+    mockHttp.listen((req) async {
+      final body = await utf8.decoder.bind(req).join();
+      if (req.method == 'DELETE') {
+        req.response.statusCode = 200;
+        await req.response.close();
+        return;
+      }
+      final rpc = jsonDecode(body) as Map<String, dynamic>;
+      if (rpc['method'] == 'initialize') {
+        initCount++;
+        req.response.headers.set('mcp-session-id', 's-$initCount');
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(
+          jsonEncode({'jsonrpc': '2.0', 'id': rpc['id'], 'result': {}}),
+        );
+      } else {
+        req.response.statusCode = 404;
+        req.response.write('still gone');
+      }
+      await req.response.close();
+    });
+
+    final proxy = McpStdioProxy(port: mockHttp.port);
+    addTearDown(proxy.close);
+    await proxy.forward(
+      jsonEncode({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'}),
+    );
+    final err = await proxy.forward(
+      jsonEncode({'jsonrpc': '2.0', 'id': 7, 'method': 'ping'}),
+    );
+    expect(initCount, 2); // initial + exactly one replay
+    expect((jsonDecode(err!) as Map)['id'], 7);
+    expect(
+      ((jsonDecode(err) as Map)['error'] as Map)['message'],
+      contains('404'),
+    );
+  });
+
+  test(
+    '非会话类 HTTP 400（Parse error）不触发重连，且 close() 对挂起 DELETE 有 2s 超时',
+    () async {
+      var initCount = 0;
+      final deleteRelease = Completer<void>();
+      addTearDown(() {
+        if (!deleteRelease.isCompleted) deleteRelease.complete();
+      });
+      final mockHttp = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => mockHttp.close(force: true));
+      mockHttp.listen((req) async {
+        final body = await utf8.decoder.bind(req).join();
+        if (req.method == 'DELETE') {
+          await deleteRelease.future;
+          try {
+            await req.response.close();
+          } on Object {
+            // Proxy timed out and closed.
+          }
+          return;
+        }
+        final rpc = jsonDecode(body) as Map<String, dynamic>;
+        if (rpc['method'] == 'initialize') {
+          initCount++;
+          req.response.headers.set('mcp-session-id', 's-$initCount');
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(
+            jsonEncode({'jsonrpc': '2.0', 'id': rpc['id'], 'result': {}}),
+          );
+        } else {
+          req.response.statusCode = 400;
+          req.response.write('Parse error');
+        }
+        await req.response.close();
+      });
+
+      final proxy = McpStdioProxy(port: mockHttp.port);
+      await proxy.forward(
+        jsonEncode({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'}),
+      );
+      final err = await proxy.forward(
+        jsonEncode({'jsonrpc': '2.0', 'id': 8, 'method': 'ping'}),
+      );
+      expect(initCount, 1);
+      expect(
+        ((jsonDecode(err!) as Map)['error'] as Map)['message'],
+        contains('Parse error'),
+      );
+
+      final sw = Stopwatch()..start();
+      await proxy.close().timeout(const Duration(seconds: 4));
+      sw.stop();
+      expect(sw.elapsed, lessThan(const Duration(seconds: 4)));
+    },
+  );
+
+  test('EOF 中止挂起请求不僵死，非 200 通知不回错，多行响应归一为单行 NDJSON，非法 UTF-8 与非 String protocolVersion 安全', () async {
+    final hangReleased = Completer<void>();
+    addTearDown(() {
+      if (!hangReleased.isCompleted) hangReleased.complete();
+    });
+    final mockHttp = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => mockHttp.close(force: true));
+    mockHttp.listen((req) async {
+      final body = await const Utf8Decoder(allowMalformed: true)
+          .bind(req)
+          .join();
+      if (req.method == 'DELETE') {
+        req.response.statusCode = 200;
+        await req.response.close();
+        return;
+      }
+      final rpc = jsonDecode(body) as Map<String, dynamic>;
+      switch (rpc['method']) {
+        case 'notifications/fail':
+          req.response.statusCode = 500;
+          req.response.write('boom');
+          await req.response.close();
+        case 'multiline_json':
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(
+            '{\n  "jsonrpc": "2.0",\n  "id": 10,\n  "result": {"protocolVersion": 123, "ok": true}\n}\n',
+          );
+          await req.response.close();
+        case 'multiline_sse_bad_json':
+          req.response.headers.contentType = ContentType(
+            'text',
+            'event-stream',
+          );
+          req.response.add(<int>[
+            ...utf8.encode('data: not-json-line1\ndata: line2'),
+            0xff,
+            0xfe,
+            ...utf8.encode('\r\n\n'),
+          ]);
+          await req.response.close();
+        case 'hang':
+          await hangReleased.future;
+          try {
+            await req.response.close();
+          } on Object {
+            // Client already aborted on EOF.
+          }
+      }
+    });
+
+    final proxy = McpStdioProxy(
+      port: mockHttp.port,
+      eofGraceTimeout: const Duration(milliseconds: 100),
+    );
+    addTearDown(proxy.close);
+
+    // Non-200 notification produces no stdout line.
+    expect(
+      await proxy.forward(
+        jsonEncode({'jsonrpc': '2.0', 'method': 'notifications/fail'}),
+      ),
+      isNull,
+    );
+
+    // Pretty-printed JSON with non-String protocolVersion becomes single-line valid JSON.
+    final singleJson = await proxy.forward(
+      jsonEncode({'jsonrpc': '2.0', 'id': 10, 'method': 'multiline_json'}),
+    );
+    expect(singleJson, isNotNull);
+    expect(singleJson!, isNot(contains('\n')));
+    expect(singleJson, isNot(contains('\r')));
+    expect((jsonDecode(singleJson) as Map)['id'], 10);
+
+    // Multiline non-JSON SSE with malformed UTF-8 is normalized without throwing.
+    final singleSse = await proxy.forward(
+      jsonEncode({
+        'jsonrpc': '2.0',
+        'id': 11,
+        'method': 'multiline_sse_bad_json',
+      }),
+    );
+    expect(singleSse, isNotNull);
+    expect(singleSse!, isNot(contains('\n')));
+    expect(singleSse, isNot(contains('\r')));
+
+    // EOF with hung in-flight POST aborts cleanly within grace timeout.
+    final input = StreamController<List<int>>();
+    final emitted = <String>[];
+    final runFuture = proxy.run(input: input.stream, onLine: emitted.add);
+    input.add(
+      utf8.encode(
+        '${jsonEncode({'jsonrpc': '2.0', 'id': 99, 'method': 'hang'})}\n',
+      ),
+    );
+    await input.close();
+    await runFuture.timeout(const Duration(seconds: 2));
+  });
 }

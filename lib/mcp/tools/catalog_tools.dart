@@ -190,14 +190,17 @@ void registerCatalogTools(
       }
 
       if (tool != null) {
-        final definition = tool.isEmpty ? null : _helpToolRegistry.lookup(tool);
+        final definition =
+            tool.isEmpty || !businessTools.tools.containsKey(tool)
+            ? null
+            : _helpToolRegistry.lookup(tool);
         if (definition == null) {
           return _catalogError(
             GcmErrorCode.notFound,
             '未知工具：$tool',
             hint: _unknownToolHint(
               tool,
-              kToolCatalog.map((e) => e.name),
+              businessTools.tools.keys,
               includeAll: true,
             ),
           );
@@ -222,7 +225,8 @@ void registerCatalogTools(
       if (toolsList != null) {
         final definitions = <Map<String, Object?>>[];
         for (final name in toolsList) {
-          final definition = name.isEmpty
+          final definition =
+              name.isEmpty || !businessTools.tools.containsKey(name)
               ? null
               : _helpToolRegistry.lookup(name);
           if (definition == null) {
@@ -231,7 +235,7 @@ void registerCatalogTools(
               '未知工具：$name',
               hint: _unknownToolHint(
                 name,
-                kToolCatalog.map((e) => e.name),
+                businessTools.tools.keys,
                 includeAll: true,
               ),
             );
@@ -398,6 +402,17 @@ Future<CallToolResult> _dispatchToolCall(
       '$entryName 的 arguments 必须是对象。',
     );
   }
+  if (readOnlyOnly &&
+      tool == 'kubernetes_resource_get' &&
+      toolArgs['includeSecretData'] == true) {
+    return _catalogError(
+      GcmErrorCode.invalidArgument,
+      '不能通过 gcm_query 读取 Secret 明文数据（includeSecretData=true）。',
+      hint:
+          '请改用 gcm_call({tool: "kubernetes_resource_get", arguments: ...})；'
+          '若仅需查看脱敏后的 Secret 元数据，请省略 includeSecretData 或设为 false。',
+    );
+  }
   final inputSchema = definition.inputSchema;
   if (inputSchema != null) {
     try {
@@ -415,7 +430,40 @@ Future<CallToolResult> _dispatchToolCall(
       );
     }
   }
-  return definition.callback(toolArgs, extra);
+  final normalizedArgs = _normalizeWholeNumberDoublesMap(toolArgs);
+  return definition.callback(normalizedArgs, extra);
+}
+
+const double _minInt64AsDouble = -9223372036854775808.0;
+const double _maxInt64ExclusiveAsDouble = 9223372036854775808.0;
+
+Map<String, dynamic> _normalizeWholeNumberDoublesMap(
+  Map<String, dynamic> map,
+) => <String, dynamic>{
+  for (final entry in map.entries)
+    entry.key: _normalizeWholeNumberDoubles(entry.value),
+};
+
+Object? _normalizeWholeNumberDoubles(Object? value) {
+  if (value is double) {
+    if (value.isFinite &&
+        value == value.truncateToDouble() &&
+        value >= _minInt64AsDouble &&
+        value < _maxInt64ExclusiveAsDouble) {
+      return value.toInt();
+    }
+    return value;
+  }
+  if (value is Map) {
+    return <String, dynamic>{
+      for (final entry in value.entries)
+        '${entry.key}': _normalizeWholeNumberDoubles(entry.value),
+    };
+  }
+  if (value is List) {
+    return value.map(_normalizeWholeNumberDoubles).toList();
+  }
+  return value;
 }
 
 String _validationHint(String tool, JsonObject inputSchema) {

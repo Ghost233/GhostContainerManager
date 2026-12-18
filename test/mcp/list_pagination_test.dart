@@ -12,6 +12,7 @@ import 'package:ghost_container_manager/mcp/tools/container_tools.dart';
 import 'package:ghost_container_manager/mcp/tools/image_tools.dart';
 import 'package:ghost_container_manager/mcp/tools/mount_tools.dart';
 import 'package:ghost_container_manager/mcp/tools/network_tools.dart';
+import 'package:ghost_container_manager/mcp/tools/pagination.dart';
 import 'package:ghost_container_manager/mcp/tools/project_tools.dart';
 import 'package:ghost_container_manager/services/compose_service.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
@@ -518,6 +519,35 @@ void main() {
       final data = structured(result);
       expect(data['totalTools'], greaterThan(0));
       expect(data['domains'], isA<Map>());
+    });
+  });
+
+  group('整数型浮点分页参数兼容', () {
+    test('listPageArguments 接受整数型 double 并忽略非整数小数', () {
+      expect(listPageArguments({'limit': 10.0, 'offset': 2.0}), (
+        limit: 10,
+        offset: 2,
+      ));
+      expect(listPageArguments({'limit': 10.5, 'offset': -1.0}), (
+        limit: listDefaultLimit,
+        offset: 0,
+      ));
+    });
+
+    test('container_list 通过 gcm_call 传 2.0 / 1.0 正常分页不重置', () async {
+      await initialize();
+      final data = structured(
+        await callTool('container_list', <String, dynamic>{
+          'limit': 2.0,
+          'offset': 1.0,
+        }),
+      );
+      expect(data['returned'], 2);
+      expect(data['hasMore'], isFalse);
+      expect(
+        (data['containers'] as List).map((c) => (c as Map)['id']).toList(),
+        ['mid', 'zeta'],
+      );
     });
   });
 }
