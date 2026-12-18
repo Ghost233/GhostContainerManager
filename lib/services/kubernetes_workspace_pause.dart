@@ -10,7 +10,18 @@ extension KubernetesWorkspacePower on KubernetesService {
     bool Function() approvalCurrent,
   ) async {
     final resume = action == WorkspacePowerAction.resume;
-    final desired = resume ? expected['originalReplicas'] as int : 0;
+    final kind = expected['kind'];
+    if (kind is! String ||
+        !const {'Deployment', 'StatefulSet', 'CronJob'}.contains(kind)) {
+      return (saved: null, reason: 'capabilityUnavailable', failed: false);
+    }
+    final isCronJob = kind == 'CronJob';
+    final desired = isCronJob
+        ? 0
+        : (resume ? expected['originalReplicas'] as int : 0);
+    final desiredSuspend = isCronJob
+        ? (resume ? (expected['originalSuspend'] as bool? ?? false) : true)
+        : false;
     var submitted = false;
     ({Map<String, Object?>? saved, String? reason, bool failed}) result(
       String reason, {
@@ -27,7 +38,7 @@ extension KubernetesWorkspacePower on KubernetesService {
         final namespace = _text(expected['namespace']);
         final path = _releaseObjectPath(
           namespace,
-          'Deployment',
+          kind,
           _text(expected['reference']),
         );
         Future<Map<String, Object?>?> validate() async {
@@ -41,6 +52,7 @@ extension KubernetesWorkspacePower on KubernetesService {
               .where(
                 (row) => const [
                   'id',
+                  'kind',
                   'targetId',
                   'namespace',
                   'namespaceUid',
@@ -89,37 +101,44 @@ extension KubernetesWorkspacePower on KubernetesService {
             'uid': uid,
             'resourceVersion': _text(current['resourceVersion']),
           },
-          'spec': {'replicas': desired},
+          'spec': isCronJob
+              ? {'suspend': desiredSuspend}
+              : {'replicas': desired},
         });
-        final applied = _CleanupKubeObject('Deployment', reply);
+        final applied = _CleanupKubeObject(kind, reply);
         final generation = applied.metadata['generation'];
+        final specMatches = isCronJob
+            ? (applied.spec['suspend'] == true) == desiredSuspend
+            : applied.spec['replicas'] == desired;
         if (applied.uid != uid ||
-            applied.spec['replicas'] != desired ||
-            _deploymentSpecDigest(applied) != expected['specDigest'] ||
+            !specMatches ||
+            _workloadSpecDigest(applied) != expected['specDigest'] ||
             generation is! int ||
             generation <= (expected['generation'] as int)) {
           return result('scaleUnverified');
         }
-        final appliedState = _deploymentPowerState(applied);
+        final appliedState = _workloadPowerState(applied);
         for (var attempt = 0; attempt < 32; attempt++) {
-          final live = _CleanupKubeObject(
-            'Deployment',
-            await session.get(path),
-          );
-          final state = _deploymentPowerState(live);
+          final live = _CleanupKubeObject(kind, await session.get(path));
+          final state = _workloadPowerState(live);
           if (live.uid != uid ||
               live.metadata['deletionTimestamp'] != null ||
               state.entries.any((row) => row.value != appliedState[row.key])) {
             return result('stateChanged');
           }
-          if (resume ||
-              (_deploymentScaleObserved(live, generation, desired) &&
-                  !await _deploymentHasPods(
-                    session,
-                    namespace,
-                    live,
-                    expected,
-                  ))) {
+          final settled =
+              resume ||
+              (isCronJob
+                  ? _array(live.status['active'] ?? const []).isEmpty &&
+                        !await _cronJobHasActiveJobs(session, namespace, live)
+                  : _deploymentScaleObserved(live, generation, desired) &&
+                        !await _workloadHasPods(
+                          session,
+                          namespace,
+                          live,
+                          expected,
+                        ));
+          if (settled) {
             final ns = await session.get('/api/v1/namespaces/$namespace');
             if (_object(ns['metadata'])['uid'] != expected['namespaceUid']) {
               return result('namespaceChanged');
@@ -128,11 +147,14 @@ extension KubernetesWorkspacePower on KubernetesService {
               saved: {
                 ...expected,
                 ...state,
-                'action': 'restoreDeploymentReplicas',
+                'action': isCronJob
+                    ? 'resumeCronJob'
+                    : 'restoreDeploymentReplicas',
                 'state': resume ? 'replicasRestored' : 'stopped',
                 'cascade': <String>[],
                 'children': const [],
-                if (live.status['observedGeneration'] == generation) ...{
+                if (!isCronJob &&
+                    live.status['observedGeneration'] == generation) ...{
                   'replicas': live.status['replicas'] ?? 0,
                   'readyReplicas': live.status['readyReplicas'] ?? 0,
                 },
@@ -159,14 +181,24 @@ extension KubernetesWorkspacePower on KubernetesService {
   }
 }
 
-Map<String, Object?> _deploymentPowerState(_CleanupKubeObject item) => {
+Map<String, Object?> _workloadPowerState(_CleanupKubeObject item) => {
   'generation': item.metadata['generation'],
-  'desiredReplicas': item.spec['replicas'],
-  'specDigest': _deploymentSpecDigest(item),
+  'desiredReplicas': item.kind == 'CronJob'
+      ? (item.spec['suspend'] == true ? 0 : 1)
+      : item.spec['replicas'],
+  if (item.kind == 'CronJob') 'suspended': item.spec['suspend'] == true,
+  'specDigest': _workloadSpecDigest(item),
 };
 
-String _deploymentSpecDigest(_CleanupKubeObject item) => sha256
-    .convert(utf8.encode(jsonEncode({...item.spec}..remove('replicas'))))
+String _workloadSpecDigest(_CleanupKubeObject item) => sha256
+    .convert(
+      utf8.encode(
+        jsonEncode(
+          {...item.spec}
+            ..remove(item.kind == 'CronJob' ? 'suspend' : 'replicas'),
+        ),
+      ),
+    )
     .toString();
 
 bool _deploymentScaleObserved(
@@ -178,32 +210,60 @@ bool _deploymentScaleObserved(
     (item.status['replicas'] ?? 0) == desired &&
     (item.status['terminatingReplicas'] ?? 0) == 0;
 
-Future<bool> _deploymentHasPods(
+Future<bool> _workloadHasPods(
   KubernetesReadSession session,
   String namespace,
-  _CleanupKubeObject deployment,
+  _CleanupKubeObject workload,
   Map<String, Object?> expected,
 ) async {
-  final inventories = await Future.wait([
-    KubernetesService._list(
+  final List<Map<String, dynamic>> replicaSets;
+  final List<Map<String, dynamic>> pods;
+  if (workload.kind == 'Deployment') {
+    final inventories = await Future.wait([
+      KubernetesService._list(
+        session,
+        '/apis/apps/v1/namespaces/$namespace/replicasets',
+      ),
+      KubernetesService._list(session, '/api/v1/namespaces/$namespace/pods'),
+    ]);
+    replicaSets = inventories[0];
+    pods = inventories[1];
+  } else {
+    replicaSets = const [];
+    pods = await KubernetesService._list(
       session,
-      '/apis/apps/v1/namespaces/$namespace/replicasets',
-    ),
-    KubernetesService._list(session, '/api/v1/namespaces/$namespace/pods'),
-  ]);
+      '/api/v1/namespaces/$namespace/pods',
+    );
+  }
   final objects = [
-    deployment,
-    ...inventories[0].map((row) => _CleanupKubeObject('ReplicaSet', row)),
+    workload,
+    ...replicaSets.map((row) => _CleanupKubeObject('ReplicaSet', row)),
   ];
   final previous = (expected['children'] as List).whereType<Map>();
-  return inventories[1].any((row) {
+  return pods.any((row) {
     final pod = _CleanupKubeObject('Pod', row);
-    return _deploymentOwner(pod, objects) == deployment ||
+    return _workloadOwner(pod, objects) == workload ||
         previous.any(
           (child) =>
               (child['kind'] == 'Pod' && child['identity'] == pod.uid) ||
               (child['kind'] == 'ReplicaSet' &&
                   pod.owners.any((owner) => owner['uid'] == child['identity'])),
         );
+  });
+}
+
+Future<bool> _cronJobHasActiveJobs(
+  KubernetesReadSession session,
+  String namespace,
+  _CleanupKubeObject cronJob,
+) async {
+  final jobs = await KubernetesService._list(
+    session,
+    '/apis/batch/v1/namespaces/$namespace/jobs',
+  );
+  final owners = [cronJob];
+  return jobs.any((row) {
+    final job = _CleanupKubeObject('Job', row);
+    return _workloadOwner(job, owners) == cronJob && _isActiveJob(job);
   });
 }

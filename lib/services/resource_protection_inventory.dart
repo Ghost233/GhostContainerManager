@@ -146,7 +146,7 @@ extension ResourceProtectionInventory on ProjectCleanup {
       );
     }
     final kube = await _resourceRead(
-      () async => kubernetes?.readImageReferences(),
+      () async => kubernetes?.readImageReferences(registry: registry),
     );
     for (final entry in evidence.entries) {
       final id = entry.key;

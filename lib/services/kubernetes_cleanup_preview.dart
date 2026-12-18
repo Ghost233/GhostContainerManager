@@ -407,6 +407,7 @@ class _KubernetesCleanupPreview {
       groups,
       directoryProtection ??
           (unavailable.length == failures ? null : 'inventoryIncomplete'),
+      reportFailure: report,
     );
   }
 
@@ -646,9 +647,25 @@ Map<String, Object?> _kubeRow(
 Map<String, dynamic> _optionalObject(Object? value) =>
     value == null ? const {} : _object(value);
 
+Map<String, dynamic> _sanitizeCleanupObject(
+  String kind,
+  Map<String, dynamic> raw,
+) {
+  if (kind != 'Secret' ||
+      (!raw.containsKey('data') && !raw.containsKey('stringData'))) {
+    return raw;
+  }
+  return <String, dynamic>{
+    for (final entry in raw.entries)
+      if (entry.key != 'data' && entry.key != 'stringData')
+        entry.key: entry.value,
+  };
+}
+
 class _CleanupKubeObject {
-  _CleanupKubeObject(this.kind, this.raw)
-    : metadata = _object(raw['metadata']),
+  _CleanupKubeObject(this.kind, Map<String, dynamic> raw)
+    : raw = _sanitizeCleanupObject(kind, raw),
+      metadata = _object(raw['metadata']),
       name = _text(_object(raw['metadata'])['name']),
       uid = _text(_object(raw['metadata'])['uid']);
 
@@ -801,6 +818,23 @@ class _CleanupKubeObject {
         for (final path in _array(http['paths'] ?? const []).map(_object)) {
           backend(path['backend']);
         }
+      }
+      for (final tls in _array(spec['tls'] ?? const []).map(_object)) {
+        add('Secret', tls['secretName']);
+      }
+    }
+    if (kind == 'HorizontalPodAutoscaler') {
+      final target = _optionalObject(spec['scaleTargetRef']);
+      if (target['kind'] case final String targetKind) {
+        add(targetKind, target['name']);
+      }
+    }
+    if (kind == 'ServiceAccount') {
+      for (final secret in _array(raw['secrets'] ?? const [])) {
+        source('Secret', secret, 'name');
+      }
+      for (final secret in _array(raw['imagePullSecrets'] ?? const [])) {
+        source('Secret', secret, 'name');
       }
     }
     return refs;

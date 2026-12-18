@@ -1691,4 +1691,80 @@ void main() {
       ),
     );
   });
+
+  test('unregisterDirectory forwards forceUnverifiedLegacy and still blocks verified intents', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-proj-legacy-');
+    addTearDown(() => root.delete(recursive: true));
+    final work = await Directory('${root.path}/workspace').create();
+    final canonical = await work.resolveSymbolicLinks();
+    final storage = File('${root.path}/registry.json');
+    final cid = '2' * 64;
+    final legacyJson = jsonEncode({
+      'version': 1,
+      'entries': {
+        canonical: ['container:$cid'],
+      },
+      'intents': {
+        'legacy-op': {
+          'operationId': 'legacy-op',
+          'directory': canonical,
+          'businessName': 'b',
+          'runtimeName': 'r',
+          'phase': 'created',
+          'shouldStart': false,
+          'containerId': cid,
+        },
+      },
+    });
+    await storage.writeAsString(legacyJson);
+    final registry = DirectoryRegistry(storage);
+    final containers = ContainerService(bridge: bridge);
+    addTearDown(containers.dispose);
+    var changes = 0;
+    final svc = ProjectService(
+      directoryRegistry: registry,
+      cli: FakeProjectCli(),
+      containerService: containers,
+      imageService: ImageService(bridge: bridge),
+      onChanged: () => changes++,
+    );
+
+    await expectLater(
+      svc.unregisterDirectory(canonical, forceUnverifiedLegacy: false),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+    expect(changes, 0);
+
+    await registry.createIntent(
+      operationId: 'verified-op',
+      directory: canonical,
+      businessName: 'v',
+      runtimeName: 'v',
+    );
+    await expectLater(
+      svc.unregisterDirectory(canonical, forceUnverifiedLegacy: true),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+    expect(changes, 0);
+
+    await storage.writeAsString(legacyJson);
+    expect(
+      await svc.unregisterDirectory(canonical, forceUnverifiedLegacy: true),
+      isTrue,
+    );
+    expect(changes, 1);
+    expect(await registry.registeredDirectories(), isEmpty);
+  });
 }

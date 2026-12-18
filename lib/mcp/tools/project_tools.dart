@@ -595,7 +595,12 @@ void registerProjectTools(
     'directory_unregister',
     callback: (args, extra) => guardToolCall(() async {
       final path = args['path'] as String;
-      final removed = await projectService.unregisterDirectory(path);
+      final forceUnverifiedLegacy =
+          (args['forceUnverifiedLegacy'] as bool?) ?? false;
+      final removed = await projectService.unregisterDirectory(
+        path,
+        forceUnverifiedLegacy: forceUnverifiedLegacy,
+      );
       return (
         data: <String, Object?>{'path': path, 'removed': removed},
         summary: removed
