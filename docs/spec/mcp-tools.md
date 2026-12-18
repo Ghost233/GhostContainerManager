@@ -11,7 +11,7 @@ Ghost Container Manager（GCM）内嵌 MCP server，与桌面 UI 共用同一服
 | 工具 | readOnly | destructive | idempotent | 关键参数与说明 |
 | --- | --- | --- | --- | --- |
 | `gcm_help` | `true` | `false` | `true` | `domain`, `query`, `tool`, `tools`。发现业务工具目录、按域或关键字过滤、读取完整 schema 与示例。 |
-| `gcm_query` | `true` | `false` | `true` | `tool*`, `arguments`。增量只读入口。服务端强制校验目标工具 `readOnlyHint == true`；非只读工具返回 `INVALID_ARGUMENT` 并提示改用 `gcm_call`，处理函数不执行。 |
+| `gcm_query` | `true` | `false` | `true` | `tool*`, `arguments`。增量只读入口。服务端强制校验目标工具 `readOnlyHint == true`；非只读工具及携带 `includeSecretData: true` 的 `kubernetes_resource_get` 均返回 `INVALID_ARGUMENT` 并提示改用 `gcm_call`，处理函数不执行。 |
 | `gcm_call` | `false` | `true` | `false` | `tool*`, `arguments`。通用调用入口，可调用全部 124 个业务工具（对只读工具保持向后兼容）。外层保守标记 `destructiveHint: true`（见 [ADR-0003](../adr/0003-conservative-gcm-call-annotation.md)）。 |
 
 ### `gcm_help` 模式与 `catalogRevision`
@@ -47,7 +47,7 @@ Ghost Container Manager（GCM）内嵌 MCP server，与桌面 UI 共用同一服
 - **`Origin` 校验**：默认 `allowedOrigins` 为空集合。携带**任意** `Origin` 头的 HTTP 请求都会被直接拒绝并返回 `403`（`Forbidden: origin not allowed`），不做任意回环 `Origin` 反射；未在白名单内的请求响应会剥离 `access-control-*` 头。
 - **`Host` 校验（DNS 重绑定防护）**：仅允许 `127.0.0.1`、`localhost`、`::1`（含 `[::1]`）或当前绑定的 `host`（可带端口）；缺失或其他 `Host` 返回 `403`。
 - **请求体与会话限额**：`POST`/`PUT` 请求体默认上限 4 MiB（超限返回 `413`）；请求体读取超时默认 30 秒（超时返回 `408`）；并发 HTTP 会话默认上限 64（超出按 LRU 淘汰），空闲 TTL 默认 30 分钟。
-- **Secret 脱敏**：`kubernetes_resource_get` 读取 `Secret` 时，默认将 `data` 与 `stringData` 脱敏为 `[REDACTED]`，并移除 `kubectl.kubernetes.io/last-applied-configuration` 注解；仅显式传 `includeSecretData: true` 时返回原始值。
+- **Secret 脱敏**：`kubernetes_resource_get` 读取 `Secret` 时，默认将 `data` 与 `stringData` 脱敏为 `[REDACTED]`，并移除 `kubectl.kubernetes.io/last-applied-configuration` 注解；`includeSecretData: true` 必须经 `gcm_call` 调用（`gcm_query` 会返回 `INVALID_ARGUMENT` 拒绝），且禁止用于系统命名空间（`kube-system`、`kube-public`、`kube-node-lease`）。
 - **错误与结构化输出**：协议错误留在 JSON-RPC；业务失败返回 `isError: true`，同时在 `content`（JSON 文本）和 `structuredContent` 中给出结构化错误（`code`、`message`、`hint`、`source`）。
 
 ### 分页契约
@@ -167,7 +167,7 @@ Ghost Container Manager（GCM）内嵌 MCP server，与桌面 UI 共用同一服
 | `compose_exec` | `false` | `false` | `file`, `files`, `envFiles`, `profiles`, `projectName`, `path*`, `service*`, `index`, `command*`。在指定服务副本中非交互执行命令；两路输出各最多 64 KiB。 |
 | `compose_logs` | `true` | `false` | `file`, `files`, `envFiles`, `profiles`, `projectName`, `path*`, `service*`, `index`, `tail`, `since`。一次性读取服务日志（`tail` 默认 100），两路输出各最多 64 KiB。 |
 | `compose_stop` | `false` | `false` | `file`, `files`, `envFiles`, `profiles`, `projectName`, `path*`, `service*`。停止指定服务容器并保留容器。 |
-| `compose_down` | `false` | `true` | `file`, `projectName`, `removeOrphans`, `removeVolumes`。停止并移除项目容器与网络（`file` 与 `projectName` 至少一项）。`removeVolumes: true`（默认 `false`）**必须同时提供 `file`**，会永久删除声明的命名卷及关联匿名卷。 |
+| `compose_down` | `false` | `true` | `file`, `path`, `projectName`, `removeOrphans`, `removeVolumes`。停止并移除项目容器与网络（`file` 与 `projectName` 至少一项；指定 `path` 时须提供 `file` 以核对管理目录并加锁）。`removeVolumes: true`（默认 `false`）**必须同时提供 `file`**，会永久删除声明的命名卷及关联匿名卷。 |
 | `compose_detect` | `true` | `false` | 无参数。探测是否已安装可用的 Docker Compose 插件并返回摘要。 |
 | `compose_build` | `false` | `false` | `file`, `files`, `envFiles`, `profiles`, `projectName`, `path`, `services`, `noCache`, `pull`, `buildArgs`, `timeoutSeconds`。构建或重建 Compose 服务镜像（须提供 `file` 或 `files`）。 |
 | `compose_pull` | `false` | `false` | `file`, `files`, `envFiles`, `profiles`, `projectName`, `path`, `services`, `ignorePullFailures`, `policy`, `timeoutSeconds`。拉取服务镜像（须提供 `file` 或 `files`；`policy`: `missing`/`always`）。 |
@@ -187,7 +187,7 @@ Ghost Container Manager（GCM）内嵌 MCP server，与桌面 UI 共用同一服
 | `project_build` | `false` | `false` | `project`, `path`, `name*`, `dockerfile`, `context`, `buildArgs`, `skipTests`, `noCache`。构建 `{prefix}-{name}:latest`（MCP 默认跳过测试）并登记镜像身份；失败返回末 50 行与持久日志路径。 |
 | `project_test` | `false` | `false` | `project`, `path`, `name*`, `command*`。运行一次性测试容器；非零退出作为结果数据返回。 |
 | `project_reclaim` | `false` | `true` | `project`, `path`, `dryRun`, `force`, `approvedImages`。停删项目容器并释放无引用镜像；执行前重查归属、引用与跨项目 `keep`。 |
-| `project_publish` | `false` | `false` | `project`, `path`, `name*`, `deleteLocal`, `expectedImageId`。推送镜像到本机 `127.0.0.1:5056` registry，可选删除本地 tag（受 `keep` 保护）。 |
+| `project_publish` | `false` | `true` | `project`, `path`, `name*`, `deleteLocal`, `expectedImageId`。推送镜像到本机 `127.0.0.1:5056` registry，可选删除本地 tag（受 `keep` 保护）。 |
 | `project_restore` | `false` | `false` | `project`, `path`, `name*`。从本机 registry 拉回并恢复项目镜像 tag。 |
 | `project_resource_record` | `false` | `false` | `project`, `path`, `kind*`, `reference*`, `purpose*`, `taskId`, `dependsOn`, `supersedes`, `temporary`, `resultsCollected`, `keep`。登记或更新资源元数据与留存容器产物收集状态；省略 `keep` 沿用原值。 |
 | `project_cleanup_policy` | `true` | `false` | `path*`。读取目录的 A 级历史回收、B 级预授权、长期保留与树授权状态；不登记目录、不执行回收。 |
@@ -203,7 +203,7 @@ Ghost Container Manager（GCM）内嵌 MCP server，与桌面 UI 共用同一服
 | `project_cleanup_preview` | `true` | `false` | `path*`, `mode*`。专用只读目录回收预览（`history`/`workspace`/`deep`），不签发审批计划、不登记资源，可直接经 `gcm_query` 调用。 |
 | `directory_list` | `true` | `false` | `limit`, `offset`。列出已登记管理目录及状态（`available`/`missing`/`identityUnverified`/`identityChanged`），按 `path` 升序分页。 |
 | `directory_register` | `false` | `false` | `path*`。显式登记已存在的绝对路径为管理目录，返回规范路径。纯元数据操作，不修改磁盘文件，也不创建或认领既有/未关联资源。 |
-| `directory_unregister` | `false` | `false` | `path*`。取消登记指定管理目录（允许目录已在磁盘缺失）。纯元数据操作，绝不删除磁盘文件或 Docker/Kubernetes 对象；存在进行中回收或未完成意图时阻止；未登记返回 `removed=false`。 |
+| `directory_unregister` | `false` | `true` | `path*`。取消登记指定管理目录（允许目录已在磁盘缺失）。纯元数据操作，绝不删除磁盘文件或 Docker/Kubernetes 对象，但会清除保护与归属元数据；存在进行中回收或未完成意图时阻止；未登记返回 `removed=false`。 |
 | `resource_protection_list` | `true` | `false` | `kind*`, `limit`, `offset`。只读查询 `image`、`volume` 或 `network` 的保护分组、归属目录、引用与保护原因，按 `identity` 升序分页。 |
 | `project_image_history` | `true` | `false` | `path*`, `limit`, `offset`。查询目录的自动历史镜像回收审计记录（当前后端最多返回最近 50 条），支持分页。 |
 | `project_build_logs` | `true` | `false` | `project*`, `name*`。读取指定项目与镜像名最近一次持久化的构建失败日志（无记录时 `found: false`）。 |
@@ -234,7 +234,7 @@ Ghost Container Manager（GCM）内嵌 MCP server，与桌面 UI 共用同一服
 | `kubernetes_workspace_test_logs` | `false` | `false` | `directory*`, `runId*`, `podUid`, `container`。读取测试 Pod 原生日志（最多 1000 行、256 KiB），读取前同步本机轮次记录（因此 `readOnly: false`）。 |
 | `kubernetes_pod_logs` | `true` | `false` | `namespace*`, `pod*`, `container`, `tailLines`, `sinceSeconds`, `previous`, `timestamps`, `targetId`, `namespaceUid`。只读读取任意 Pod/容器日志，不修改本机测试轮次记录。 |
 | `kubernetes_event_list` | `true` | `false` | `namespace*`, `involvedObjectName`, `involvedObjectKind`, `targetId`, `namespaceUid`, `limit`, `offset`。只读列出命名空间 Events，支持对象过滤与分页。 |
-| `kubernetes_resource_get` | `true` | `false` | `kind*`, `namespace*`, `name*`, `includeSecretData`, `targetId`, `namespaceUid`。只读读取单个资源原始 JSON（含 `uid`、`resourceVersion`）。`Secret` 默认脱敏 `data`/`stringData` 为 `[REDACTED]` 并移除 `last-applied-configuration`。 |
+| `kubernetes_resource_get` | `true` | `false` | `kind*`, `namespace*`, `name*`, `includeSecretData`, `targetId`, `namespaceUid`。只读读取单个资源原始 JSON（含 `uid`、`resourceVersion`）。`Secret` 默认脱敏 `data`/`stringData` 为 `[REDACTED]` 并移除 `last-applied-configuration`；`includeSecretData: true` 须经 `gcm_call` 调用（`gcm_query` 拒绝）且禁止用于系统命名空间。 |
 | `kubernetes_workload_scale` | `false` | `false` | `kind*`, `namespace*`, `name*`, `replicas*`, `uid*`, `resourceVersion*`, `targetId`, `namespaceUid`。按 `uid` 与 `resourceVersion` 前置条件扩缩容 `Deployment` 或 `StatefulSet`（`replicas >= 0`）；拒绝系统命名空间。 |
 | `kubernetes_workload_restart` | `false` | `false` | `kind*`, `namespace*`, `name*`, `uid*`, `resourceVersion*`, `targetId`, `namespaceUid`。按前置条件触发 `Deployment`/`StatefulSet`/`DaemonSet` 滚动重启；拒绝系统命名空间。 |
 | `kubernetes_resource_delete` | `false` | `true` | `kind*`, `namespace*`, `name*`, `uid*`, `resourceVersion*`, `propagationPolicy`, `targetId`, `namespaceUid`。按前置条件删除单个资源（默认 `Background`）；拒绝系统命名空间。 |
@@ -270,7 +270,7 @@ Ghost Container Manager（GCM）内嵌 MCP server，与桌面 UI 共用同一服
 
 传入 `background: true` 提交后台任务，立即返回 `taskId` 和 `state: "starting"`。用 `compose_task_status` 查询，`compose_task_wait` 等待实际退出，`compose_task_list` 列出当前进程内任务。任务记录仅保存在当前 GCM 进程内。`compose_task_cancel` 核对容器身份后调用 Docker 停止，返回 `stopStatus`（`stopConfirmed`、`alreadyExited` 或 `exitConfirmed`）。
 
-`compose_down` 使用标准 down 停止并移除项目容器与网络，`removeOrphans` 删除孤立容器（不表示保留网络）。`removeVolumes` 默认 `false`；设为 `true` 时**必须提供 `file`**，会传入 `--volumes` 永久删除 Compose 文件声明的命名卷及关联匿名卷，调用前须与用户确认。
+`compose_down` 使用标准 down 停止并移除项目容器与网络，`removeOrphans` 删除孤立容器（不表示保留网络）；可选传入 `path`（须同时提供 `file`）以核对已登记管理目录并加锁。`removeVolumes` 默认 `false`；设为 `true` 时**必须提供 `file`**，会传入 `--volumes` 永久删除 Compose 文件声明的命名卷及关联匿名卷，调用前须与用户确认。
 
 ## 本机 Kubernetes
 
@@ -292,7 +292,7 @@ GCM 支持所有已核实的本机回环 Kubernetes 集群，不限于单一发�
 
 `kubernetes_resource_list` 分页返回命名空间内 13 种受支持资源：`Deployment`、`Service`、`ReplicaSet`、`Job`、`Pod`、`ConfigMap`、`Secret`、`PersistentVolumeClaim`、`Ingress`、`StatefulSet`、`DaemonSet`、`CronJob`、`HorizontalPodAutoscaler`。保留原生 `ownerReferences`；可传 `targetId` 与 `namespaceUid` 校验连续性，变化时返回 `CONFLICT`。
 
-`kubernetes_resource_get` 读取单个受支持资源的原始 JSON（含 `metadata.uid` 与 `metadata.resourceVersion`）。读取 `Secret` 时默认将 `data` 与 `stringData` 脱敏为 `[REDACTED]` 并移除 `last-applied-configuration` 注解；仅显式传 `includeSecretData: true` 时返回原始值。通用只读排障优先通过 `gcm_query` 调用 `kubernetes_pod_logs`、`kubernetes_event_list` 与 `kubernetes_resource_get`。
+`kubernetes_resource_get` 读取单个受支持资源的原始 JSON（含 `metadata.uid` 与 `metadata.resourceVersion`）。读取 `Secret` 时默认将 `data` 与 `stringData` 脱敏为 `[REDACTED]` 并移除 `last-applied-configuration` 注解；仅通过 `gcm_call` 显式传 `includeSecretData: true` 时返回原始值（`gcm_query` 拒绝 `includeSecretData: true`，且禁止读取 `kube-system`、`kube-public`、`kube-node-lease` 的 Secret 明文）。通用只读排障优先通过 `gcm_query` 调用 `kubernetes_pod_logs`、`kubernetes_event_list` 与 `kubernetes_resource_get`。
 
 `kubernetes_workload_scale`、`kubernetes_workload_restart` 与 `kubernetes_resource_delete` 均要求传入来自 `kubernetes_resource_get` 的 `uid` 和 `resourceVersion` 前置条件，并拒绝系统命名空间。`kubernetes_terminal_pods_cleanup` 默认 `dryRun: true` 预览终态 Pod（`Succeeded`/`Failed`/`Evicted`），设为 `false` 时仅删除 `approvedUids` 中且未受保护的候选。
 

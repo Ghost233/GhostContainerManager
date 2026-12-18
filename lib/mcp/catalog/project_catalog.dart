@@ -275,7 +275,11 @@ final List<ToolCatalogEntry> projectCatalog = <ToolCatalogEntry>[
       required: ['name'],
     ),
     outputSchema: _projectPublishOutput(),
-    annotations: catalogAnnotations('Publish Project Image', idempotent: true),
+    annotations: catalogAnnotations(
+      'Publish Project Image',
+      destructive: true,
+      idempotent: true,
+    ),
   ),
   ToolCatalogEntry(
     name: 'project_restore',
@@ -879,6 +883,7 @@ final List<ToolCatalogEntry> projectCatalog = <ToolCatalogEntry>[
     ),
     annotations: catalogAnnotations(
       'Unregister Managed Directory',
+      destructive: true,
       idempotent: true,
     ),
   ),

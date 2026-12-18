@@ -5,6 +5,12 @@ import '../tool_registrar.dart';
 import 'pagination.dart';
 import 'system_tools.dart';
 
+const Set<String> _systemNamespaces = <String>{
+  'kube-system',
+  'kube-public',
+  'kube-node-lease',
+};
+
 void registerKubernetesTools(
   ToolRegistrar registrar,
   KubernetesService service,
@@ -322,6 +328,13 @@ void registerKubernetesTools(
       final namespace = args['namespace'] as String;
       final name = args['name'] as String;
       final includeSecretData = args['includeSecretData'] == true;
+      if (includeSecretData && _systemNamespaces.contains(namespace)) {
+        throw GcmException(
+          GcmErrorCode.permissionDenied,
+          '禁止读取系统命名空间 $namespace 的 Secret 明文数据（includeSecretData=true）。',
+          hint: '如需查看系统命名空间 Secret 元数据，请省略 includeSecretData 或设为 false。',
+        );
+      }
       final result = await service.readResource(
         kind: kind,
         namespace: namespace,

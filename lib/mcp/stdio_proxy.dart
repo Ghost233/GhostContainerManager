@@ -4,16 +4,24 @@
 /// newline-delimited JSON-RPC between stdin/stdout and the app's Streamable
 /// HTTP endpoint on 127.0.0.1 (default port 35731 or discovered via
 /// `mcp-endpoint.json`). It holds no business logic: session-id propagation,
-/// streaming SSE unwrapping, concurrent request dispatch, and clean shutdown.
+/// initialize serialization, single-shot session recovery, streaming SSE
+/// unwrapping, concurrent request dispatch, and clean shutdown.
 ///
 /// Run with: `dart run lib/mcp/stdio_proxy.dart [--port N] [--endpoint-file PATH]`.
 library;
+
+// Public named parameters keep their names; the initializing-formals lint
+// does not match our private field convention (same as mcp_server.dart).
+// ignore_for_file: prefer_initializing_formals
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 const int defaultMcpPort = 35731;
+const Duration _defaultEofGraceTimeout = Duration(seconds: 2);
+const Duration _closeStepTimeout = Duration(seconds: 2);
+const Utf8Decoder _lenientUtf8Decoder = Utf8Decoder(allowMalformed: true);
 
 /// Default location of the endpoint discovery file written by GCM.
 File defaultMcpEndpointFile({Map<String, String>? environment}) {
@@ -30,6 +38,7 @@ Uri resolveMcpEndpoint(
   List<String> args, {
   Map<String, String>? environment,
   File? defaultEndpointFile,
+  bool Function(int processId)? isPidAlive,
 }) {
   final env = environment ?? Platform.environment;
   int? cliPort;
@@ -59,6 +68,7 @@ Uri resolveMcpEndpoint(
     final discovered = _readEndpointFromFile(
       file,
       required: endpointFilePath != null,
+      isPidAlive: isPidAlive ?? _defaultIsPidAlive,
     );
     if (discovered != null) return discovered;
   }
@@ -74,7 +84,11 @@ Uri resolveMcpEndpoint(
   return Uri.parse('http://127.0.0.1:$defaultMcpPort/mcp');
 }
 
-Uri? _readEndpointFromFile(File file, {required bool required}) {
+Uri? _readEndpointFromFile(
+  File file, {
+  required bool required,
+  required bool Function(int processId) isPidAlive,
+}) {
   try {
     if (!file.existsSync()) {
       if (required) {
@@ -83,10 +97,28 @@ Uri? _readEndpointFromFile(File file, {required bool required}) {
       return null;
     }
     final decoded = jsonDecode(file.readAsStringSync());
-    if (decoded is! Map) return null;
+    if (decoded is! Map) {
+      if (required) {
+        throw FormatException('Invalid endpoint file JSON: ${file.path}');
+      }
+      return null;
+    }
+    final rawPid = decoded['pid'];
+    if (rawPid is int && rawPid > 0 && !isPidAlive(rawPid)) {
+      return null;
+    }
     final url = decoded['url'];
     if (url is String && url.isNotEmpty) {
-      return Uri.parse(url);
+      final parsed = Uri.tryParse(url);
+      if (parsed == null || !_isAllowedLoopbackEndpoint(parsed)) {
+        if (required) {
+          throw FormatException(
+            'Invalid MCP endpoint URL in ${file.path}: must be an http loopback URL',
+          );
+        }
+        return null;
+      }
+      return parsed;
     }
     final port = decoded['port'];
     if (port is int && port >= 1 && port <= 65535) {
@@ -99,9 +131,37 @@ Uri? _readEndpointFromFile(File file, {required bool required}) {
   }
 }
 
+bool _isAllowedLoopbackEndpoint(Uri uri) {
+  if (uri.scheme != 'http') return false;
+  if (uri.userInfo.isNotEmpty) return false;
+  final host = uri.host.toLowerCase();
+  if (host != '127.0.0.1' && host != 'localhost' && host != '::1') {
+    return false;
+  }
+  if (uri.hasPort && (uri.port < 1 || uri.port > 65535)) return false;
+  return true;
+}
+
+bool _defaultIsPidAlive(int processId) {
+  if (processId <= 0) return false;
+  if (processId == pid) return true;
+  try {
+    final result = Process.runSync('/bin/kill', <String>[
+      '-0',
+      '$processId',
+    ], runInShell: false);
+    if (result.exitCode == 0) return true;
+    final stderrText = '${result.stderr}'.toLowerCase();
+    if (stderrText.contains('operation not permitted')) return true;
+    return false;
+  } on Object {
+    return true;
+  }
+}
+
 Future<void> main(List<String> args) async {
-  final endpoint = resolveMcpEndpoint(args);
-  final proxy = McpStdioProxy(endpoint: endpoint);
+  Uri resolve() => resolveMcpEndpoint(args);
+  final proxy = McpStdioProxy(endpoint: resolve(), resolveEndpoint: resolve);
   await proxy.run();
 }
 
@@ -109,11 +169,18 @@ Future<void> main(List<String> args) async {
 /// endpoint and writes responses/notifications back (stdout), one JSON object
 /// per line.
 class McpStdioProxy {
-  McpStdioProxy({int? port, Uri? endpoint, HttpClient? client})
-    : endpoint =
-          endpoint ??
-          Uri.parse('http://127.0.0.1:${port ?? defaultMcpPort}/mcp'),
-      _client = client ?? _createDefaultClient();
+  McpStdioProxy({
+    int? port,
+    Uri? endpoint,
+    HttpClient? client,
+    Uri Function()? resolveEndpoint,
+    Duration eofGraceTimeout = _defaultEofGraceTimeout,
+  }) : _endpoint =
+           endpoint ??
+           Uri.parse('http://127.0.0.1:${port ?? defaultMcpPort}/mcp'),
+       _client = client ?? _createDefaultClient(),
+       _resolveEndpoint = resolveEndpoint,
+       _eofGraceTimeout = eofGraceTimeout;
 
   static HttpClient _createDefaultClient() {
     final client = HttpClient();
@@ -122,24 +189,37 @@ class McpStdioProxy {
     return client;
   }
 
-  final Uri endpoint;
+  Uri _endpoint;
   final HttpClient _client;
+  final Uri Function()? _resolveEndpoint;
+  final Duration _eofGraceTimeout;
+  final Set<HttpClientRequest> _activeRequests = <HttpClientRequest>{};
+
   String? _sessionId;
   String? _protocolVersion;
+  bool _hadSession = false;
+  int _sessionGeneration = 0;
+  String? _cachedInitializeLine;
+  String? _cachedInitializedNotificationLine;
+  Future<void>? _pendingInit;
+  Future<bool>? _recoveryFuture;
+  bool _aborting = false;
   bool _closed = false;
 
-  int get port => endpoint.port;
+  Uri get endpoint => _endpoint;
+
+  int get port => _endpoint.port;
 
   /// Reads newline-delimited JSON-RPC from [input] (default `stdin`),
-  /// dispatches requests concurrently, writes every response and SSE
-  /// notification to [output] (default `stdout`), and closes the HTTP session
-  /// on EOF.
+  /// dispatches requests concurrently (after initial `initialize` completes),
+  /// writes every response and SSE notification to [output] (default `stdout`),
+  /// and closes the HTTP session on EOF.
   Future<void> run({
     Stream<List<int>>? input,
     void Function(String line)? onLine,
   }) async {
     final void Function(String) emit = onLine ?? (line) => stdout.writeln(line);
-    final lines = utf8.decoder
+    final lines = _lenientUtf8Decoder
         .bind(input ?? stdin)
         .transform(const LineSplitter());
     final inFlight = <Future<void>>{};
@@ -153,7 +233,18 @@ class McpStdioProxy {
       inFlight.add(task);
     }
 
-    await Future.wait(inFlight);
+    if (inFlight.isNotEmpty) {
+      try {
+        await Future.wait(inFlight.toList(growable: false))
+            .timeout(_eofGraceTimeout);
+      } on TimeoutException {
+        _abortInFlightRequests();
+        await Future.wait(inFlight.toList(growable: false)).timeout(
+          const Duration(milliseconds: 200),
+          onTimeout: () => const <void>[],
+        );
+      }
+    }
     await close();
   }
 
@@ -168,41 +259,220 @@ class McpStdioProxy {
   Future<void> _forwardStreaming(
     String line, {
     required void Function(String payload) emit,
+  }) {
+    final method = _extractMethod(line);
+    final isInitialize = method == 'initialize';
+    final isInitializedNotification = method == 'notifications/initialized';
+    final previousGate = _pendingInit;
+    Completer<void>? ownGate;
+    if (isInitialize || (isInitializedNotification && previousGate != null)) {
+      ownGate = Completer<void>();
+      _pendingInit = ownGate.future;
+    }
+
+    Future<void> execute() async {
+      try {
+        if (previousGate != null) {
+          await previousGate;
+        }
+        if (_aborting || _closed) return;
+        await _forwardWithRecovery(
+          line,
+          emit: emit,
+          isInitialize: isInitialize,
+          isInitializedNotification: isInitializedNotification,
+          allowRecovery: true,
+        );
+      } finally {
+        if (ownGate != null) {
+          if (!ownGate.isCompleted) ownGate.complete();
+          if (identical(_pendingInit, ownGate.future)) {
+            _pendingInit = null;
+          }
+        }
+      }
+    }
+
+    return execute();
+  }
+
+  Future<void> _forwardWithRecovery(
+    String line, {
+    required void Function(String payload) emit,
+    required bool isInitialize,
+    required bool isInitializedNotification,
+    required bool allowRecovery,
   }) async {
     final requestId = _extractRequestId(line);
+    if (isInitialize) {
+      _cachedInitializeLine = line;
+    }
+    final generationBefore = _sessionGeneration;
+    final outcome = await _sendOnce(
+      line,
+      emit: emit,
+      trackProtocolVersion: true,
+      suppressErrorEmit:
+          allowRecovery && !isInitialize && _canAttemptRecovery(),
+    );
+
+    if (outcome.succeeded) {
+      if (isInitialize) {
+        _hadSession = true;
+        _sessionGeneration++;
+      } else if (isInitializedNotification) {
+        _cachedInitializedNotificationLine = line;
+      }
+      return;
+    }
+
+    if (allowRecovery &&
+        !isInitialize &&
+        !_aborting &&
+        !_closed &&
+        outcome.recoverable &&
+        _canAttemptRecovery()) {
+      final recovered = await _recoverSession(generationBefore);
+      if (recovered && !_aborting && !_closed) {
+        await _forwardWithRecovery(
+          line,
+          emit: emit,
+          isInitialize: false,
+          isInitializedNotification: isInitializedNotification,
+          allowRecovery: false,
+        );
+        return;
+      }
+    }
+
+    final errorMessage = outcome.deferredErrorMessage;
+    if (errorMessage != null && requestId != null && !_aborting && !_closed) {
+      _emitNormalized(
+        emit,
+        _jsonRpcError(id: requestId, code: -32000, message: errorMessage),
+      );
+    }
+  }
+
+  bool _canAttemptRecovery() => _hadSession && _cachedInitializeLine != null;
+
+  Future<bool> _recoverSession(int failedGeneration) async {
+    if (_aborting || _closed) return false;
+    if (_sessionGeneration != failedGeneration) return true;
+    final existing = _recoveryFuture;
+    if (existing != null) return existing;
+
+    final initLine = _cachedInitializeLine;
+    if (initLine == null) return false;
+
+    final future = () async {
+      try {
+        _sessionId = null;
+        _protocolVersion = null;
+        final resolver = _resolveEndpoint;
+        if (resolver != null) {
+          try {
+            _endpoint = resolver();
+          } on Object {
+            // Keep current endpoint if re-resolution fails transiently.
+          }
+        }
+        final initOutcome = await _sendOnce(
+          initLine,
+          emit: null,
+          trackProtocolVersion: true,
+          suppressErrorEmit: true,
+        );
+        if (!initOutcome.succeeded) return false;
+        _hadSession = true;
+
+        final notifLine = _cachedInitializedNotificationLine;
+        if (notifLine != null) {
+          final notifOutcome = await _sendOnce(
+            notifLine,
+            emit: null,
+            trackProtocolVersion: false,
+            suppressErrorEmit: true,
+          );
+          if (!notifOutcome.succeeded) return false;
+        }
+        _sessionGeneration++;
+        return true;
+      } on Object {
+        return false;
+      } finally {
+        _recoveryFuture = null;
+      }
+    }();
+    _recoveryFuture = future;
+    return future;
+  }
+
+  Future<_SendOutcome> _sendOnce(
+    String line, {
+    required void Function(String payload)? emit,
+    required bool trackProtocolVersion,
+    required bool suppressErrorEmit,
+  }) async {
+    final requestId = _extractRequestId(line);
+    HttpClientRequest? request;
+    void maybeEmitError(String message) {
+      if (emit == null || requestId == null || _aborting || _closed) return;
+      _emitNormalized(
+        emit,
+        _jsonRpcError(id: requestId, code: -32000, message: message),
+      );
+    }
+
     try {
-      final request = await _client.postUrl(endpoint);
+      if (_aborting || _closed) return const _SendOutcome.failed();
+      request = await _client.postUrl(_endpoint);
+      if (_aborting || _closed) {
+        request.abort();
+        return const _SendOutcome.failed();
+      }
+      _activeRequests.add(request);
       request.followRedirects = false;
       request.headers
         ..contentType = ContentType.json
         ..set('accept', 'application/json, text/event-stream');
-      if (_sessionId != null) {
-        request.headers.set('mcp-session-id', _sessionId!);
+      final sessionId = _sessionId;
+      if (sessionId != null) {
+        request.headers.set('mcp-session-id', sessionId);
       }
-      if (_protocolVersion != null) {
-        request.headers.set('mcp-protocol-version', _protocolVersion!);
+      final protocolVersion = _protocolVersion;
+      if (protocolVersion != null) {
+        request.headers.set('mcp-protocol-version', protocolVersion);
       }
       request.add(utf8.encode(line));
       final response = await request.close();
 
-      final session = response.headers.value('mcp-session-id');
-      if (session != null) _sessionId = session;
-
-      if (response.statusCode == 202) {
-        await response.drain<void>();
-        return;
+      final sessionValues = response.headers['mcp-session-id'];
+      if (sessionValues != null && sessionValues.isNotEmpty) {
+        final session = sessionValues.first;
+        if (session.isNotEmpty) {
+          _sessionId = session;
+          _hadSession = true;
+        }
       }
 
-      if (response.statusCode != 200) {
-        final body = await utf8.decoder.bind(response).join();
-        emit(
-          _jsonRpcError(
-            id: requestId,
-            code: -32000,
-            message: 'MCP HTTP ${response.statusCode}: $body',
-          ),
+      if (response.statusCode == HttpStatus.accepted) {
+        await response.drain<void>();
+        return const _SendOutcome.ok();
+      }
+
+      if (response.statusCode != HttpStatus.ok) {
+        final body = await _lenientUtf8Decoder.bind(response).join();
+        final message = 'MCP HTTP ${response.statusCode}: $body';
+        final recoverable = _isRecoverableHttpFailure(
+          response.statusCode,
+          body,
         );
-        return;
+        if (suppressErrorEmit && recoverable) {
+          return _SendOutcome.recoverableFailure(message);
+        }
+        maybeEmitError(message);
+        return const _SendOutcome.failed();
       }
 
       final contentType = response.headers.contentType?.mimeType ?? '';
@@ -210,46 +480,68 @@ class McpStdioProxy {
         await _consumeSse(
           response,
           onEvent: (payload) {
-            _trackProtocolVersion(payload);
-            emit(payload);
+            if (trackProtocolVersion) _trackProtocolVersion(payload);
+            if (emit != null && !_aborting && !_closed) {
+              _emitNormalized(emit, payload);
+            }
           },
         );
-        return;
+        return const _SendOutcome.ok();
       }
 
-      final body = (await utf8.decoder.bind(response).join()).trim();
-      if (body.isEmpty) return;
-      _trackProtocolVersion(body);
-      emit(body);
+      final body = (await _lenientUtf8Decoder.bind(response).join()).trim();
+      if (body.isEmpty) return const _SendOutcome.ok();
+      if (trackProtocolVersion) _trackProtocolVersion(body);
+      if (emit != null && !_aborting && !_closed) {
+        _emitNormalized(emit, body);
+      }
+      return const _SendOutcome.ok();
     } on SocketException catch (error) {
-      if (requestId == null) return;
-      emit(
-        _jsonRpcError(
-          id: requestId,
-          code: -32000,
-          message:
-              '无法连接到 GCM MCP 服务 ($endpoint)：${error.message}。'
-              '请确认 Ghost Container Manager 已启动。',
-        ),
-      );
+      final message =
+          '无法连接到 GCM MCP 服务 ($_endpoint)：${error.message}。'
+          '请确认 Ghost Container Manager 已启动。';
+      final recoverable = _isConnectionRefusedOrReset(error);
+      if (suppressErrorEmit && recoverable) {
+        return _SendOutcome.recoverableFailure(message);
+      }
+      maybeEmitError(message);
+      return const _SendOutcome.failed();
     } on HttpException catch (error) {
-      if (requestId == null) return;
-      emit(
-        _jsonRpcError(
-          id: requestId,
-          code: -32000,
-          message: 'MCP HTTP 连接中断 ($endpoint)：${error.message}',
-        ),
-      );
+      final message = 'MCP HTTP 连接中断 ($_endpoint)：${error.message}';
+      final recoverable = _isStaleKeepAliveFailure(error);
+      if (suppressErrorEmit && recoverable) {
+        return _SendOutcome.recoverableFailure(message);
+      }
+      maybeEmitError(message);
+      return const _SendOutcome.failed();
     } on TimeoutException catch (error) {
-      if (requestId == null) return;
-      emit(
-        _jsonRpcError(
-          id: requestId,
-          code: -32000,
-          message: 'MCP HTTP 请求超时 ($endpoint)：${error.message ?? 'timeout'}',
-        ),
+      maybeEmitError(
+        'MCP HTTP 请求超时 ($_endpoint)：${error.message ?? 'timeout'}',
       );
+      return const _SendOutcome.failed();
+    } on FormatException catch (error) {
+      maybeEmitError('MCP HTTP 响应格式错误 ($_endpoint)：${error.message}');
+      return const _SendOutcome.failed();
+    } on TypeError catch (error) {
+      maybeEmitError('MCP HTTP 响应类型错误 ($_endpoint)：$error');
+      return const _SendOutcome.failed();
+    } finally {
+      if (request != null) {
+        _activeRequests.remove(request);
+      }
+    }
+  }
+
+  void _abortInFlightRequests() {
+    _aborting = true;
+    final pending = _activeRequests.toList(growable: false);
+    _activeRequests.clear();
+    for (final request in pending) {
+      try {
+        request.abort();
+      } on Object {
+        // Ignore already-completed or aborted requests.
+      }
     }
   }
 
@@ -262,16 +554,16 @@ class McpStdioProxy {
     _sessionId = null;
     if (sessionId != null) {
       try {
-        final request = await _client.deleteUrl(endpoint);
+        final request = await _client
+            .deleteUrl(_endpoint)
+            .timeout(_closeStepTimeout);
         request.followRedirects = false;
         request.headers.set('mcp-session-id', sessionId);
         if (_protocolVersion != null) {
           request.headers.set('mcp-protocol-version', _protocolVersion!);
         }
-        final response = await request.close().timeout(
-          const Duration(seconds: 2),
-        );
-        await response.drain<void>();
+        final response = await request.close().timeout(_closeStepTimeout);
+        await response.drain<void>().timeout(_closeStepTimeout);
       } on Object {
         // Best-effort session cleanup on EOF.
       }
@@ -292,7 +584,7 @@ class McpStdioProxy {
     }
 
     await for (final line
-        in utf8.decoder.bind(response).transform(const LineSplitter())) {
+        in _lenientUtf8Decoder.bind(response).transform(const LineSplitter())) {
       if (line.isEmpty) {
         flushEvent();
       } else if (line.startsWith('data:')) {
@@ -304,17 +596,81 @@ class McpStdioProxy {
     flushEvent();
   }
 
+  static void _emitNormalized(
+    void Function(String payload) emit,
+    String payload,
+  ) {
+    final normalized = _normalizeSingleLine(payload);
+    if (normalized.isNotEmpty) emit(normalized);
+  }
+
+  static String _normalizeSingleLine(String payload) {
+    final trimmed = payload.trim();
+    if (trimmed.isEmpty) return '';
+    try {
+      return jsonEncode(jsonDecode(trimmed));
+    } on Object {
+      return trimmed.replaceAll('\r', ' ').replaceAll('\n', ' ');
+    }
+  }
+
+  static bool _isRecoverableHttpFailure(int statusCode, String body) {
+    if (statusCode == HttpStatus.notFound) return true;
+    if (statusCode == HttpStatus.badRequest) {
+      return body.toLowerCase().contains('session');
+    }
+    return false;
+  }
+
+  static bool _isConnectionRefusedOrReset(SocketException error) {
+    final code = error.osError?.errorCode;
+    if (code == 61 || code == 111 || code == 32 || code == 54 || code == 104) {
+      return true;
+    }
+    final message = error.message.toLowerCase();
+    final osMessage = error.osError?.message.toLowerCase() ?? '';
+    return message.contains('connection refused') ||
+        osMessage.contains('connection refused') ||
+        message.contains('connection reset') ||
+        osMessage.contains('connection reset') ||
+        message.contains('broken pipe') ||
+        osMessage.contains('broken pipe');
+  }
+
+  static bool _isStaleKeepAliveFailure(HttpException error) {
+    return error.message.toLowerCase().contains(
+      'connection closed before full header was received',
+    );
+  }
+
   void _trackProtocolVersion(String payload) {
     try {
       final decoded = jsonDecode(payload);
-      if (decoded is Map && decoded['result'] is Map) {
-        final negotiated =
-            (decoded['result'] as Map)['protocolVersion'] as String?;
-        if (negotiated != null) _protocolVersion = negotiated;
+      if (decoded is Map) {
+        final result = decoded['result'];
+        if (result is Map) {
+          final negotiated = result['protocolVersion'];
+          if (negotiated is String && negotiated.isNotEmpty) {
+            _protocolVersion = negotiated;
+          }
+        }
       }
-    } on FormatException {
+    } on Object {
       // Forward the payload verbatim; validation is the client's job.
     }
+  }
+
+  String? _extractMethod(String line) {
+    try {
+      final decoded = jsonDecode(line);
+      if (decoded is Map) {
+        final method = decoded['method'];
+        if (method is String) return method;
+      }
+    } on Object {
+      // Ignore malformed JSON here; server will reject it.
+    }
+    return null;
   }
 
   Object? _extractRequestId(String line) {
@@ -323,7 +679,7 @@ class McpStdioProxy {
       if (decoded is Map && decoded.containsKey('id')) {
         return decoded['id'];
       }
-    } on FormatException {
+    } on Object {
       // Ignore malformed JSON here; server will reject it.
     }
     return null;
@@ -338,4 +694,27 @@ class McpStdioProxy {
     'id': id,
     'error': <String, Object?>{'code': code, 'message': message},
   });
+}
+
+class _SendOutcome {
+  const _SendOutcome._({
+    required this.succeeded,
+    required this.recoverable,
+    this.deferredErrorMessage,
+  });
+
+  const _SendOutcome.ok() : this._(succeeded: true, recoverable: false);
+
+  const _SendOutcome.failed() : this._(succeeded: false, recoverable: false);
+
+  const _SendOutcome.recoverableFailure(String message)
+    : this._(
+        succeeded: false,
+        recoverable: true,
+        deferredErrorMessage: message,
+      );
+
+  final bool succeeded;
+  final bool recoverable;
+  final String? deferredErrorMessage;
 }
