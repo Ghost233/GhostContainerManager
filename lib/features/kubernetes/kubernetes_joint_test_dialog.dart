@@ -213,143 +213,153 @@ class _KubernetesJointTestDialogState extends State<KubernetesJointTestDialog> {
     final status = _status;
     final target = widget.target;
     final theme = Theme.of(context);
-    return AlertDialog(
-      constraints: const BoxConstraints(maxWidth: 480),
-      insetPadding: const EdgeInsets.all(24),
-      scrollable: true,
-      title: const Text('Kubernetes 联测组'),
-      content: SizedBox(
-        width: 432,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (groups != null && groups.isEmpty) const Text('暂无联测组'),
-            if (groups != null && groups.isNotEmpty)
-              Row(
-                children: [
-                  Expanded(
-                    child: DropdownButton<String>(
-                      isExpanded: true,
-                      value: groups.contains(_selected) ? _selected : null,
-                      items: [
-                        for (final name in groups)
-                          DropdownMenuItem(
-                            value: name,
-                            child: Tooltip(
-                              message: name,
-                              child: Text(
-                                name,
-                                overflow: TextOverflow.ellipsis,
+    return PopScope(
+      canPop: !_mutating,
+      child: AlertDialog(
+        constraints: const BoxConstraints(maxWidth: 480),
+        insetPadding: const EdgeInsets.all(24),
+        scrollable: true,
+        title: const Text('Kubernetes 联测组'),
+        content: SizedBox(
+          width: 432,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (groups != null && groups.isEmpty) const Text('暂无联测组'),
+              if (groups != null && groups.isNotEmpty)
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButton<String>(
+                        isExpanded: true,
+                        value: groups.contains(_selected) ? _selected : null,
+                        items: [
+                          for (final name in groups)
+                            DropdownMenuItem(
+                              value: name,
+                              child: Tooltip(
+                                message: name,
+                                child: Text(
+                                  name,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                               ),
-                            ),
-                          ),
-                      ],
-                      onChanged: _busy
-                          ? null
-                          : (name) => _refresh(select: name),
-                    ),
-                  ),
-                  if (_selected case final selected?
-                      when groups.contains(selected)) ...[
-                    const SizedBox(width: 8),
-                    Tooltip(
-                      message: '删除联测组',
-                      child: TextButton(
-                        style: TextButton.styleFrom(
-                          foregroundColor: GcmColors.destructive(context),
-                        ),
-                        onPressed: _busy ? null : () => _deleteGroup(selected),
-                        child: const Text('删除'),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            if ((_loading || _mutating) && status == null)
-              const LinearProgressIndicator(),
-            if (_error case final error?)
-              SelectableText(
-                error,
-                style: TextStyle(color: theme.colorScheme.error),
-              ),
-            if (status != null) ...[
-              const SizedBox(height: 12),
-              Semantics(
-                liveRegion: true,
-                child: Text(
-                  status.ready ? '联测组就绪' : '联测组等待',
-                  style: theme.textTheme.titleSmall,
-                ),
-              ),
-              for (final entry in status.members)
-                Padding(
-                  padding: const EdgeInsets.only(top: 12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      SelectableText(
-                        '${entry.member.namespace}/${entry.member.service}',
-                        style: monoTextStyle(context),
-                      ),
-                      if (entry.member.directory case final directory?)
-                        SelectableText(directory, style: monoTextStyle(context))
-                      else
-                        Text(
-                          entry.member.ownership == JointTestOwnership.public
-                              ? '共享依赖 · 公共区'
-                              : '共享依赖 · 未关联',
-                        ),
-                      Row(
-                        children: [
-                          StateDot(
-                            state: switch (entry.reason) {
-                              JointTestReason.ready => 'ready',
-                              JointTestReason.observationUnavailable =>
-                                'unknown',
-                              _ => 'starting',
-                            },
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(child: Text(_reasonLabel(entry.reason))),
-                          if (entry.member.directory case final directory?)
-                            TextButton(
-                              style: TextButton.styleFrom(
-                                foregroundColor: GcmColors.destructive(context),
-                              ),
-                              onPressed: _busy
-                                  ? null
-                                  : () => _unbindMember(
-                                      status.group.name,
-                                      directory,
-                                    ),
-                              child: const Text('解绑'),
                             ),
                         ],
+                        onChanged: _busy
+                            ? null
+                            : (name) => _refresh(select: name),
+                      ),
+                    ),
+                    if (_selected case final selected?
+                        when groups.contains(selected)) ...[
+                      const SizedBox(width: 8),
+                      Tooltip(
+                        message: '删除联测组',
+                        child: TextButton(
+                          style: TextButton.styleFrom(
+                            foregroundColor: GcmColors.destructive(context),
+                          ),
+                          onPressed: _busy
+                              ? null
+                              : () => _deleteGroup(selected),
+                          child: const Text('删除'),
+                        ),
                       ),
                     ],
+                  ],
+                ),
+              if ((_loading || _mutating) && status == null)
+                const LinearProgressIndicator(),
+              if (_error case final error?)
+                SelectableText(
+                  error,
+                  style: TextStyle(color: theme.colorScheme.error),
+                ),
+              if (status != null) ...[
+                const SizedBox(height: 12),
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    status.ready ? '联测组就绪' : '联测组等待',
+                    style: theme.textTheme.titleSmall,
                   ),
                 ),
+                for (final entry in status.members)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SelectableText(
+                          '${entry.member.namespace}/${entry.member.service}',
+                          style: monoTextStyle(context),
+                        ),
+                        if (entry.member.directory case final directory?)
+                          SelectableText(
+                            directory,
+                            style: monoTextStyle(context),
+                          )
+                        else
+                          Text(
+                            entry.member.ownership == JointTestOwnership.public
+                                ? '共享依赖 · 公共区'
+                                : '共享依赖 · 未关联',
+                          ),
+                        Row(
+                          children: [
+                            StateDot(
+                              state: switch (entry.reason) {
+                                JointTestReason.ready => 'ready',
+                                JointTestReason.observationUnavailable =>
+                                  'unknown',
+                                _ => 'starting',
+                              },
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(child: Text(_reasonLabel(entry.reason))),
+                            if (entry.member.directory case final directory?)
+                              TextButton(
+                                style: TextButton.styleFrom(
+                                  foregroundColor: GcmColors.destructive(
+                                    context,
+                                  ),
+                                ),
+                                onPressed: _busy
+                                    ? null
+                                    : () => _unbindMember(
+                                        status.group.name,
+                                        directory,
+                                      ),
+                                child: const Text('解绑'),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
             ],
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('关闭'),
-        ),
-        IconButton(
-          onPressed: _busy ? null : _refresh,
-          tooltip: '刷新联测状态',
-          icon: const Icon(Icons.refresh),
-        ),
-        if (target != null)
-          FilledButton(
-            onPressed: _busy ? null : () => _bind(target),
-            child: const Text('绑定成员'),
           ),
-      ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: _mutating ? null : () => Navigator.of(context).pop(),
+            child: const Text('关闭'),
+          ),
+          IconButton(
+            onPressed: _busy ? null : _refresh,
+            tooltip: '刷新联测状态',
+            icon: const Icon(Icons.refresh),
+          ),
+          if (target != null)
+            FilledButton(
+              onPressed: _busy ? null : () => _bind(target),
+              child: const Text('绑定成员'),
+            ),
+        ],
+      ),
     );
   }
 }

@@ -71,6 +71,7 @@ String? cleanupActionLabel(Object? action) => switch (action) {
   'startContainer' => '启动此容器',
   'scaleDeploymentToZero' => '将 Deployment 缩至零副本',
   'restoreDeploymentReplicas' => '将 Deployment 恢复到原副本数',
+  'drainAndDeleteKubernetesObject' => '排空并删除 Kubernetes 对象',
   _ => null,
 };
 
@@ -227,6 +228,7 @@ bool isBLevelWorkspaceCandidate(Map<String, Object?> item) => const {
   'removeStoppedContainer',
   'removeNetwork',
   'deleteImage',
+  'drainAndDeleteKubernetesObject',
 }.contains(item['action']);
 
 /// 从批量计划分组中提取候选列表。

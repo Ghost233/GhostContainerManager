@@ -69,4 +69,54 @@ void main() {
       expect(await readDockerEngineId(bridge), 'engine-xyz');
     },
   );
+
+  test(
+    'parseSystemStatus and readDockerEngineId reject non-empty ServerErrors',
+    () async {
+      expect(
+        () => parseSystemStatus(
+          '{"ServerErrors":["Cannot connect to the Docker daemon"]}',
+        ),
+        throwsFormatException,
+      );
+      expect(
+        parseSystemStatus('{"ServerErrors":[],"Containers":1}').running,
+        isTrue,
+      );
+      final bridge = FakeContainerBridge()
+        ..statusResult = const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '{"ID":"engine-1","ServerErrors":["daemon error"]}',
+          stderr: '',
+        );
+      expect(await readDockerEngineId(bridge), isNull);
+    },
+  );
+
+  test(
+    'parseDockerPruneOutput parses buildx tabular output and legacy totals',
+    () {
+      const tabOutput =
+          'ID\t\t\tRECLAIMABLE\tSIZE\t\tLAST ACCESSED\n'
+          'abc123def456*\t\ttrue\t\t12.3MB\t\t2 days ago\n'
+          'xyz789\t\t\ttrue\t\t0B\t\t3 hours ago\n'
+          'Total:\t12.3MB\n';
+      final parsed = parseDockerPruneOutput(tabOutput);
+      expect(parsed.deletedItems, ['abc123def456*', 'xyz789']);
+      expect(parsed.sections['build cache objects'], [
+        'abc123def456*',
+        'xyz789',
+      ]);
+      expect(parsed.reclaimedBytes, 12300000);
+
+      const spaceOutput =
+          'ID             RECLAIMABLE   SIZE    LAST ACCESSED\n'
+          'row-one        true          5MB     1 hour ago\n'
+          '\n'
+          'Total reclaimed space: 5MB\n';
+      final spaced = parseDockerPruneOutput(spaceOutput);
+      expect(spaced.deletedItems, ['row-one']);
+      expect(spaced.reclaimedBytes, 5000000);
+    },
+  );
 }

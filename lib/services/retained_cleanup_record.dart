@@ -79,33 +79,53 @@ class RetainedCleanupRecord {
         }
         when path.startsWith('/') &&
             _validCleanupResource(id, reference, raw)) {
+      final parsedSource = RetainedCleanupSource.values.asNameMap()[source];
+      final parsedStatus = RetainedCleanupStatus.values.asNameMap()[status];
+      final directoryIdentity = raw['directoryIdentity'];
+      final engineId = raw['engineId'];
+      final workspaceKind = raw['workspaceKind'];
+      final kubernetes = raw['kubernetes'];
+      final workspaceVolumes = raw['workspaceVolumes'];
+      final volumeTarget = raw['volumeTarget'];
+      if (parsedSource == null ||
+          parsedStatus == null ||
+          (directoryIdentity != null && directoryIdentity is! String) ||
+          (engineId != null && engineId is! String) ||
+          (workspaceKind != null && workspaceKind is! String) ||
+          (kubernetes != null && !_isStringKeyedMap(kubernetes)) ||
+          (workspaceVolumes != null &&
+              (workspaceVolumes is! List ||
+                  workspaceVolumes.any((row) => !_isStringKeyedMap(row)))) ||
+          (volumeTarget != null && !_isStringKeyedMap(volumeTarget))) {
+        throw const FormatException('Invalid retained cleanup record');
+      }
       return RetainedCleanupRecord(
         planId: planId,
         path: path,
         id: id,
         reference: reference,
-        source: RetainedCleanupSource.values.byName(source),
+        source: parsedSource,
         time: DateTime.parse(time),
-        outcome: (
-          status: RetainedCleanupStatus.values.byName(status),
-          reason: reason,
-        ),
-        directoryIdentity: (raw as Map)['directoryIdentity'] as String?,
-        engineId: raw['engineId'] as String?,
-        workspaceKind: raw['workspaceKind'] as String?,
-        kubernetesTarget: raw['kubernetes'] == null
+        outcome: (status: parsedStatus, reason: reason),
+        directoryIdentity: directoryIdentity as String?,
+        engineId: engineId as String?,
+        workspaceKind: workspaceKind as String?,
+        kubernetesTarget: kubernetes == null
             ? null
-            : Map<String, Object?>.from(raw['kubernetes'] as Map),
-        workspaceVolumes: (raw['workspaceVolumes'] as List?)
+            : Map<String, Object?>.from(kubernetes as Map),
+        workspaceVolumes: (workspaceVolumes as List?)
             ?.map((row) => Map<String, Object?>.from(row as Map))
             .toList(),
-        volumeTarget: raw['volumeTarget'] == null
+        volumeTarget: volumeTarget == null
             ? null
-            : Map<String, Object?>.from(raw['volumeTarget'] as Map),
+            : Map<String, Object?>.from(volumeTarget as Map),
       );
     }
     throw const FormatException('Invalid retained cleanup record');
   }
+
+  static bool _isStringKeyedMap(Object? value) =>
+      value is Map && value.keys.every((key) => key is String);
 
   static bool _validCleanupResource(String id, String reference, Map raw) =>
       switch (raw['workspaceKind']) {

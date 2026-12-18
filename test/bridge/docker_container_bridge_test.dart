@@ -20,7 +20,7 @@ void main() {
         },
       );
       await bridge.imageDelete('isolated/image:child');
-      expect(seen, ['image', 'rm', '--no-prune', 'isolated/image:child']);
+      expect(seen, ['image', 'rm', '--no-prune', '--', 'isolated/image:child']);
     },
   );
 
@@ -382,6 +382,7 @@ void main() {
           'A=hello world',
           '--mount',
           'type=bind,source=/a b,target=/src,readonly',
+          '--',
           'app:v1',
           'echo',
           r'literal $(touch bad)',
@@ -516,6 +517,7 @@ void main() {
       '9',
       '--since',
       timestamp,
+      '--',
       'fixture',
     ]);
     expect(result.exitCode, 0);
@@ -567,6 +569,7 @@ void main() {
       'pull',
       '--platform',
       'linux/arm64',
+      '--',
       'app:v1',
     ]);
     expect(result['digest'], 'sha256:abc');
@@ -654,9 +657,27 @@ void main() {
     await bridge.streamLogs('web', tail: 42).toList();
     await bridge.streamLogs('web', tail: null).toList();
     expect(seen, [
-      ['container', 'logs', '--follow', '--timestamps', '--tail', '500', 'web'],
-      ['container', 'logs', '--follow', '--timestamps', '--tail', '42', 'web'],
-      ['container', 'logs', '--follow', '--timestamps', 'web'],
+      [
+        'container',
+        'logs',
+        '--follow',
+        '--timestamps',
+        '--tail',
+        '500',
+        '--',
+        'web',
+      ],
+      [
+        'container',
+        'logs',
+        '--follow',
+        '--timestamps',
+        '--tail',
+        '42',
+        '--',
+        'web',
+      ],
+      ['container', 'logs', '--follow', '--timestamps', '--', 'web'],
     ]);
   });
 
@@ -807,20 +828,21 @@ void main() {
 
       final argvs = recorded.map((entry) => entry.args).toList();
       expect(argvs, [
-        ['container', 'pause', 'web'],
-        ['container', 'unpause', 'web'],
-        ['container', 'rename', 'web', 'web2'],
+        ['container', 'pause', '--', 'web'],
+        ['container', 'unpause', '--', 'web'],
+        ['container', 'rename', '--', 'web', 'web2'],
         [
           'cp',
           '--archive',
           '--follow-link',
+          '--',
           'web:/app/out.txt',
           '/tmp/out.txt',
         ],
-        ['cp', '/tmp/in.txt', 'web:/app/in.txt'],
+        ['cp', '--', '/tmp/in.txt', 'web:/app/in.txt'],
         ['container', 'prune', '--force', '--filter', 'label=env=test'],
-        ['container', 'top', 'web', 'aux'],
-        ['container', 'diff', 'web'],
+        ['container', 'top', '--', 'web', 'aux'],
+        ['container', 'diff', '--', 'web'],
         [
           'build',
           '--file',
@@ -834,12 +856,21 @@ void main() {
           '--no-cache',
           '--platform',
           'linux/arm64',
+          '--',
           '/tmp/ctx',
         ],
-        ['image', 'tag', 'app:v2', 'app:latest'],
-        ['image', 'push', 'app:v2'],
-        ['image', 'inspect', 'app:v2'],
-        ['image', 'history', '--no-trunc', '--format', '{{json .}}', 'app:v2'],
+        ['image', 'tag', '--', 'app:v2', 'app:latest'],
+        ['image', 'push', '--', 'app:v2'],
+        ['image', 'inspect', '--', 'app:v2'],
+        [
+          'image',
+          'history',
+          '--no-trunc',
+          '--format',
+          '{{json .}}',
+          '--',
+          'app:v2',
+        ],
         ['image', 'prune', '--force', '--all', '--filter', 'until=24h'],
         [
           'volume',
@@ -850,10 +881,11 @@ void main() {
           'type=tmpfs',
           '--label',
           'env=dev',
+          '--',
           'data',
         ],
-        ['volume', 'inspect', 'data'],
-        ['volume', 'rm', '--force', 'data'],
+        ['volume', 'inspect', '--', 'data'],
+        ['volume', 'rm', '--force', '--', 'data'],
         ['volume', 'prune', '--force', '--all'],
         [
           'network',
@@ -867,11 +899,12 @@ void main() {
           '--internal',
           '--label',
           'tier=be',
+          '--',
           'net1',
         ],
-        ['network', 'rm', 'net1'],
-        ['network', 'connect', '--alias', 'api', 'net1', 'web'],
-        ['network', 'disconnect', '--force', 'net1', 'web'],
+        ['network', 'rm', '--', 'net1'],
+        ['network', 'connect', '--alias', 'api', '--', 'net1', 'web'],
+        ['network', 'disconnect', '--force', '--', 'net1', 'web'],
         ['network', 'prune', '--force', '--filter', 'label=tmp=1'],
         ['compose', 'version', '--format', 'json'],
         ['system', 'df', '--verbose', '--format', 'json'],
@@ -884,4 +917,304 @@ void main() {
       expect(recorded[8].timeout, const Duration(minutes: 20));
     },
   );
+
+  group('v1.2.2 bridge hardening', () {
+    test(
+      'buildSearchPath appends OrbStack/Docker Desktop without leading colon',
+      () {
+        final fromEmpty = DockerContainerBridge.buildSearchPath(
+          '',
+          home: '/Users/alice',
+        );
+        expect(fromEmpty.startsWith(':'), isFalse);
+        expect(fromEmpty.split(':'), [
+          '/usr/local/bin',
+          '/opt/homebrew/bin',
+          '/Users/alice/.orbstack/bin',
+          '/Applications/Docker.app/Contents/Resources/bin',
+        ]);
+
+        final dedup = DockerContainerBridge.buildSearchPath(
+          '/usr/bin::/usr/local/bin',
+          home: 'relative/home',
+        );
+        expect(dedup.split(':'), [
+          '/usr/bin',
+          '/usr/local/bin',
+          '/opt/homebrew/bin',
+          '/Applications/Docker.app/Contents/Resources/bin',
+        ]);
+      },
+    );
+
+    test(
+      'locateBinary does not fall back when explicit customPath is missing',
+      () async {
+        final bridge = DockerContainerBridge();
+        expect(await bridge.locateBinary(customPath: '/bin/echo'), '/bin/echo');
+        expect(
+          await bridge.locateBinary(
+            customPath: '/definitely/missing/docker-cli',
+          ),
+          isNull,
+        );
+      },
+    );
+
+    test('containerStop scales CLI timeout and inserts -- across container/network ops', () async {
+      final recorded = <({List<String> args, Duration? timeout})>[];
+      final bridge = DockerContainerBridge(
+        runner: (args, timeout) async {
+          recorded.add((args: args, timeout: timeout));
+          if (args.contains('inspect')) {
+            return BridgeCommandResult(
+              exitCode: 0,
+              stdout: jsonEncode([
+                {
+                  'Id': 'a' * 64,
+                  'Name': '/web',
+                  'State': {'Status': 'exited'},
+                },
+              ]),
+              stderr: '',
+            );
+          }
+          if (args.contains('stats')) {
+            return const BridgeCommandResult(
+              exitCode: 0,
+              stdout: '{"MemUsage":"1MiB / 2MiB","NetIO":"0B / 0B","BlockIO":"0B / 0B","PIDs":"1","CPUPerc":"0%"}',
+              stderr: '',
+            );
+          }
+          return const BridgeCommandResult(exitCode: 0, stdout: '', stderr: '');
+        },
+      );
+
+      await bridge.containerStart('web');
+      await bridge.containerStop('web', timeoutSeconds: 5);
+      await bridge.containerStop('web', timeoutSeconds: 120);
+      await bridge.containerStop('web', timeoutSeconds: -5);
+      await bridge.containerStop('web', timeoutSeconds: 100000);
+      await bridge.containerDelete('web', force: true);
+      await bridge.containerKill('web', signal: 'TERM');
+      await bridge.containerInspect('web');
+      await bridge.containerStats('web');
+      await bridge.containerExec(id: 'web', command: ['--help']);
+      await bridge.networkInspect('net1');
+
+      expect(recorded[0].args, ['container', 'start', '--', 'web']);
+      expect(recorded[1].args, [
+        'container',
+        'stop',
+        '--time',
+        '5',
+        '--',
+        'web',
+      ]);
+      expect(recorded[1].timeout, const Duration(seconds: 60));
+      expect(recorded[2].timeout, const Duration(seconds: 150));
+      expect(recorded[3].timeout, const Duration(seconds: 60));
+      expect(recorded[4].timeout, const Duration(seconds: 86430));
+      expect(recorded[5].args, ['container', 'rm', '--force', '--', 'web']);
+      expect(recorded[6].args, [
+        'container',
+        'kill',
+        '--signal',
+        'TERM',
+        '--',
+        'web',
+      ]);
+      expect(recorded[8].args, ['container', 'inspect', '--', 'web']);
+      expect(recorded[9].args.sublist(recorded[9].args.length - 2), [
+        '--',
+        'web',
+      ]);
+      expect(recorded[10].args, ['container', 'exec', '--', 'web', '--help']);
+      expect(recorded[11].args, ['network', 'inspect', '--', 'net1']);
+    });
+
+    test('containerCreate rejects double quotes in mount CSV', () {
+      final bridge = DockerContainerBridge(
+        runner: (_, _) async =>
+            const BridgeCommandResult(exitCode: 0, stdout: '', stderr: ''),
+      );
+      expect(
+        () => bridge.containerCreate(
+          id: 'app',
+          image: 'app:v1',
+          mounts: const [
+            {'source': '/bad"path', 'target': '/data'},
+          ],
+        ),
+        throwsA(isA<BridgeCallException>()),
+      );
+      expect(
+        () => bridge.containerCreate(
+          id: 'app',
+          image: 'app:v1',
+          mounts: const [
+            {'type': 'tmpfs', 'target': '/bad"target'},
+          ],
+        ),
+        throwsA(isA<BridgeCallException>()),
+      );
+    });
+
+    test(
+      'parseSize supports PB/PiB and safely returns null on malformed inputs',
+      () {
+        expect(DockerContainerBridge.parseSize('1PB'), 1000000000000000);
+        expect(DockerContainerBridge.parseSize('1PiB'), 1125899906842624);
+        expect(DockerContainerBridge.parseSize('100MB (50%)'), 100000000);
+        for (final bad in [
+          '1iB',
+          '.',
+          '.B',
+          '1.2.3B',
+          '1.2.3MB',
+          '',
+          '99999999PB',
+        ]) {
+          expect(DockerContainerBridge.parseSize(bad), isNull, reason: bad);
+        }
+      },
+    );
+
+    test('ping rejects non-empty ServerErrors and malformed JSON', () async {
+      final bridgeWithErrors = DockerContainerBridge(
+        runner: (_, _) async => const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '{"ServerErrors":["Cannot connect to the Docker daemon"]}',
+          stderr: '',
+        ),
+      );
+      final errPing = await bridgeWithErrors.ping();
+      expect(errPing.ok, isFalse);
+      expect(errPing.error, contains('Cannot connect'));
+
+      final bridgeMalformed = DockerContainerBridge(
+        runner: (_, _) async => const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '{not-json',
+          stderr: '',
+        ),
+      );
+      final badPing = await bridgeMalformed.ping();
+      expect(badPing.ok, isFalse);
+      expect(badPing.error, contains('Invalid Docker info JSON'));
+    });
+
+    test(
+      'cliRunBounded and composeRun handle >5000 lines without false overflow',
+      () async {
+        final bridge = DockerContainerBridge(
+          processStarter: (_) => Process.start('/bin/sh', [
+            '-c',
+            'i=0; while [ \$i -lt 5200 ]; do echo line; i=\$((i+1)); done',
+          ]),
+        );
+        final result = await bridge.composeRun(['config']);
+        expect(result.ok, isTrue);
+        expect(result.outputMayBeIncomplete, isFalse);
+        expect(
+          const LineSplitter().convert(result.stdout.trim()),
+          hasLength(5200),
+        );
+
+        final smallCap = await bridge.cliRunBounded(['ignored'], maxBytes: 100);
+        expect(smallCap.ok, isTrue);
+        expect(smallCap.outputMayBeIncomplete, isTrue);
+        expect(smallCap.stdout.length, lessThanOrEqualTo(100));
+      },
+    );
+
+    test('networkList batches inspect calls for >100 networks', () async {
+      final ids = List.generate(
+        125,
+        (i) => i.toRadixString(16).padLeft(64, '0'),
+      );
+      final inspectBatches = <List<String>>[];
+      final bridge = DockerContainerBridge(
+        runner: (args, _) async {
+          if (args[1] == 'ls') {
+            return BridgeCommandResult(
+              exitCode: 0,
+              stdout: ids.join('\n'),
+              stderr: '',
+            );
+          }
+          final sep = args.indexOf('--');
+          final batch = args.sublist(sep + 1);
+          inspectBatches.add(batch);
+          return BridgeCommandResult(
+            exitCode: 0,
+            stdout: jsonEncode([
+              for (final id in batch) {'Id': id, 'Name': 'net-$id'},
+            ]),
+            stderr: '',
+          );
+        },
+      );
+      final result = await bridge.networkList();
+      expect(result.ok, isTrue);
+      expect(inspectBatches.map((b) => b.length), [100, 25]);
+      expect(jsonDecode(result.stdout) as List, hasLength(125));
+    });
+
+    test('imagePull enforces timeout and bounds error messages', () async {
+      final hanging = DockerContainerBridge(
+        processStarter: (_) => Process.start('/bin/sleep', ['10']),
+      );
+      await expectLater(
+        hanging.imagePull(
+          pullId: 'p-timeout',
+          reference: 'app:v1',
+          timeout: const Duration(milliseconds: 50),
+        ),
+        throwsA(
+          isA<BridgeCallException>().having(
+            (e) => e.message,
+            'message',
+            contains('timed out'),
+          ),
+        ),
+      );
+
+      final noisy = DockerContainerBridge(
+        processStarter: (_) => Process.start('/bin/sh', [
+          '-c',
+          '{ yes x | head -c 80000; printf "\\nTAIL_ERR\\n"; } >&2; exit 2',
+        ]),
+      );
+      await expectLater(
+        noisy.imagePull(pullId: 'p-noisy', reference: 'app:v1'),
+        throwsA(
+          isA<BridgeCallException>()
+              .having(
+                (e) => e.message.length,
+                'length',
+                lessThanOrEqualTo(65536),
+              )
+              .having((e) => e.message, 'tail', contains('TAIL_ERR')),
+        ),
+      );
+    });
+
+    test('composeCapture honors keepTail for logs', () async {
+      final tail = '${'a' * (65536 - 4)}TAIL';
+      final bridge = DockerContainerBridge(
+        runner: (_, _) async => BridgeCommandResult(
+          exitCode: 0,
+          stdout: 'HEAD_PREFIX_$tail',
+          stderr: '',
+        ),
+      );
+      final result = await bridge.composeCapture([
+        'logs',
+        'web',
+      ], keepTail: true);
+      expect(result.stdoutTruncated, isTrue);
+      expect(result.stdout, tail);
+    });
+  });
 }

@@ -55,7 +55,7 @@ class _DelayedConfigService extends ComposeService {
         bridge: bridge,
         containerService: ContainerService(bridge: bridge),
       );
-  final pending = Completer<Map<String, Object?>>();
+  final pending = <Completer<Map<String, Object?>>>[];
   @override
   Future<List<ComposeBrowseProject>> listBrowseProjects() async => [
     ComposeBrowseProject(
@@ -67,8 +67,11 @@ class _DelayedConfigService extends ComposeService {
     ),
   ];
   @override
-  Future<Map<String, Object?>> effectiveConfig(ComposeProjectInput input) =>
-      pending.future;
+  Future<Map<String, Object?>> effectiveConfig(ComposeProjectInput input) {
+    final completer = Completer<Map<String, Object?>>();
+    pending.add(completer);
+    return completer.future;
+  }
 }
 
 Future<ReadinessController> _readyReadiness(FakeContainerBridge fake) async {
@@ -186,11 +189,18 @@ void main() {
     await tester.tap(find.text('配置'));
     await tester.pump();
     expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(service.pending, hasLength(1));
     await tester.tap(find.byTooltip('刷新'));
     await tester.pump();
-    service.pending.complete({'old_result': 'must not appear'});
+    expect(service.pending, hasLength(2));
+    service.pending[0].complete({'old_result': 'must not appear'});
+    await tester.pump();
+    expect(find.textContaining('must not appear'), findsNothing);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    service.pending[1].complete({'fresh_result': 'visible'});
     await tester.pumpAndSettle();
     expect(find.textContaining('must not appear'), findsNothing);
+    expect(find.textContaining('visible'), findsOneWidget);
   });
 
   testWidgets('筛选仍匹配时保留所选详情分段', (tester) async {

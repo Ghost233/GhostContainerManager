@@ -197,4 +197,33 @@ void main() {
       contains('web-5'),
     );
   });
+
+  test('showContainers 携带 containerId 时同时发出路由与容器导航请求', () async {
+    final service = ContainerService(bridge: FakeContainerBridge());
+    final channel = _FakeMenuBarChannel();
+    final controller = MenuBarController(containers: service, channel: channel);
+    addTearDown(service.dispose);
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    final routes = <String>[];
+    final containerIds = <String>[];
+    final routeSub = controller.navigationRequests.listen(routes.add);
+    final containerSub = controller.containerNavigationRequests.listen(
+      containerIds.add,
+    );
+    addTearDown(routeSub.cancel);
+    addTearDown(containerSub.cancel);
+
+    channel.actionController.add(
+      const MenuBarAction(
+        MenuBarActionType.showContainers,
+        containerId: 'web-1',
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    expect(routes, ['容器']);
+    expect(containerIds, ['web-1']);
+  });
 }

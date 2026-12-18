@@ -553,7 +553,7 @@ extension KubernetesWorkspaceTests on KubernetesService {
   }) async {
     final registry = directoryRegistry;
     if (registry == null) throw KubernetesService._writeUnavailable;
-    final workspace = await KubernetesService._canonicalWorkspace(
+    final workspace = await KubernetesService._canonicalWorkspaceOrMissing(
       registry,
       directory,
     );
@@ -569,38 +569,31 @@ extension KubernetesWorkspaceTests on KubernetesService {
                 (targetId: entry.key, namespaceUid: uid),
       ];
       if (matching.isNotEmpty) {
-        try {
-          await _read((session) async {
-            final liveNamespaces = await KubernetesService._list(
-              session,
-              '/api/v1/namespaces',
+        await _read((session) async {
+          final liveNamespaces = await KubernetesService._list(
+            session,
+            '/api/v1/namespaces',
+          );
+          for (final entry in matching) {
+            if (session.target.id != entry.targetId) continue;
+            final stillPresent = liveNamespaces.any(
+              (ns) => _object(ns['metadata'])['uid'] == entry.namespaceUid,
             );
-            for (final entry in matching) {
-              if (session.target.id != entry.targetId) continue;
-              final stillPresent = liveNamespaces.any(
-                (ns) => _object(ns['metadata'])['uid'] == entry.namespaceUid,
+            if (stillPresent) {
+              throw const GcmException(
+                GcmErrorCode.conflict,
+                '该工作区命名空间仍在集群中存在，不能作为失效记录注销。',
               );
-              if (stillPresent) {
-                throw const GcmException(
-                  GcmErrorCode.conflict,
-                  '该工作区命名空间仍在集群中存在，不能作为失效记录注销。',
-                );
-              }
             }
-          });
-        } on GcmException catch (error) {
-          if (error.code == GcmErrorCode.conflict) rethrow;
-          if (targetId == null && namespaceUid == null) rethrow;
-        }
+          }
+        });
       }
     }
-    // Calls DirectoryRegistry method added by w1-docker-bridge.
-    final removed =
-        await (registry as dynamic).unregisterStaleKubernetesNamespace(
-          workspace,
-          targetId: targetId,
-          namespaceUid: namespaceUid,
-        ) as bool;
+    final removed = await registry.unregisterStaleKubernetesNamespace(
+      workspace,
+      targetId: targetId,
+      namespaceUid: namespaceUid,
+    );
     if (removed) _notifyChanged();
     return removed;
   }

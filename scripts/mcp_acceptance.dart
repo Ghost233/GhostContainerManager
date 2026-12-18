@@ -44,9 +44,21 @@ Future<void> main(List<String> args) async {
   var repo = Directory.current.path;
   var dartExe = Platform.resolvedExecutable;
   for (var i = 1; i < args.length; i++) {
-    if (args[i] == '--port' && i + 1 < args.length) port = int.parse(args[++i]);
-    if (args[i] == '--repo' && i + 1 < args.length) repo = args[++i];
-    if (args[i] == '--dart-exe' && i + 1 < args.length) dartExe = args[++i];
+    if (args[i] == '--port') {
+      final raw = i + 1 < args.length ? args[++i] : null;
+      final parsed = raw == null ? null : int.tryParse(raw);
+      if (parsed == null || parsed < 1 || parsed > 65535) {
+        stderr.writeln(
+          'invalid --port value: ${raw ?? '<missing>'} (expected 1..65535)',
+        );
+        exit(2);
+      }
+      port = parsed;
+    } else if (args[i] == '--repo' && i + 1 < args.length) {
+      repo = args[++i];
+    } else if (args[i] == '--dart-exe' && i + 1 < args.length) {
+      dartExe = args[++i];
+    }
   }
 
   final http = HttpChannel(port);
@@ -77,8 +89,18 @@ Future<void> main(List<String> args) async {
         exit(2);
     }
   } finally {
-    await stdio.close();
-    http.close();
+    try {
+      await stdio.close();
+    } on Object catch (error) {
+      stderr.writeln('stdio close failed: $error');
+    }
+    try {
+      await http.endSession();
+    } on Object catch (error) {
+      stderr.writeln('http endSession failed: $error');
+    } finally {
+      http.close(force: true);
+    }
   }
   stdout.writeln(
     'RESULT $command ${failures == 0 ? 'PASS' : 'FAIL'} failures=$failures',
@@ -345,42 +367,78 @@ Future<void> _helpModes(Channel channel, String label, Check check) async {
 
   // Mode 1: default (no args).
   final defaultResult = await raw(const {});
-  final defaultStructured = (defaultResult['structuredContent'] as Map)
-      .cast<String, dynamic>();
-  final domains = (defaultStructured['domains'] as Map).cast<String, dynamic>();
-  final domainKeys = domains.keys.toList()..sort();
+  final defaultRawStructured = defaultResult['protocolError'] == null
+      ? defaultResult['structuredContent']
+      : null;
+  final defaultStructured = defaultRawStructured is Map
+      ? defaultRawStructured.cast<String, dynamic>()
+      : null;
+  final defaultDomainsRaw = defaultStructured?['domains'];
+  final domains = defaultDomainsRaw is Map
+      ? defaultDomainsRaw.cast<String, dynamic>()
+      : null;
+  final defaultOk =
+      defaultResult['protocolError'] == null &&
+      defaultResult['isError'] != true &&
+      domains != null &&
+      domains.isNotEmpty;
+  final domainKeys = domains == null
+      ? const <String>[]
+      : (domains.keys.toList()..sort());
   check(
     label,
     'help.default',
-    defaultResult['isError'] != true && domains.isNotEmpty,
-    'totalTools=${defaultStructured['totalTools']} domains=$domainKeys',
+    defaultOk,
+    defaultOk
+        ? 'totalTools=${defaultStructured!['totalTools']} domains=$domainKeys'
+        : 'isError=${defaultResult['isError']} '
+              'protocolError=${defaultResult['protocolError']} body='
+              '${jsonEncode(defaultResult['structuredContent'] ?? defaultResult['content'])}',
   );
 
   // Mode 2: domain filter.
   final domainResult = await raw(const <String, dynamic>{
     'domain': 'container',
   });
-  final domainStructured = (domainResult['structuredContent'] as Map)
-      .cast<String, dynamic>();
-  final containerDomains = (domainStructured['domains'] as Map)
-      .cast<String, dynamic>();
+  final domainRawStructured = domainResult['protocolError'] == null
+      ? domainResult['structuredContent']
+      : null;
+  final domainStructured = domainRawStructured is Map
+      ? domainRawStructured.cast<String, dynamic>()
+      : null;
+  final containerDomainsRaw = domainStructured?['domains'];
+  final containerDomains = containerDomainsRaw is Map
+      ? containerDomainsRaw.cast<String, dynamic>()
+      : null;
+  final containerTools = containerDomains?['container'];
+  final domainOk =
+      domainResult['protocolError'] == null &&
+      domainResult['isError'] != true &&
+      containerDomains != null &&
+      containerDomains.keys.toSet().length == 1 &&
+      containerTools is List;
   check(
     label,
     'help.domain',
-    domainResult['isError'] != true &&
-        containerDomains.keys.toSet().length == 1 &&
-        containerDomains.containsKey('container'),
-    'domains=${containerDomains.keys.toList()} tools='
-        '${(containerDomains['container'] as List).length}',
+    domainOk,
+    domainOk
+        ? 'domains=${containerDomains.keys.toList()} '
+              'tools=${containerTools.length}'
+        : 'isError=${domainResult['isError']} '
+              'protocolError=${domainResult['protocolError']} body='
+              '${jsonEncode(domainResult['structuredContent'] ?? domainResult['content'])}',
   );
 
   // Mode 3: single-tool detail (issue #30 acceptance).
   final toolResult = await raw(const <String, dynamic>{
     'tool': 'container_create',
   });
-  final toolStructured = toolResult['structuredContent'];
+  final toolStructured = toolResult['protocolError'] == null
+      ? toolResult['structuredContent']
+      : null;
   final toolDetail = toolStructured is Map ? toolStructured['tool'] : null;
   final toolOk =
+      toolResult['protocolError'] == null &&
       toolResult['isError'] != true &&
       toolDetail is Map &&
       toolDetail['name'] == 'container_create';
@@ -399,8 +457,9 @@ Future<void> _helpModes(Channel channel, String label, Check check) async {
   check(
     label,
     'help.catalogRevision',
-    defaultStructured.containsKey('catalogRevision'),
-    'catalogRevision=${defaultStructured['catalogRevision']}',
+    defaultStructured != null &&
+        defaultStructured.containsKey('catalogRevision'),
+    'catalogRevision=${defaultStructured?['catalogRevision']}',
   );
 
   // domain+tool 同传应拒绝（issue #30）。

@@ -12,7 +12,9 @@ library;
 
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:mcp_dart/mcp_dart.dart';
@@ -85,6 +87,22 @@ class GcmMcpServer {
   /// Default request body read timeout.
   static const Duration defaultBodyReadTimeout = Duration(seconds: 30);
 
+  static const String _internalAuthHeader = 'x-gcm-internal-auth';
+  static const Set<String> _backendNoOriginAllowlist = <String>{
+    'http://gcm-internal-no-origin.invalid',
+  };
+  static const Set<String> _hopByHopHeaders = <String>{
+    'connection',
+    'keep-alive',
+    'expect',
+    'transfer-encoding',
+    'upgrade',
+    'proxy-connection',
+    'te',
+    'trailer',
+  };
+  static final RegExp _digitsOnly = RegExp(r'^[0-9]+$');
+
   /// Application version reported in the MCP handshake. Same source as the
   /// settings page「关于」区块（issue #32）：[gcmAppVersion]，构建时由
   /// `--dart-define=GCM_APP_VERSION` 注入；可注入固定版本供测试。
@@ -147,12 +165,23 @@ class GcmMcpServer {
   HttpServer? _frontendServer;
   HttpClient? _proxyClient;
   StreamableMcpServer? _backendTransport;
+  String? _internalAuthToken;
+  bool _starting = false;
+  Future<void>? _startFuture;
+  int _lifecycleEpoch = 0;
   ToolCallbackRegistry? _cachedAuditedRegistry;
   final LinkedHashMap<String, Timer> _sessionTimers =
       LinkedHashMap<String, Timer>();
+  late final Set<String> _normalizedAllowedOrigins = allowedOrigins
+      .map(_normalizeOrigin)
+      .whereType<String>()
+      .toSet();
 
   /// Port actually bound (differs from [port] when port 0 was requested).
   int get boundPort => _frontendServer?.port ?? port;
+
+  /// Bound port of the internal loopback backend while running (for tests).
+  int? get debugBackendPort => _backendTransport?.boundPort;
 
   bool get running => _frontendServer != null;
 
@@ -317,31 +346,95 @@ class GcmMcpServer {
 
   /// Starts the Streamable HTTP transport on [host]:[port] behind a security
   /// and session-management HTTP front-end.
-  Future<void> start() async {
-    if (_frontendServer != null || _backendTransport != null) {
-      throw StateError('MCP server already started');
+  Future<void> start() {
+    if (_starting || _frontendServer != null || _backendTransport != null) {
+      return Future<void>.error(StateError('MCP server already started'));
     }
-    final backend = StreamableMcpServer(
-      serverFactory: (_) => buildServer(),
-      host: '127.0.0.1',
-      port: 0,
-      path: path,
-      enableJsonResponse: enableJsonResponse,
-    );
-    await backend.start();
+    _starting = true;
+    final epoch = ++_lifecycleEpoch;
+    late final Future<void> tracked;
+    tracked = _startInternal(epoch).whenComplete(() {
+      if (identical(_startFuture, tracked)) {
+        _startFuture = null;
+      }
+      _starting = false;
+    });
+    _startFuture = tracked;
+    return tracked;
+  }
+
+  Future<void> _startInternal(int epoch) async {
+    final token = _generateInternalAuthToken();
+    StreamableMcpServer? backend;
+    HttpServer? frontend;
     try {
-      final frontend = await HttpServer.bind(host, port);
+      backend = StreamableMcpServer(
+        serverFactory: (_) => buildServer(),
+        host: '127.0.0.1',
+        port: 0,
+        path: path,
+        enableJsonResponse: enableJsonResponse,
+        allowedHosts: const <String>{'127.0.0.1'},
+        allowedOrigins: _backendNoOriginAllowlist,
+        authenticator: (request) => _hasValidInternalAuth(request, token),
+      );
+      final backendStart = Completer<void>();
+      runZonedGuarded(
+        () {
+          backend!.start().then(
+            (_) {
+              if (!backendStart.isCompleted) backendStart.complete();
+            },
+            onError: (Object error, StackTrace stack) {
+              if (!backendStart.isCompleted) {
+                backendStart.completeError(error, stack);
+              }
+            },
+          );
+        },
+        (Object error, StackTrace stack) {
+          if (!backendStart.isCompleted) {
+            backendStart.completeError(error, stack);
+          }
+          // Trap post-start unhandled async errors inside mcp_dart's internal
+          // HttpServer.listen (e.g. duplicate Origin /
+          // Access-Control-Request-Headers on direct loopback hits before
+          // authenticator runs) so they cannot crash the root zone.
+        },
+      );
+      await backendStart.future;
+      if (_lifecycleEpoch != epoch) {
+        throw StateError('MCP server stopped while starting');
+      }
+      frontend = await HttpServer.bind(host, port);
+      if (_lifecycleEpoch != epoch) {
+        throw StateError('MCP server stopped while starting');
+      }
+      _internalAuthToken = token;
       _backendTransport = backend;
       _frontendServer = frontend;
       _proxyClient = HttpClient()..findProxy = (_) => 'DIRECT';
-      frontend.listen(_handleHttpRequest);
+      frontend.listen(_handleHttpRequest, onError: (Object _, StackTrace _) {});
     } catch (_) {
-      await backend.stop();
+      try {
+        await frontend?.close(force: true);
+      } on Object catch (_) {}
+      try {
+        await backend?.stop();
+      } on Object catch (_) {}
       rethrow;
     }
   }
 
   Future<void> stop() async {
+    _lifecycleEpoch++;
+    final pendingStart = _startFuture;
+    if (pendingStart != null) {
+      try {
+        await pendingStart;
+      } on Object catch (_) {}
+    }
+    _internalAuthToken = null;
     for (final timer in _sessionTimers.values) {
       timer.cancel();
     }
@@ -349,168 +442,463 @@ class GcmMcpServer {
 
     final frontend = _frontendServer;
     _frontendServer = null;
-    await frontend?.close(force: true);
+    try {
+      await frontend?.close(force: true);
+    } on Object catch (_) {}
 
     final client = _proxyClient;
     _proxyClient = null;
-    client?.close(force: true);
+    try {
+      client?.close(force: true);
+    } on Object catch (_) {}
 
     final backend = _backendTransport;
     _backendTransport = null;
-    await backend?.stop();
+    try {
+      await backend?.stop();
+    } on Object catch (_) {}
   }
 
   Future<void> _handleHttpRequest(HttpRequest request) async {
-    final backend = _backendTransport;
-    final client = _proxyClient;
-    if (backend == null || client == null) {
-      await _writeTextResponse(
-        request.response,
-        HttpStatus.serviceUnavailable,
-        'Service Unavailable',
-      );
-      return;
-    }
-
-    if (!_isAllowedHost(request.headers.value(HttpHeaders.hostHeader))) {
-      await _writeTextResponse(
-        request.response,
-        HttpStatus.forbidden,
-        'Forbidden: blocked by DNS rebinding protection',
-      );
-      return;
-    }
-
-    final origin = request.headers.value('origin');
-    final originAllowed = origin != null && allowedOrigins.contains(origin);
-    if (origin != null && !originAllowed) {
-      await _writeTextResponse(
-        request.response,
-        HttpStatus.forbidden,
-        'Forbidden: origin not allowed',
-      );
-      return;
-    }
-
-    List<int>? bodyBytes;
-    if (request.method == 'POST' || request.method == 'PUT') {
-      if (request.contentLength > maxRequestBodyBytes) {
-        await _writeTextResponse(
-          request.response,
-          HttpStatus.requestEntityTooLarge,
-          'Payload Too Large',
-        );
-        return;
-      }
-      try {
-        bodyBytes = await _readBodyWithLimits(request);
-      } on _BodyTooLargeException {
-        await _writeTextResponse(
-          request.response,
-          HttpStatus.requestEntityTooLarge,
-          'Payload Too Large',
-        );
-        return;
-      } on TimeoutException {
-        await _writeTextResponse(
-          request.response,
-          HttpStatus.requestTimeout,
-          'Request Timeout',
-        );
-        return;
-      }
-    }
-
-    final incomingSessionId = request.headers.value('mcp-session-id');
-    if (incomingSessionId != null &&
-        _sessionTimers.containsKey(incomingSessionId)) {
-      _touchSession(incomingSessionId);
-    }
-
-    final query = request.uri.hasQuery ? '?${request.uri.query}' : '';
-    final targetUri = Uri.parse(
-      'http://127.0.0.1:${backend.boundPort}${request.uri.path}$query',
-    );
-    HttpClientRequest? backendReq;
+    var headersCommitted = false;
     try {
-      backendReq = await client.openUrl(request.method, targetUri);
-      backendReq.followRedirects = false;
-      request.headers.forEach((name, values) {
-        final lower = name.toLowerCase();
-        if (lower == 'host' || lower == 'content-length') return;
-        if (lower == 'origin' && !originAllowed) return;
-        for (final value in values) {
-          backendReq!.headers.add(name, value);
-        }
-      });
-      backendReq.headers.set('host', '127.0.0.1:${backend.boundPort}');
-      if (bodyBytes != null) {
-        backendReq.contentLength = bodyBytes.length;
-        backendReq.add(bodyBytes);
+      final backend = _backendTransport;
+      final client = _proxyClient;
+      final authToken = _internalAuthToken;
+      if (backend == null || client == null || authToken == null) {
+        headersCommitted = true;
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.serviceUnavailable,
+          'Service Unavailable',
+        );
+        return;
       }
 
-      final backendRes = await backendReq.close();
-      final responseSessionId = backendRes.headers.value('mcp-session-id');
-      if (responseSessionId != null &&
-          request.method == 'POST' &&
-          incomingSessionId == null) {
-        _registerSession(responseSessionId);
-      } else if (request.method == 'DELETE' &&
-          incomingSessionId != null &&
-          backendRes.statusCode < 400) {
-        _sessionTimers.remove(incomingSessionId)?.cancel();
-      }
-
-      request.response.statusCode = backendRes.statusCode;
-      final isSse =
-          backendRes.headers.contentType?.mimeType == 'text/event-stream';
-      backendRes.headers.forEach((name, values) {
-        final lower = name.toLowerCase();
-        if (lower == 'transfer-encoding' || lower == 'content-length') return;
-        if (!originAllowed && lower.startsWith('access-control-')) return;
-        for (final value in values) {
-          request.response.headers.add(name, value);
-        }
-      });
-
-      if (isSse) {
-        request.response.bufferOutput = false;
-      }
-
-      await for (final chunk in backendRes) {
-        request.response.add(chunk);
-        if (isSse) {
-          await request.response.flush();
-        }
-      }
-      await request.response.close();
-    } on Object {
-      backendReq?.abort();
+      final String? hostHeader;
+      final String? origin;
+      final String? incomingSessionId;
       try {
-        request.response.statusCode = HttpStatus.badGateway;
+        // Note: dart:io HttpServer uses last-Host-wins while parsing (so
+        // request.headers['host'] has length 1 even when multiple Host lines
+        // are sent); duplicate Origin and Mcp-Session-Id are rejected below.
+        hostHeader = _singleHeaderValue(
+          request.headers,
+          HttpHeaders.hostHeader,
+        );
+        origin = _singleHeaderValue(request.headers, 'origin');
+        incomingSessionId = _singleHeaderValue(
+          request.headers,
+          'mcp-session-id',
+        );
+      } on _DuplicateHeaderException catch (error) {
+        headersCommitted = true;
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.badRequest,
+          'Bad Request: duplicate header ${error.name}',
+        );
+        return;
+      }
+
+      if (!_isAllowedHost(hostHeader)) {
+        headersCommitted = true;
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.forbidden,
+          'Forbidden: blocked by DNS rebinding protection',
+        );
+        return;
+      }
+
+      final trimmedOrigin = origin?.trim();
+      final normalizedOrigin = trimmedOrigin == null
+          ? null
+          : _normalizeOrigin(trimmedOrigin);
+      final originAllowed =
+          normalizedOrigin != null &&
+          _normalizedAllowedOrigins.contains(normalizedOrigin);
+      if (origin != null && !originAllowed) {
+        headersCommitted = true;
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.forbidden,
+          'Forbidden: origin not allowed',
+        );
+        return;
+      }
+
+      if (request.uri.path != path) {
+        headersCommitted = true;
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.notFound,
+          'Not Found',
+        );
+        return;
+      }
+
+      List<int>? bodyBytes;
+      if (request.method == 'POST' || request.method == 'PUT') {
+        if (request.contentLength > maxRequestBodyBytes) {
+          headersCommitted = true;
+          await _writeTextResponse(
+            request.response,
+            HttpStatus.requestEntityTooLarge,
+            'Payload Too Large',
+          );
+          return;
+        }
+        try {
+          bodyBytes = await _readBodyWithLimits(request);
+        } on _BodyReadAbortedException catch (aborted) {
+          headersCommitted = true;
+          try {
+            request.response.persistentConnection = false;
+            await _writeTextResponse(
+              request.response,
+              aborted.statusCode,
+              aborted.reason,
+            );
+          } finally {
+            unawaited(aborted.subscription.cancel().catchError((Object _) {}));
+          }
+          return;
+        } on Object {
+          await _safeAbortOrErrorResponse(
+            request.response,
+            statusCode: HttpStatus.badRequest,
+            body: 'Bad Request',
+            headersCommitted: false,
+          );
+          headersCommitted = true;
+          return;
+        }
+      }
+
+      final requestHopByHop = _connectionHeaderTokens(request.headers);
+      if (requestHopByHop.contains('mcp-session-id') ||
+          requestHopByHop.contains('mcp-protocol-version')) {
+        headersCommitted = true;
+        await _writeTextResponse(
+          request.response,
+          HttpStatus.badRequest,
+          'Bad Request: Connection header must not strip MCP headers',
+        );
+        return;
+      }
+
+      if (incomingSessionId != null &&
+          _sessionTimers.containsKey(incomingSessionId)) {
+        _touchSession(incomingSessionId);
+      }
+
+      final targetUri = _backendUri(
+        backend.boundPort,
+        query: request.uri.hasQuery ? request.uri.query : null,
+      );
+      HttpClientRequest? backendReq;
+      StreamIterator<List<int>>? backendIter;
+      var proxyCompleted = false;
+      var clientDisconnected = false;
+      void handleClientDisconnect() {
+        if (!proxyCompleted) {
+          clientDisconnected = true;
+          backendReq?.abort();
+          final iter = backendIter;
+          if (iter != null) {
+            unawaited(iter.cancel().catchError((Object _, StackTrace _) {}));
+          }
+        }
+      }
+
+      unawaited(
+        request.response.done.then(
+          (_) => handleClientDisconnect(),
+          onError: (Object _, StackTrace _) => handleClientDisconnect(),
+        ),
+      );
+      try {
+        backendReq = await client.openUrl(request.method, targetUri);
+        if (clientDisconnected) {
+          backendReq.abort();
+          return;
+        }
+        backendReq.followRedirects = false;
+        request.headers.forEach((name, values) {
+          final lower = name.toLowerCase();
+          if (lower == 'host' ||
+              lower == 'content-length' ||
+              lower == 'origin' ||
+              lower == _internalAuthHeader ||
+              _hopByHopHeaders.contains(lower) ||
+              requestHopByHop.contains(lower)) {
+            return;
+          }
+          for (final value in values) {
+            backendReq!.headers.add(name, value);
+          }
+        });
+        backendReq.headers.set('host', '127.0.0.1:${backend.boundPort}');
+        backendReq.headers.set(_internalAuthHeader, authToken);
+        if (bodyBytes != null) {
+          backendReq.contentLength = bodyBytes.length;
+          backendReq.add(bodyBytes);
+        }
+
+        final backendRes = await backendReq.close();
+        if (clientDisconnected) {
+          unawaited(
+            backendRes
+                .listen((_) {}, onError: (Object _, StackTrace _) {})
+                .cancel()
+                .catchError((Object _, StackTrace _) {}),
+          );
+          return;
+        }
+        final responseSessionId = _singleHeaderValueOrFirst(
+          backendRes.headers,
+          'mcp-session-id',
+        );
+        if (responseSessionId != null &&
+            request.method == 'POST' &&
+            backendRes.statusCode < 400 &&
+            (incomingSessionId == null ||
+                !_sessionTimers.containsKey(responseSessionId))) {
+          _registerSession(responseSessionId);
+        } else if (request.method == 'DELETE' &&
+            incomingSessionId != null &&
+            backendRes.statusCode < 400) {
+          _sessionTimers.remove(incomingSessionId)?.cancel();
+        }
+
+        request.response.statusCode = backendRes.statusCode;
+        final isSse =
+            backendRes.headers.contentType?.mimeType == 'text/event-stream';
+        final responseHopByHop = _connectionHeaderTokens(backendRes.headers);
+        backendRes.headers.forEach((name, values) {
+          final lower = name.toLowerCase();
+          if (lower == 'content-length' ||
+              _hopByHopHeaders.contains(lower) ||
+              responseHopByHop.contains(lower)) {
+            return;
+          }
+          if (!originAllowed && lower.startsWith('access-control-')) return;
+          if (originAllowed &&
+              (lower == 'access-control-allow-origin' ||
+                  lower == 'access-control-allow-credentials')) {
+            return;
+          }
+          for (final value in values) {
+            request.response.headers.add(name, value);
+          }
+        });
+        if (originAllowed && trimmedOrigin != null) {
+          request.response.headers.set(
+            'access-control-allow-origin',
+            trimmedOrigin,
+          );
+          request.response.headers.set(
+            'access-control-allow-credentials',
+            'true',
+          );
+        }
+
+        if (isSse) {
+          request.response.bufferOutput = false;
+        }
+
+        final iter = StreamIterator<List<int>>(backendRes);
+        backendIter = iter;
+        try {
+          if (clientDisconnected) {
+            return;
+          }
+          while (await iter.moveNext()) {
+            if (clientDisconnected) {
+              return;
+            }
+            headersCommitted = true;
+            request.response.add(iter.current);
+            if (isSse) {
+              await request.response.flush();
+            }
+          }
+        } finally {
+          backendIter = null;
+          unawaited(iter.cancel().catchError((Object _, StackTrace _) {}));
+        }
+        proxyCompleted = true;
+        headersCommitted = true;
         await request.response.close();
       } on Object {
-        // Response may already be closed/aborted by client disconnect.
+        proxyCompleted = true;
+        backendReq?.abort();
+        await _safeAbortOrErrorResponse(
+          request.response,
+          statusCode: HttpStatus.badGateway,
+          body: 'Bad Gateway',
+          headersCommitted: headersCommitted,
+        );
+        headersCommitted = true;
       }
+    } on FormatException {
+      await _safeAbortOrErrorResponse(
+        request.response,
+        statusCode: HttpStatus.badRequest,
+        body: 'Bad Request',
+        headersCommitted: headersCommitted,
+      );
+    } on HttpException {
+      await _safeAbortOrErrorResponse(
+        request.response,
+        statusCode: HttpStatus.badRequest,
+        body: 'Bad Request',
+        headersCommitted: headersCommitted,
+      );
+    } on Object {
+      await _safeAbortOrErrorResponse(
+        request.response,
+        statusCode: HttpStatus.internalServerError,
+        body: 'Internal Server Error',
+        headersCommitted: headersCommitted,
+      );
     }
   }
 
+  Uri _backendUri(int backendPort, {String? query}) => Uri(
+    scheme: 'http',
+    host: '127.0.0.1',
+    port: backendPort,
+    path: path,
+    query: query,
+  );
+
+  static String _generateInternalAuthToken() {
+    final random = Random.secure();
+    final bytes = Uint8List(32);
+    for (var i = 0; i < bytes.length; i++) {
+      bytes[i] = random.nextInt(256);
+    }
+    return base64UrlEncode(bytes);
+  }
+
+  static bool _hasValidInternalAuth(HttpRequest request, String expectedToken) {
+    final values = request.headers[_internalAuthHeader];
+    if (values == null || values.length != 1) return false;
+    return _constantTimeEquals(values.single, expectedToken);
+  }
+
+  static bool _constantTimeEquals(String a, String b) {
+    final aUnits = a.codeUnits;
+    final bUnits = b.codeUnits;
+    var diff = aUnits.length ^ bUnits.length;
+    for (var i = 0; i < bUnits.length; i++) {
+      final aUnit = i < aUnits.length ? aUnits[i] : 0;
+      diff |= aUnit ^ bUnits[i];
+    }
+    return diff == 0;
+  }
+
+  static String? _singleHeaderValue(HttpHeaders headers, String name) {
+    final values = headers[name];
+    if (values == null || values.isEmpty) return null;
+    if (values.length > 1) throw _DuplicateHeaderException(name);
+    return values.single;
+  }
+
+  static String? _singleHeaderValueOrFirst(HttpHeaders headers, String name) {
+    final values = headers[name];
+    if (values == null || values.isEmpty) return null;
+    return values.first;
+  }
+
+  static Set<String> _connectionHeaderTokens(HttpHeaders headers) {
+    final values = headers[HttpHeaders.connectionHeader];
+    if (values == null || values.isEmpty) return const <String>{};
+    final tokens = <String>{};
+    for (final value in values) {
+      for (final part in value.split(',')) {
+        final token = part.trim().toLowerCase();
+        if (token.isNotEmpty) tokens.add(token);
+      }
+    }
+    return tokens;
+  }
+
+  static String? _normalizeOrigin(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed.toLowerCase() == 'null') return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        uri.scheme.isEmpty ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.path.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment) {
+      return null;
+    }
+    final scheme = uri.scheme.toLowerCase();
+    final normalizedHost = uri.host.toLowerCase();
+    final formattedHost = normalizedHost.contains(':')
+        ? '[$normalizedHost]'
+        : normalizedHost;
+    final isDefaultPort =
+        (scheme == 'http' && uri.port == 80) ||
+        (scheme == 'https' && uri.port == 443);
+    final portPart = uri.hasPort && !isDefaultPort ? ':${uri.port}' : '';
+    return '$scheme://$formattedHost$portPart';
+  }
+
   bool _isAllowedHost(String? hostHeader) {
-    if (hostHeader == null || hostHeader.trim().isEmpty) return false;
+    if (hostHeader == null) return false;
     final trimmed = hostHeader.trim().toLowerCase();
+    if (trimmed.isEmpty) return false;
     final String hostname;
+    final String? portText;
     if (trimmed.startsWith('[')) {
       final closeIdx = trimmed.indexOf(']');
       if (closeIdx <= 1) return false;
       hostname = trimmed.substring(1, closeIdx);
+      final rest = trimmed.substring(closeIdx + 1);
+      if (rest.isEmpty) {
+        portText = null;
+      } else if (rest.startsWith(':')) {
+        portText = rest.substring(1);
+      } else {
+        return false;
+      }
     } else {
+      if (trimmed.contains('[') || trimmed.contains(']')) return false;
       final colonIdx = trimmed.indexOf(':');
-      hostname = colonIdx == -1 ? trimmed : trimmed.substring(0, colonIdx);
+      if (colonIdx == -1) {
+        hostname = trimmed;
+        portText = null;
+      } else {
+        if (trimmed.indexOf(':', colonIdx + 1) != -1) return false;
+        hostname = trimmed.substring(0, colonIdx);
+        portText = trimmed.substring(colonIdx + 1);
+      }
     }
+    if (portText != null) {
+      if (portText.isEmpty || !_digitsOnly.hasMatch(portText)) return false;
+      final parsedPort = int.tryParse(portText);
+      if (parsedPort == null || parsedPort < 1 || parsedPort > 65535) {
+        return false;
+      }
+    }
+    final normalizedBindHost = host.trim().toLowerCase();
+    final bareBindHost =
+        normalizedBindHost.startsWith('[') &&
+            normalizedBindHost.endsWith(']') &&
+            normalizedBindHost.length > 2
+        ? normalizedBindHost.substring(1, normalizedBindHost.length - 1)
+        : normalizedBindHost;
     return hostname == '127.0.0.1' ||
         hostname == 'localhost' ||
         hostname == '::1' ||
-        hostname == host.toLowerCase();
+        hostname == bareBindHost;
   }
 
   Future<List<int>> _readBodyWithLimits(HttpRequest request) async {
@@ -520,8 +908,17 @@ class GcmMcpServer {
     late final StreamSubscription<List<int>> sub;
     final timer = Timer(bodyReadTimeout, () {
       if (!completer.isCompleted) {
+        // Pause while the caller writes 408/413; cancelling immediately in
+        // dart:io aborts the underlying socket before response headers flush.
+        // The caller cancels this subscription in finally after close().
         sub.pause();
-        completer.completeError(TimeoutException('Body read timeout'));
+        completer.completeError(
+          _BodyReadAbortedException(
+            HttpStatus.requestTimeout,
+            'Request Timeout',
+            sub,
+          ),
+        );
       }
     });
 
@@ -532,7 +929,13 @@ class GcmMcpServer {
           timer.cancel();
           sub.pause();
           if (!completer.isCompleted) {
-            completer.completeError(const _BodyTooLargeException());
+            completer.completeError(
+              _BodyReadAbortedException(
+                HttpStatus.requestEntityTooLarge,
+                'Payload Too Large',
+                sub,
+              ),
+            );
           }
           return;
         }
@@ -576,16 +979,18 @@ class GcmMcpServer {
     _sessionTimers.remove(sessionId)?.cancel();
     final backend = _backendTransport;
     final client = _proxyClient;
-    if (backend == null || client == null) return;
+    final authToken = _internalAuthToken;
+    if (backend == null || client == null || authToken == null) return;
     unawaited(() async {
       try {
-        final req = await client.deleteUrl(
-          Uri.parse('http://127.0.0.1:${backend.boundPort}$path'),
-        );
+        final req = await client
+            .deleteUrl(_backendUri(backend.boundPort))
+            .timeout(const Duration(seconds: 2));
         req.headers.set('host', '127.0.0.1:${backend.boundPort}');
+        req.headers.set(_internalAuthHeader, authToken);
         req.headers.set('mcp-session-id', sessionId);
         final res = await req.close().timeout(const Duration(seconds: 2));
-        await res.drain<void>();
+        await res.drain<void>().timeout(const Duration(seconds: 2));
       } on Object {
         // Best-effort cleanup when evicting idle/overflow sessions.
       }
@@ -602,8 +1007,43 @@ class GcmMcpServer {
       ..write(body);
     await response.close();
   }
+
+  Future<void> _safeAbortOrErrorResponse(
+    HttpResponse response, {
+    required int statusCode,
+    required String body,
+    required bool headersCommitted,
+  }) async {
+    if (!headersCommitted) {
+      try {
+        response.statusCode = statusCode;
+        response.write(body);
+      } on Object {
+        // Headers may already have been sent or response already closed.
+      }
+    }
+    try {
+      await response.close();
+    } on Object {
+      // Response may already be closed/aborted by client disconnect.
+    }
+  }
 }
 
-class _BodyTooLargeException implements Exception {
-  const _BodyTooLargeException();
+class _BodyReadAbortedException implements Exception {
+  const _BodyReadAbortedException(
+    this.statusCode,
+    this.reason,
+    this.subscription,
+  );
+
+  final int statusCode;
+  final String reason;
+  final StreamSubscription<List<int>> subscription;
+}
+
+class _DuplicateHeaderException implements Exception {
+  const _DuplicateHeaderException(this.name);
+
+  final String name;
 }

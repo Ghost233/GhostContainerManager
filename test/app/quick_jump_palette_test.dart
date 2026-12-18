@@ -118,6 +118,44 @@ void main() {
     expect((result! as QuickJumpRouteTarget).routeId, 'kubernetes');
   });
 
+  testWidgets('ignores ArrowDown and Enter while IME composing is active', (
+    tester,
+  ) async {
+    final result = await _openAndCapture(
+      tester,
+      interact: () async {
+        // 'o' matches all 4 pages via keywords (docker/workspace/pod/config).
+        tester.testTextInput.updateEditingValue(
+          const TextEditingValue(
+            text: 'o',
+            selection: TextSelection.collapsed(offset: 1),
+            composing: TextRange(start: 0, end: 1),
+          ),
+        );
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        // Dialog remains open because IME composition is active.
+        expect(find.byKey(const Key('quick-jump-dialog')), findsOneWidget);
+
+        // Once composition finishes, Enter selects the original first item
+        // ('containers'), proving ArrowDown was also ignored while composing.
+        tester.testTextInput.updateEditingValue(
+          const TextEditingValue(
+            text: 'o',
+            selection: TextSelection.collapsed(offset: 1),
+          ),
+        );
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+      },
+    );
+    expect(result, isA<QuickJumpRouteTarget>());
+    expect((result! as QuickJumpRouteTarget).routeId, 'containers');
+  });
+
   testWidgets('filters by keyword and closes on Escape without selecting', (
     tester,
   ) async {

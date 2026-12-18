@@ -9,9 +9,11 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import '../../app/placeholders.dart';
+import '../../app/refresh_scope.dart';
 import '../../app/section_widgets.dart';
 import '../../services/errors.dart';
 import '../../services/mount_service.dart';
+import '../../services/resource_events.dart';
 import '../../services/resource_protection.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
@@ -100,10 +102,26 @@ class MountsPage extends StatefulWidget {
   State<MountsPage> createState() => _MountsPageState();
 }
 
-class _MountsPageState extends State<MountsPage> {
+class _MountsPageState extends State<MountsPage>
+    with AppRefreshSubscriber<MountsPage> {
   late final MountsController _mounts;
   bool _ready = false;
   bool _mutating = false;
+
+  @override
+  Set<ResourceDomain> get refreshDomains => const {
+    ResourceDomain.mounts,
+    ResourceDomain.containers,
+    ResourceDomain.compose,
+    ResourceDomain.projects,
+    ResourceDomain.system,
+  };
+
+  @override
+  void onAppRefresh(Set<ResourceDomain> domains) {
+    if (!_ready || _mounts.loading) return;
+    unawaited(_mounts.refresh());
+  }
 
   @override
   void initState() {
@@ -149,9 +167,24 @@ class _MountsPageState extends State<MountsPage> {
   };
 
   Future<void> _revealInFinder(String hostPath) async {
-    if (!Platform.isMacOS) return;
+    if (!Platform.isMacOS || !hostPath.startsWith('/')) return;
     try {
-      await Process.run('open', ['-R', hostPath], runInShell: false);
+      final result = await Process.run('open', [
+        '-R',
+        '--',
+        hostPath,
+      ], runInShell: false);
+      if (result.exitCode != 0 && mounted) {
+        final detail = '${result.stderr}'.trim();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '无法在访达中显示 $hostPath：'
+              '${detail.isEmpty ? '退出码 ${result.exitCode}' : detail}',
+            ),
+          ),
+        );
+      }
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context)

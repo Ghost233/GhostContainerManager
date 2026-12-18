@@ -12,8 +12,13 @@ List<FlSpot> statsChartSpots(
   final spots = <FlSpot>[];
   for (final sample in samples) {
     final y = value(sample);
-    if (y == null) continue;
-    spots.add(FlSpot(sample.timestamp.millisecondsSinceEpoch.toDouble(), y));
+    if (y == null || !y.isFinite) continue;
+    spots.add(
+      FlSpot(
+        sample.timestamp.millisecondsSinceEpoch.toDouble(),
+        y < 0 ? 0.0 : y,
+      ),
+    );
   }
   return spots;
 }
@@ -134,11 +139,15 @@ class StatsChartPanel extends StatelessWidget {
     final bars = <LineChartBarData>[];
     var maxY = 0.0;
     for (final item in series) {
-      for (final spot in item.spots) {
-        if (spot.y > maxY) maxY = spot.y;
-      }
-      for (final segment in splitStatsChartSpots(item.spots)) {
+      final cleanSpots = item.spots
+          .where((spot) => spot.x.isFinite && spot.y.isFinite)
+          .map((spot) => spot.y < 0 ? FlSpot(spot.x, 0.0) : spot)
+          .toList(growable: false);
+      for (final segment in splitStatsChartSpots(cleanSpots)) {
         if (segment.length < 2) continue;
+        for (final spot in segment) {
+          if (spot.y > maxY) maxY = spot.y;
+        }
         bars.add(
           LineChartBarData(
             spots: segment,
@@ -155,7 +164,10 @@ class StatsChartPanel extends StatelessWidget {
         );
       }
     }
-    final chartMaxY = maxY <= 0 ? 1.0 : maxY * 1.15;
+    final scaledMaxY = maxY * 1.15;
+    final chartMaxY = !maxY.isFinite || maxY <= 0
+        ? 1.0
+        : (scaledMaxY.isFinite ? scaledMaxY : maxY);
     final yInterval = chartMaxY / 2;
     final window = end.difference(cutoff);
     final tickInterval = window == const Duration(minutes: 5)
@@ -297,6 +309,7 @@ class StatsChartPanel extends StatelessWidget {
 
 /// Formats a Unix-millisecond chart tick as `HH:mm`.
 String formatStatsTimeTick(double milliseconds) {
+  if (!milliseconds.isFinite) return '';
   final time = DateTime.fromMillisecondsSinceEpoch(milliseconds.toInt());
   final hour = time.hour.toString().padLeft(2, '0');
   final minute = time.minute.toString().padLeft(2, '0');

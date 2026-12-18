@@ -1218,6 +1218,35 @@ void main() {
         'INVALID_ARGUMENT',
       );
 
+      // compose_down rejects path without file, and forwards optional path when file is given.
+      final downPathOnly = await callTool('compose_down', <String, Object?>{
+        'path': rootPath,
+        'projectName': 'shop',
+      });
+      expect(downPathOnly.isError, isTrue);
+      expect(
+        (downPathOnly.structuredContent!['error'] as Map)['code'],
+        'INVALID_ARGUMENT',
+      );
+
+      final downWs = await Directory('$rootPath/compose-down-ws').create();
+      final downCompose = File('${downWs.path}/compose.yaml')
+        ..writeAsStringSync('services: {}\n');
+      bridge.composeRunScript = <BridgeCommandResult>[
+        const BridgeCommandResult(
+          exitCode: 0,
+          stdout: '{"name":"downshop"}',
+          stderr: '',
+        ),
+        const BridgeCommandResult(exitCode: 0, stdout: 'down ok', stderr: ''),
+      ];
+      final downWithPath = await callTool('compose_down', <String, Object?>{
+        'file': downCompose.path,
+        'path': downWs.path,
+      });
+      expect(downWithPath.isError, isNot(true));
+      expect(bridge.calls.last, contains('down'));
+
       // compose_task_list lists background tasks tracked by ComposeService.
       final ws = await Directory('$rootPath/compose-ws').create();
       final composeFile = File('${ws.path}/compose.yaml')

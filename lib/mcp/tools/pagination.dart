@@ -25,14 +25,31 @@ const listSummaryPreviewCount = 5;
 /// Parsed `limit`/`offset` pair for one list call.
 typedef ListPageArguments = ({int limit, int offset});
 
+const double _minInt64AsDouble = -9223372036854775808.0;
+const double _maxInt64ExclusiveAsDouble = 9223372036854775808.0;
+const int _maxInt64 = 0x7fffffffffffffff;
+
+int? _asWholeInt(Object? value, {bool saturatePositive = false}) {
+  if (value is int) return value;
+  if (value is double && value.isFinite && value == value.truncateToDouble()) {
+    if (value >= _minInt64AsDouble && value < _maxInt64ExclusiveAsDouble) {
+      return value.toInt();
+    }
+    if (saturatePositive && value >= _maxInt64ExclusiveAsDouble) {
+      return _maxInt64;
+    }
+  }
+  return null;
+}
+
 /// Reads `limit`/`offset` from tool arguments, applying the shared defaults
 /// and defensive clamps (schema validation enforces the real bounds).
 ListPageArguments listPageArguments(Map<String, Object?> args) {
-  final limit = args['limit'];
-  final offset = args['offset'];
+  final limit = _asWholeInt(args['limit'], saturatePositive: true);
+  final offset = _asWholeInt(args['offset'], saturatePositive: true);
   return (
-    limit: limit is int ? limit.clamp(1, listMaxLimit) : listDefaultLimit,
-    offset: offset is int && offset > 0 ? offset : 0,
+    limit: limit != null ? limit.clamp(1, listMaxLimit) : listDefaultLimit,
+    offset: offset != null && offset > 0 ? offset : 0,
   );
 }
 

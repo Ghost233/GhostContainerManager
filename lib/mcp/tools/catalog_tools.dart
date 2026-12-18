@@ -25,6 +25,7 @@ import '../../services/kubernetes_service.dart';
 import '../../services/mount_service.dart';
 import '../../services/network_service.dart';
 import '../../services/project_service.dart';
+import '../../services/prune_guard.dart';
 import '../../services/registry_service.dart';
 import '../../services/system_service.dart';
 import '../catalog_revision.dart';
@@ -57,34 +58,53 @@ ToolCallbackRegistry buildBusinessToolRegistry({
   KubernetesService? kubernetesService,
 }) {
   final registry = ToolCallbackRegistry();
+  final project = projectService;
+  final readProtection = project == null
+      ? null
+      : buildFailClosedProtectionReader(
+          containerService: () => containerService,
+          projectService: () => project,
+          kubernetesService: () => kubernetesService,
+        );
+  final readProtectedContainerIds = project == null
+      ? null
+      : buildProtectedContainerIdsReader(() => project);
+  final guardPrune = project == null
+      ? null
+      : buildSystemPruneGuard(
+          containerService: () => containerService,
+          imageService: () => imageService,
+          mountService: () => mountService,
+          networkService: () => networkService,
+          readProtection: readProtection,
+          readProtectedContainerIds: readProtectedContainerIds,
+        );
   registerSystemTools(
     registry,
     systemService,
     containerService: containerService,
     composeService: composeService,
+    guardPrune: guardPrune,
   );
-  registerContainerTools(registry, containerService);
+  registerContainerTools(
+    registry,
+    containerService,
+    readProtectedContainerIds: readProtectedContainerIds,
+  );
   final image = imageService;
-  if (image != null) registerImageTools(registry, image);
+  if (image != null) {
+    registerImageTools(registry, image, readProtection: readProtection);
+  }
   final mount = mountService;
   if (mount != null) {
-    final project = projectService;
-    registerMountTools(
-      registry,
-      mount,
-      readProtection: project == null
-          ? null
-          : (kind) => project.readResourceProtection(
-              kind,
-              kubernetes: kubernetesService,
-            ),
-    );
+    registerMountTools(registry, mount, readProtection: readProtection);
   }
   final network = networkService;
-  if (network != null) registerNetworkTools(registry, network);
+  if (network != null) {
+    registerNetworkTools(registry, network, readProtection: readProtection);
+  }
   final compose = composeService;
   if (compose != null) registerComposeTools(registry, compose);
-  final project = projectService;
   if (project != null) {
     registerProjectTools(registry, project, kubernetes: kubernetesService);
   }
@@ -190,14 +210,17 @@ void registerCatalogTools(
       }
 
       if (tool != null) {
-        final definition = tool.isEmpty ? null : _helpToolRegistry.lookup(tool);
+        final definition =
+            tool.isEmpty || !businessTools.tools.containsKey(tool)
+            ? null
+            : _helpToolRegistry.lookup(tool);
         if (definition == null) {
           return _catalogError(
             GcmErrorCode.notFound,
             '未知工具：$tool',
             hint: _unknownToolHint(
               tool,
-              kToolCatalog.map((e) => e.name),
+              businessTools.tools.keys,
               includeAll: true,
             ),
           );
@@ -222,7 +245,8 @@ void registerCatalogTools(
       if (toolsList != null) {
         final definitions = <Map<String, Object?>>[];
         for (final name in toolsList) {
-          final definition = name.isEmpty
+          final definition =
+              name.isEmpty || !businessTools.tools.containsKey(name)
               ? null
               : _helpToolRegistry.lookup(name);
           if (definition == null) {
@@ -231,7 +255,7 @@ void registerCatalogTools(
               '未知工具：$name',
               hint: _unknownToolHint(
                 name,
-                kToolCatalog.map((e) => e.name),
+                businessTools.tools.keys,
                 includeAll: true,
               ),
             );
@@ -398,6 +422,17 @@ Future<CallToolResult> _dispatchToolCall(
       '$entryName 的 arguments 必须是对象。',
     );
   }
+  if (readOnlyOnly &&
+      tool == 'kubernetes_resource_get' &&
+      toolArgs['includeSecretData'] == true) {
+    return _catalogError(
+      GcmErrorCode.invalidArgument,
+      '不能通过 gcm_query 读取 Secret 明文数据（includeSecretData=true）。',
+      hint:
+          '请改用 gcm_call({tool: "kubernetes_resource_get", arguments: ...})；'
+          '若仅需查看脱敏后的 Secret 元数据，请省略 includeSecretData 或设为 false。',
+    );
+  }
   final inputSchema = definition.inputSchema;
   if (inputSchema != null) {
     try {
@@ -415,7 +450,53 @@ Future<CallToolResult> _dispatchToolCall(
       );
     }
   }
-  return definition.callback(toolArgs, extra);
+  final Map<String, dynamic> normalizedArgs;
+  try {
+    normalizedArgs = _normalizeWholeNumberDoublesMap(toolArgs);
+  } on _IntegerRangeException catch (error) {
+    return _catalogError(
+      GcmErrorCode.invalidArgument,
+      '工具 $tool 的整数参数超出 64 位有符号整数范围：${error.value}',
+    );
+  }
+  return definition.callback(normalizedArgs, extra);
+}
+
+const double _minInt64AsDouble = -9223372036854775808.0;
+const double _maxInt64ExclusiveAsDouble = 9223372036854775808.0;
+
+class _IntegerRangeException implements Exception {
+  const _IntegerRangeException(this.value);
+  final double value;
+}
+
+Map<String, dynamic> _normalizeWholeNumberDoublesMap(
+  Map<String, dynamic> map,
+) => <String, dynamic>{
+  for (final entry in map.entries)
+    entry.key: _normalizeWholeNumberDoubles(entry.value),
+};
+
+Object? _normalizeWholeNumberDoubles(Object? value) {
+  if (value is double) {
+    if (value.isFinite && value == value.truncateToDouble()) {
+      if (value >= _minInt64AsDouble && value < _maxInt64ExclusiveAsDouble) {
+        return value.toInt();
+      }
+      throw _IntegerRangeException(value);
+    }
+    return value;
+  }
+  if (value is Map) {
+    return <String, dynamic>{
+      for (final entry in value.entries)
+        '${entry.key}': _normalizeWholeNumberDoubles(entry.value),
+    };
+  }
+  if (value is List) {
+    return value.map(_normalizeWholeNumberDoubles).toList();
+  }
+  return value;
 }
 
 String _validationHint(String tool, JsonObject inputSchema) {

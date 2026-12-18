@@ -55,8 +55,9 @@ Map<String, Object?> _containerSummaryJson(ContainerSnapshotInfo c) {
 /// Registers the container tools on [service].
 void registerContainerTools(
   ToolRegistrar service,
-  ContainerService containerService,
-) {
+  ContainerService containerService, {
+  Future<Set<String>> Function()? readProtectedContainerIds,
+}) {
   registerCatalogTool(
     service,
     'container_list',
@@ -482,6 +483,7 @@ void registerContainerTools(
     callback: (args, extra) => guardToolCall(() async {
       final result = await containerService.pruneStopped(
         labelFilter: args['labelFilter'] as String?,
+        readProtectedContainerIds: readProtectedContainerIds,
       );
       return (
         data: result.toJson(),

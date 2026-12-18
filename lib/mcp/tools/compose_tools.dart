@@ -270,10 +270,12 @@ void registerComposeTools(
     'compose_down',
     callback: (args, extra) => guardToolCall(() async {
       final file = args['file'] as String?;
+      final path = args['path'] as String?;
       final projectName = args['projectName'] as String?;
       final removeOrphans = args['removeOrphans'] == true;
       final removeVolumes = args['removeVolumes'] == true;
       final hasFile = file != null && file.isNotEmpty;
+      final hasPath = path != null && path.isNotEmpty;
       final ComposeRunResult result;
       if (hasFile) {
         result = await composeService.downProject(
@@ -283,8 +285,14 @@ void registerComposeTools(
                 ? null
                 : projectName,
           ),
+          path: hasPath ? path : null,
           removeOrphans: removeOrphans,
           removeVolumes: removeVolumes,
+        );
+      } else if (hasPath) {
+        throw const GcmException(
+          GcmErrorCode.invalidArgument,
+          'compose_down 指定 path 时必须提供 file（Compose 文件绝对路径）。',
         );
       } else if (removeVolumes) {
         throw const GcmException(

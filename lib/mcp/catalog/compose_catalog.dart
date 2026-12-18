@@ -436,8 +436,11 @@ final List<ToolCatalogEntry> composeCatalog = <ToolCatalogEntry>[
     inputSchema: const JsonObject(
       properties: <String, JsonSchema>{
         'file': JsonString(
-          description:
-              'compose 文件绝对路径（与 projectName 至少一项；启用 removeVolumes 时必填）',
+          description: 'compose 文件绝对路径（与 projectName 至少一项；启用 removeVolumes 或指定 path 时必填）',
+        ),
+        'path': JsonString(
+          description: '可选已登记的绝对管理目录路径（传入时须提供 file，用于核对目录并加锁）',
+          minLength: 1,
         ),
         'projectName': JsonString(description: '项目名（与 file 至少一项）'),
         'removeOrphans': JsonBoolean(

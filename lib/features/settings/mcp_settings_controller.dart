@@ -130,14 +130,28 @@ class McpSettingsController extends ChangeNotifier {
 
   Future<void> setEnabled(bool value) async {
     if (_busy || _disposed || enabled == value) return;
+    final previous = enabled;
     enabled = value;
-    _persistSettings();
+    try {
+      _persistSettings();
+    } catch (error) {
+      enabled = previous;
+      lastError = 'MCP server 保存设置失败：$error';
+      if (!_disposed) notifyListeners();
+      return;
+    }
     await sync();
   }
 
-  Future<void> setPort(int value) {
+  Future<void> setPort(int value) async {
+    if (_busy || _disposed) return;
+    if (value < 1 || value > 65535) {
+      lastError = 'MCP server 端口无效：$value（须为 1–65535）';
+      notifyListeners();
+      return;
+    }
     final bind = enabled && (running || lastError != null);
-    return _run('启动', () async {
+    await _run('启动', () async {
       if (bind && value != boundPort) {
         await _start(value);
       } else {
@@ -186,8 +200,11 @@ class McpSettingsController extends ChangeNotifier {
     final previous = _server;
     _server = server;
     port = requestedPort;
-    _writeEndpointFile(server.boundPort);
-    await previous?.stop();
+    try {
+      _writeEndpointFile(server.boundPort);
+    } finally {
+      await previous?.stop();
+    }
   }
 
   Future<void> _stop() async {
@@ -255,8 +272,20 @@ class McpSettingsController extends ChangeNotifier {
     final temp = File(
       '${target.path}.tmp.$pid.${DateTime.now().microsecondsSinceEpoch}',
     );
-    temp.writeAsStringSync(contents, flush: true);
-    temp.renameSync(target.path);
+    var renamed = false;
+    try {
+      temp.writeAsStringSync(contents, flush: true);
+      temp.renameSync(target.path);
+      renamed = true;
+    } finally {
+      if (!renamed) {
+        try {
+          if (temp.existsSync()) temp.deleteSync();
+        } on Object {
+          // Best-effort cleanup of temp file when write or rename fails.
+        }
+      }
+    }
   }
 
   @override

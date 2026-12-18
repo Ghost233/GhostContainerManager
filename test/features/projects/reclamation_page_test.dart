@@ -377,4 +377,47 @@ void main() {
     expect(find.text('image:old'), findsOneWidget);
     expect(find.text('demo:old'), findsNothing);
   });
+
+  testWidgets('容忍非 String 的 row id，且全选 A 级候选仅作用于当前筛选可见行', (tester) async {
+    final service = ReclamationFixture()
+      ..customDirectories = ['/workspace/a']
+      ..onPreview = (path) async => {
+        'path': path,
+        'directoryStatus': 'available',
+        'confirmationRequired': [
+          {
+            'id': 12345,
+            'reference': 'malformed-row',
+            'kind': 'container',
+            'action': 'removeStoppedContainer',
+          },
+          {
+            'id': 'cand-alpha',
+            'reference': 'alpha-old',
+            'kind': 'container',
+            'action': 'removeStoppedContainer',
+          },
+          {
+            'id': 'cand-beta',
+            'reference': 'beta-old',
+            'kind': 'container',
+            'action': 'removeStoppedContainer',
+          },
+        ],
+      };
+    await pumpPage(tester, service);
+    expect(tester.takeException(), isNull);
+    expect(find.text('全选 A 级候选（2）'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), 'alpha');
+    await tester.pumpAndSettle();
+    expect(find.text('全选 A 级候选（1）'), findsOneWidget);
+
+    await tester.tap(find.text('全选 A 级候选（1）'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '');
+    await tester.pumpAndSettle();
+    expect(find.text('全选 A 级候选（2）'), findsOneWidget);
+    expect(find.text('批量回收已选（1）'), findsOneWidget);
+  });
 }

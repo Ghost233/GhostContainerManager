@@ -44,7 +44,13 @@ extension ProjectDesktopProtection on ProjectService {
   Future<Map<ResourceKey, ResourceProtection>> readResourceProtection(
     String kind, {
     KubernetesService? kubernetes,
-  }) => _cleanup.readResourceProtection(directoryRegistry, kind, kubernetes);
+    bool failClosed = false,
+  }) => _cleanup.readResourceProtection(
+    directoryRegistry,
+    kind,
+    kubernetes,
+    failClosed: failClosed,
+  );
 
   Future<Map<String, String>> managedDirectoryStatuses() async => {
     for (final path in await registeredCleanupDirectories())

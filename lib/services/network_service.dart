@@ -9,6 +9,7 @@ import '../bridge/container_bridge.dart';
 import 'container_models.dart';
 import 'container_service.dart';
 import 'errors.dart';
+import 'resource_protection.dart';
 import 'system_parser.dart';
 
 /// One network as reported by `container network ls`.
@@ -110,17 +111,20 @@ class NetworkService {
     required ContainerBridge bridge,
     required ContainerService containerService,
     this.onChanged,
+    ReadResourceProtection? readProtection,
   }) : _bridge = bridge,
-       _containerService = containerService;
+       _containerService = containerService,
+       _readProtection = readProtection;
 
   final ContainerBridge _bridge;
   final ContainerService _containerService;
   final void Function()? onChanged;
+  final ReadResourceProtection? _readProtection;
 
   static const String builtinRoleLabel = 'com.ghost233.resource.role';
   static const Set<String> builtinNetworks = <String>{'bridge', 'host', 'none'};
   static final RegExp _namePattern = RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*$');
-  static final RegExp _fullIdPattern = RegExp(r'^[0-9a-f]{64}$');
+  static final RegExp _hexIdPattern = RegExp(r'^[0-9a-f]{1,64}$');
 
   /// All networks with member counts. Includes `default` even when no
   /// container is attached.
@@ -160,14 +164,15 @@ class NetworkService {
     String id, {
     String? expectedNativeId,
   }) async {
-    final raw = await _bridge.networkInspect(id);
+    final validId = _validReference(id, kind: 'network');
+    final raw = await _bridge.networkInspect(validId);
     if (!raw.ok) {
       final lower = raw.combinedOutput.toLowerCase();
       if (!raw.timedOut &&
           (lower.contains('not found') || lower.contains('no such'))) {
         throw GcmException(
           GcmErrorCode.notFound,
-          'Network "$id" was not found.',
+          'Network "$validId" was not found.',
           hint: 'Run network_list for the exact name.',
         );
       }
@@ -179,7 +184,7 @@ class NetworkService {
     final parsed = _parseNetworkInspect(raw.stdout);
     NetworkInfo? match;
     for (final network in parsed) {
-      if ((network.id == id || network.nativeId == id) &&
+      if ((network.id == validId || network.nativeId == validId) &&
           (expectedNativeId == null || network.nativeId == expectedNativeId)) {
         match = network;
         break;
@@ -188,7 +193,7 @@ class NetworkService {
     if (match == null) {
       throw GcmException(
         GcmErrorCode.notFound,
-        'Network "$id" was not found.',
+        'Network "$validId" was not found.',
         hint: 'Run network_list for the exact name.',
       );
     }
@@ -296,10 +301,64 @@ class NetworkService {
     );
   }
 
+  static bool _isBlockingNetworkProtection(
+    ResourceProtection protection, {
+    bool ignoreInUse = false,
+  }) {
+    if (protection.builtin || protection.retained) {
+      return true;
+    }
+    if (!ignoreInUse && protection.inUse) {
+      return true;
+    }
+    if (protection.reasons.any(
+      (reason) =>
+          reason != 'ownershipUnverified' &&
+          (!ignoreInUse || reason != 'containerReference'),
+    )) {
+      return true;
+    }
+    return protection.incomplete && protection.reasons.isEmpty;
+  }
+
+  static NetworkInfo? _selectNetworkMatch(
+    List<NetworkInfo> networks,
+    String query,
+  ) {
+    final exact = networks
+        .where((n) => n.id == query || n.nativeId == query)
+        .toList(growable: false);
+    if (exact.length == 1) return exact.single;
+    if (exact.length > 1) {
+      throw GcmException(
+        GcmErrorCode.conflict,
+        'Network "$query" is ambiguous; specify the full network ID.',
+      );
+    }
+    if (_hexIdPattern.hasMatch(query)) {
+      final prefix = networks
+          .where((n) => n.nativeId != null && n.nativeId!.startsWith(query))
+          .toList(growable: false);
+      if (prefix.length == 1) return prefix.single;
+      if (prefix.length > 1) {
+        throw GcmException(
+          GcmErrorCode.conflict,
+          'Network ID prefix "$query" is ambiguous; specify the full network ID.',
+        );
+      }
+    }
+    return null;
+  }
+
   /// Deletes a Docker network (`docker network rm`).
   ///
-  /// Built-in networks (`bridge`, `host`, `none`) are always blocked.
-  Future<void> deleteNetwork(String id, {String? expectedNativeId}) async {
+  /// Built-in networks (`bridge`, `host`, `none`) and networks marked with
+  /// [builtinRoleLabel] are always blocked.
+  Future<void> deleteNetwork(
+    String id, {
+    String? expectedNativeId,
+    ReadResourceProtection? readProtection,
+  }) async {
     final validId = _validReference(id, kind: 'network');
     if (builtinNetworks.contains(validId)) {
       throw GcmException(
@@ -307,31 +366,68 @@ class NetworkService {
         'Built-in network "$validId" cannot be deleted.',
       );
     }
-    if (expectedNativeId != null || _fullIdPattern.hasMatch(validId)) {
-      final inspected = await _bridge.networkInspect(validId);
-      if (!inspected.ok) {
+    NetworkInfo? match;
+    final inspected = await _bridge.networkInspect(validId);
+    if (inspected.ok && !inspected.outputMayBeIncomplete) {
+      match = _selectNetworkMatch(
+        _parseNetworkInspect(inspected.stdout),
+        validId,
+      );
+    } else if (!inspected.timedOut &&
+        !inspected.outputMayBeIncomplete &&
+        _hexIdPattern.hasMatch(validId)) {
+      final lower = inspected.combinedOutput.toLowerCase();
+      if (lower.contains('not found') || lower.contains('no such')) {
+        match = _selectNetworkMatch(await listNetworks(), validId);
+      } else {
         _ensureMutationOk(inspected, 'network inspect', id: validId);
       }
-      final parsed = _parseNetworkInspect(inspected.stdout);
-      final match = parsed
-          .where((n) => n.id == validId || n.nativeId == validId)
-          .firstOrNull;
-      if (match == null) {
-        throw GcmException(
-          GcmErrorCode.notFound,
-          'Network "$validId" was not found.',
-        );
-      }
-      if (match.builtin) {
+    } else {
+      _ensureMutationOk(inspected, 'network inspect', id: validId);
+    }
+    if (match == null) {
+      throw GcmException(
+        GcmErrorCode.notFound,
+        'Network "$validId" was not found.',
+      );
+    }
+    if (match.builtin) {
+      throw GcmException(
+        GcmErrorCode.conflict,
+        'Built-in network "${match.id}" cannot be deleted.',
+      );
+    }
+    if (match.labels[builtinRoleLabel]?.isNotEmpty == true) {
+      throw GcmException(
+        GcmErrorCode.conflict,
+        'Network "${match.id}" is marked as a built-in/protected resource.',
+      );
+    }
+    if (expectedNativeId != null && match.nativeId != expectedNativeId) {
+      throw GcmException(
+        GcmErrorCode.conflict,
+        'Network "$validId" identity changed before deletion.',
+      );
+    }
+    final reader = readProtection ?? _readProtection;
+    if (reader != null) {
+      final protections = await reader('network');
+      final protection =
+          (match.nativeId == null
+              ? null
+              : protections[(kind: 'network', identity: match.nativeId!)]) ??
+          protections[(kind: 'network', identity: match.id)];
+      if (protection != null && _isBlockingNetworkProtection(protection)) {
+        final blockingReasons = protection.reasons
+            .where((reason) => reason != 'ownershipUnverified')
+            .toList(growable: false);
+        final reasons = blockingReasons.isEmpty
+            ? protection.group.label
+            : blockingReasons.join(', ');
         throw GcmException(
           GcmErrorCode.conflict,
-          'Built-in network "${match.id}" cannot be deleted.',
-        );
-      }
-      if (expectedNativeId != null && match.nativeId != expectedNativeId) {
-        throw GcmException(
-          GcmErrorCode.conflict,
-          'Network "$validId" identity changed before deletion.',
+          'Network "${match.id}" is protected ($reasons).',
+          hint: 'Use the explicit directory cleanup flow to release or confirm deletion.',
         );
       }
     }
@@ -387,11 +483,110 @@ class NetworkService {
     onChanged?.call();
   }
 
+  /// Validates that pruning unused user-defined networks will not remove any
+  /// built-in-role or protected/retained network.
+  ///
+  /// When [ignoreContainerIds] is non-empty (used by `system_prune` for
+  /// stopped containers about to be deleted in the same command), attachments
+  /// belonging solely to those containers do not count as keeping a network
+  /// in use.
+  Future<void> ensurePruneNetworksAllowed({
+    ReadResourceProtection? readProtection,
+    Set<String> ignoreContainerIds = const <String>{},
+  }) async {
+    final rawList = await _bridge.networkList();
+    _ensureMutationOk(rawList, 'network list');
+    final networks = parseNetworkList(rawList.stdout);
+    final byId = <String, NetworkInfo>{
+      for (final network in networks)
+        if (network.nativeId != null) network.nativeId!: network,
+    };
+    final byName = <String, NetworkInfo>{
+      for (final network in networks) network.id: network,
+    };
+    final roleProtected = networks
+        .where(
+          (network) =>
+              !builtinNetworks.contains(network.id) &&
+              network.labels[builtinRoleLabel]?.isNotEmpty == true,
+        )
+        .toList(growable: false);
+    final reader = readProtection ?? _readProtection;
+    List<ContainerSnapshotInfo>? survivingContainers;
+    if (roleProtected.isNotEmpty ||
+        (reader != null && ignoreContainerIds.isNotEmpty)) {
+      final allContainers = await _containerService.listContainers(
+        const ContainerQuery(),
+      );
+      survivingContainers = ignoreContainerIds.isEmpty
+          ? allContainers
+          : allContainers
+                .where(
+                  (container) =>
+                      !ignoreContainerIds.contains(container.id) &&
+                      (container.dockerId == null ||
+                          !ignoreContainerIds.contains(container.dockerId)),
+                )
+                .toList(growable: false);
+    }
+    bool isUsedBySurviving(NetworkInfo network) => survivingContainers!.any(
+      (container) => container.networks.any(
+        (attachment) => _matchesNetwork(container, attachment, network),
+      ),
+    );
+    if (roleProtected.isNotEmpty) {
+      final unusedProtected = roleProtected
+          .where((network) => !isUsedBySurviving(network))
+          .toList(growable: false);
+      if (unusedProtected.isNotEmpty) {
+        throw GcmException(
+          GcmErrorCode.conflict,
+          'Built-in or protected unused networks exist (${unusedProtected.length}); refusing blind network prune.',
+          hint: 'Release or delete specific unprotected networks instead.',
+        );
+      }
+    }
+    if (reader != null) {
+      final protections = await reader('network');
+      final blocked = <String>[];
+      for (final entry in protections.entries) {
+        final identity = entry.key.identity;
+        final network = byId[identity] ?? byName[identity];
+        if (builtinNetworks.contains(identity) ||
+            (network != null && builtinNetworks.contains(network.id))) {
+          continue;
+        }
+        final protection = entry.value;
+        final stillUsed = ignoreContainerIds.isEmpty
+            ? protection.inUse
+            : (protection.inUse &&
+                  network != null &&
+                  isUsedBySurviving(network));
+        if (!stillUsed &&
+            _isBlockingNetworkProtection(
+              protection,
+              ignoreInUse: protection.inUse,
+            )) {
+          blocked.add(identity);
+        }
+      }
+      if (blocked.isNotEmpty) {
+        throw GcmException(
+          GcmErrorCode.conflict,
+          'Protected or retained networks exist (${blocked.length}); refusing blind network prune.',
+          hint: 'Release or delete specific unprotected networks instead.',
+        );
+      }
+    }
+  }
+
   /// Prunes all unused user-defined networks (`docker network prune --force`).
   Future<NetworkPruneResult> pruneNetworks({
     List<String> filters = const <String>[],
+    ReadResourceProtection? readProtection,
   }) async {
     final normalizedFilters = validateDockerFilters(filters);
+    await ensurePruneNetworksAllowed(readProtection: readProtection);
     final result = await _bridge.networkPrune(filters: normalizedFilters);
     _ensureMutationOk(result, 'network prune');
     onChanged?.call();

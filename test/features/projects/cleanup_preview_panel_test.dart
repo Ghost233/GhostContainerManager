@@ -86,6 +86,9 @@ class _CleanupPanelService implements ProjectService {
   onPreview;
   Future<Map<String, Object?>> Function(String path)? onPlanDeep;
   Future<Map<String, Object?>> Function(String path)? onPlanRetained;
+  Future<Map<String, Object?>> Function(String path)? onPlanWorkspaceRelease;
+  Future<List<Map<String, Object?>>> Function(List<String> paths)? onPlanBatch;
+  Future<ProjectBuildResult> Function(String? path, String name)? onBuild;
   Future<Map<String, Object?>> Function({
     required String? path,
     required String planId,
@@ -122,6 +125,33 @@ class _CleanupPanelService implements ProjectService {
   Future<Map<String, Object?>> planRetainedContainerCleanup(
     String path,
   ) async => onPlanRetained!(path);
+
+  @override
+  Future<Map<String, Object?>> planWorkspaceRelease({
+    required String path,
+    KubernetesService? kubernetes,
+    bool preauthorized = false,
+  }) async => onPlanWorkspaceRelease!(path);
+
+  @override
+  Future<List<Map<String, Object?>>> planCleanupHistoryBatch(
+    List<String> paths,
+  ) async => onPlanBatch!(paths);
+
+  @override
+  Future<ProjectBuildResult> buildProject({
+    String? project,
+    String? path,
+    required String name,
+    String? dockerfile,
+    String? context,
+    Map<String, String> buildArgs = const <String, String>{},
+    bool skipTests = true,
+    List<String>? testCommand,
+    bool noCache = false,
+    void Function(String line)? onProgress,
+    Stream<void>? cancellation,
+  }) async => onBuild!(path, name);
 
   @override
   Future<Map<String, Object?>> executeProjectCleanup({
@@ -734,6 +764,203 @@ void main() {
         expect(cancelled, isTrue);
       },
     );
+
+    testWidgets(
+      'Kubernetes workspace release candidate (drainAndDeleteKubernetesObject) can be selected and approved',
+      (tester) async {
+        await _setSurface(tester, const Size(1100, 760));
+        final approvedLists = <List<String>>[];
+        final service = _CleanupPanelService();
+        service.onPlanWorkspaceRelease = (path) async => {
+          'planId': 'ws-k8s-1',
+          'candidates': [
+            {
+              'id': 'k8s-deploy-web',
+              'kind': 'Deployment',
+              'reference': 'demo/web',
+              'action': 'drainAndDeleteKubernetesObject',
+            },
+          ],
+        };
+        service.onExecute =
+            ({
+              required path,
+              required planId,
+              required approved,
+              required confirmedVolume,
+              required source,
+            }) async {
+              expect(planId, 'ws-k8s-1');
+              approvedLists.add(approved);
+              return {'deleted': approved};
+            };
+
+        expect(
+          isBLevelWorkspaceCandidate(const {
+            'action': 'drainAndDeleteKubernetesObject',
+          }),
+          isTrue,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: CleanupPreviewPanel(
+                service: service,
+                initialDirectory: '/workspace/demo',
+                initialMode: CleanupPreviewMode.workspace,
+                lockDirectory: true,
+                initialReport: const {
+                  'path': '/workspace/demo',
+                  'directoryStatus': 'available',
+                  'confirmationRequired': [
+                    {
+                      'id': 'k8s-deploy-web',
+                      'kind': 'Deployment',
+                      'reference': 'demo/web',
+                      'action': 'drainAndDeleteKubernetesObject',
+                    },
+                  ],
+                },
+              ),
+            ),
+          ),
+        );
+        await _pumpTransition(tester);
+
+        expect(find.text('选择要释放的资源…'), findsOneWidget);
+        await tester.tap(find.text('选择要释放的资源…'));
+        await _pumpTransition(tester);
+
+        expect(find.text('批准释放工作区资源'), findsOneWidget);
+        expect(find.textContaining('拟议操作：排空并删除 Kubernetes 对象'), findsOneWidget);
+        await tester.tap(find.text('全选候选'));
+        await tester.pump();
+        await tester.tap(find.text('回收已选（1）'));
+        await _pumpTransition(tester);
+
+        expect(approvedLists, [
+          ['k8s-deploy-web'],
+        ]);
+      },
+    );
+
+    testWidgets(
+      'deduplicates registered directories, forwards InlineHistoryBatchSection busy state, and hides volume confirm for retained rows',
+      (tester) async {
+        await _setSurface(tester, const Size(1100, 760));
+        final batchCompleter = Completer<List<Map<String, Object?>>>();
+        final busyEvents = <bool>[];
+        final service = _CleanupPanelService()
+          ..registeredDirectories = const [
+            '/workspace/demo',
+            '/workspace/demo',
+            '/workspace/other',
+          ];
+        service.onPlanBatch = (_) => batchCompleter.future;
+        service.onPlanDeep = (_) async => {
+          'planId': 'deep-2',
+          'candidates': [
+            {
+              'id': 'vol-cand',
+              'kind': 'volume',
+              'reference': 'cache-vol',
+              'action': 'removeVolume',
+            },
+          ],
+          'retained': [
+            {
+              'id': 'vol-ret',
+              'kind': 'volume',
+              'reference': 'keep-vol',
+              'reason': 'persistentData',
+            },
+          ],
+        };
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: CleanupPreviewPanel(
+                service: service,
+                initialDirectory: '/workspace/demo',
+                onBusyChanged: busyEvents.add,
+              ),
+            ),
+          ),
+        );
+        await _pumpTransition(tester);
+
+        final dropdown = tester.widget<DropdownButton<String>>(
+          find.byType(DropdownButton<String>),
+        );
+        expect(dropdown.items!.map((item) => item.value).toList(), [
+          '/workspace/demo',
+          '/workspace/other',
+        ]);
+
+        await tester.tap(find.text('跨目录历史清理…'));
+        await _pumpTransition(tester);
+        await tester.tap(find.text('全选目录'));
+        await tester.pump();
+        busyEvents.clear();
+        await tester.tap(find.text('预览历史候选'));
+        await tester.pump();
+        expect(busyEvents, [true]);
+
+        batchCompleter.complete(const []);
+        await _pumpTransition(tester);
+        expect(busyEvents, [true, false]);
+
+        // Switch to deep mode: retained volume must not expose single-volume confirm button.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: CleanupPreviewPanel(
+                key: const ValueKey('deep-retained-check'),
+                service: service,
+                initialDirectory: '/workspace/demo',
+                initialMode: CleanupPreviewMode.deep,
+                lockDirectory: true,
+                initialReport: const {
+                  'path': '/workspace/demo',
+                  'directoryStatus': 'available',
+                  'confirmationRequired': [
+                    {
+                      'id': 'vol-cand',
+                      'kind': 'volume',
+                      'reference': 'cache-vol',
+                      'action': 'removeVolume',
+                    },
+                  ],
+                  'retained': [
+                    {
+                      'id': 'vol-ret',
+                      'kind': 'volume',
+                      'reference': 'keep-vol',
+                      'reason': 'persistentData',
+                    },
+                  ],
+                },
+              ),
+            ),
+          ),
+        );
+        await _pumpTransition(tester);
+        await tester.tap(find.text('准备卷清理计划'));
+        await _pumpTransition(tester);
+
+        await tester.tap(find.text('keep-vol').first);
+        await _pumpTransition(tester);
+        expect(find.text('单卷核对与删除：keep-vol…'), findsNothing);
+
+        final cacheRow = find.text('cache-vol').first;
+        await tester.ensureVisible(cacheRow);
+        await tester.tap(cacheRow);
+        await _pumpTransition(tester);
+        expect(find.text('单卷核对与删除：cache-vol…'), findsOneWidget);
+      },
+    );
   });
 
   group('cleanup_result_view & mergeReclamationRecords', () {
@@ -1104,6 +1331,99 @@ void main() {
           ),
         ]);
         expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'closing log panel during active build keeps actions disabled and offers reopen button',
+      (tester) async {
+        await _setSurface(tester, const Size(1000, 720));
+        final buildCompleter = Completer<ProjectBuildResult>();
+        final service = _CleanupPanelService();
+        service.onGetProject = (path) async => ProjectDetails(
+          project: 'demo',
+          path: path,
+          containers: const [],
+          images: const [
+            ProjectImageStatus(
+              reference: 'demo-go1:latest',
+              inUse: false,
+              pushedToRegistry: false,
+            ),
+          ],
+        );
+        service.onBuild = (_, _) => buildCompleter.future;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DirectoryBuildImagesTab(
+                path: '/workspace/demo',
+                service: service,
+                hasProjectConfig: true,
+                hasDockerfile: true,
+                onProjectInitialized: () {},
+              ),
+            ),
+          ),
+        );
+        await _pumpTransition(tester);
+
+        await tester.tap(find.byKey(const Key('directory-build-button')));
+        await _pumpTransition(tester);
+        await tester.tap(find.widgetWithText(FilledButton, '开始构建'));
+        await _pumpTransition(tester);
+
+        await tester.tap(find.byTooltip('关闭日志'));
+        await tester.pump();
+
+        expect(
+          tester
+              .widget<ButtonStyleButton>(
+                find.byKey(const Key('directory-build-button')),
+              )
+              .onPressed,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<ButtonStyleButton>(
+                find.byKey(const Key('directory-push-button')),
+              )
+              .onPressed,
+          isNull,
+        );
+        expect(
+          tester
+              .widget<ButtonStyleButton>(
+                find.byKey(const Key('directory-failure-log-button')),
+              )
+              .onPressed,
+          isNull,
+        );
+        expect(find.text('查看构建日志'), findsOneWidget);
+
+        await tester.tap(find.text('查看构建日志'));
+        await tester.pump();
+        expect(find.byTooltip('关闭日志'), findsOneWidget);
+
+        buildCompleter.complete(
+          const ProjectBuildResult(
+            project: 'demo',
+            image: 'demo-go2:latest',
+            exitCode: 0,
+            durationMs: 120,
+          ),
+        );
+        await _pumpTransition(tester);
+        expect(
+          tester
+              .widget<ButtonStyleButton>(
+                find.byKey(const Key('directory-build-button')),
+              )
+              .onPressed,
+          isNotNull,
+        );
       },
     );
   });

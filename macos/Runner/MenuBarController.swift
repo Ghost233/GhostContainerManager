@@ -189,7 +189,9 @@ final class RunnerMenuBarController: NSObject {
     windowClosed = false
     applyVisibility()
     if window?.isMiniaturized == true { window?.deminiaturize(nil) }
-    NSApp.activate()
+    // Cooperative NSApp.activate() can remain behind other apps when reopened
+    // via MacLauncherBridge or the single-instance lock file.
+    NSApp.activate(ignoringOtherApps: true)
     window?.makeKeyAndOrderFront(nil)
   }
 

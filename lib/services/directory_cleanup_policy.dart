@@ -74,6 +74,15 @@ class _StoredCleanupPolicy {
   String? inheritedGrant;
   int? imageHistoryRevision;
 
+  _StoredCleanupPolicy clone() => _StoredCleanupPolicy(identity)
+    ..workspacePreauthorization = workspacePreauthorization
+    ..workspaceRevision = workspaceRevision
+    ..longTermRetention = longTermRetention
+    ..treeGrant = treeGrant
+    ..inheritedFrom = inheritedFrom
+    ..inheritedGrant = inheritedGrant
+    ..imageHistoryRevision = imageHistoryRevision;
+
   Map<String, Object?> toJson() => {
     'identity': identity,
     'workspacePreauthorization': ?workspacePreauthorization,

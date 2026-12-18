@@ -653,6 +653,29 @@ class KubernetesService {
     }
   }
 
+  Future<T> _runWithOptionalNamespaceLock<T>(
+    String targetId,
+    String namespace,
+    Future<T> Function() action,
+  ) {
+    final registry = directoryRegistry;
+    if (registry == null) return action();
+    return _withNamespaceLock(registry, targetId, namespace, action);
+  }
+
+  static Future<String> _canonicalWorkspaceOrMissing(
+    DirectoryRegistry registry,
+    String path,
+  ) async {
+    try {
+      return await registry.resolveExistingOrMissingPath(path);
+    } on ArgumentError {
+      throw _invalidWorkspace;
+    } on FileSystemException {
+      throw _invalidWorkspace;
+    }
+  }
+
   static Future<String> _canonicalWorkspace(
     DirectoryRegistry registry,
     String path,
@@ -848,7 +871,20 @@ class KubernetesService {
     Future<T> Function(KubernetesReadSession) action, {
     Future<KubernetesReadSession> Function()? connect,
   }) async {
-    final session = await (connect ?? open)();
+    final KubernetesReadSession session;
+    try {
+      session = await (connect ?? open)();
+    } on FormatException {
+      throw const GcmException(
+        GcmErrorCode.runtimeUnavailable,
+        '本机 Kubernetes 配置或响应数据无法识别。',
+      );
+    } on FileSystemException {
+      throw const GcmException(
+        GcmErrorCode.runtimeUnavailable,
+        '无法读取本机 Kubernetes 配置。',
+      );
+    }
     try {
       return await action(session);
     } on FormatException {
@@ -1129,6 +1165,8 @@ class KubernetesService {
     }
   }
 
+  static const _defaultPodLogLimitBytes = 2 * 1024 * 1024;
+
   Future<
     ({
       KubernetesTarget target,
@@ -1154,6 +1192,18 @@ class KubernetesService {
     if (container != null && !_namespaceName.hasMatch(container)) {
       throw const GcmException(GcmErrorCode.invalidArgument, '容器名称无效。');
     }
+    if (tailLines != null && tailLines < 0) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'tailLines 不能为负数。',
+      );
+    }
+    if (sinceSeconds != null && sinceSeconds < 1) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'sinceSeconds 必须大于或等于 1。',
+      );
+    }
     return _read((session) async {
       if (session is! KubernetesLogSession) {
         throw const GcmException(
@@ -1178,6 +1228,7 @@ class KubernetesService {
           if (sinceSeconds != null) 'sinceSeconds': '$sinceSeconds',
           if (previous) 'previous': 'true',
           if (timestamps) 'timestamps': 'true',
+          'limitBytes': '$_defaultPodLogLimitBytes',
         },
       ).query;
       final logPath = query.isEmpty ? '$podPath/log' : '$podPath/log?$query';
@@ -1319,18 +1370,29 @@ class KubernetesService {
       if (expectedTargetId != null && expectedTargetId != session.target.id) {
         throw _targetChanged;
       }
-      final nsRaw = await session.get('/api/v1/namespaces/$namespace');
-      final ns = await _namespace(session, nsRaw);
-      if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
-        throw _namespaceChanged;
-      }
-      final path = '${kind.apiPath}/namespaces/$namespace/${kind.plural}/$name';
-      final updated = await session.patchResource(path, {
-        'metadata': {'uid': uid, 'resourceVersion': resourceVersion},
-        'spec': {'replicas': replicas},
-      });
-      _notifyChanged();
-      return _resource(kind, namespace, updated);
+      return _runWithOptionalNamespaceLock(
+        session.target.id,
+        namespace,
+        () async {
+          final nsRaw = await session.get('/api/v1/namespaces/$namespace');
+          final ns = await _namespace(session, nsRaw);
+          if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
+            throw _namespaceChanged;
+          }
+          if (ns.ownership.kind == KubernetesOwnershipKind.public ||
+              ns.ownership.kind == KubernetesOwnershipKind.system) {
+            throw _namespaceProtected;
+          }
+          final path =
+              '${kind.apiPath}/namespaces/$namespace/${kind.plural}/$name';
+          final updated = await session.patchResource(path, {
+            'metadata': {'uid': uid, 'resourceVersion': resourceVersion},
+            'spec': {'replicas': replicas},
+          });
+          _notifyChanged();
+          return _resource(kind, namespace, updated);
+        },
+      );
     });
   }
 
@@ -1364,28 +1426,39 @@ class KubernetesService {
       if (expectedTargetId != null && expectedTargetId != session.target.id) {
         throw _targetChanged;
       }
-      final nsRaw = await session.get('/api/v1/namespaces/$namespace');
-      final ns = await _namespace(session, nsRaw);
-      if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
-        throw _namespaceChanged;
-      }
-      final path = '${kind.apiPath}/namespaces/$namespace/${kind.plural}/$name';
-      final updated = await session.patchResource(path, {
-        'metadata': {'uid': uid, 'resourceVersion': resourceVersion},
-        'spec': {
-          'template': {
-            'metadata': {
-              'annotations': {
-                'kubectl.kubernetes.io/restartedAt': DateTime.now()
-                    .toUtc()
-                    .toIso8601String(),
+      return _runWithOptionalNamespaceLock(
+        session.target.id,
+        namespace,
+        () async {
+          final nsRaw = await session.get('/api/v1/namespaces/$namespace');
+          final ns = await _namespace(session, nsRaw);
+          if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
+            throw _namespaceChanged;
+          }
+          if (ns.ownership.kind == KubernetesOwnershipKind.public ||
+              ns.ownership.kind == KubernetesOwnershipKind.system) {
+            throw _namespaceProtected;
+          }
+          final path =
+              '${kind.apiPath}/namespaces/$namespace/${kind.plural}/$name';
+          final updated = await session.patchResource(path, {
+            'metadata': {'uid': uid, 'resourceVersion': resourceVersion},
+            'spec': {
+              'template': {
+                'metadata': {
+                  'annotations': {
+                    'kubectl.kubernetes.io/restartedAt': DateTime.now()
+                        .toUtc()
+                        .toIso8601String(),
+                  },
+                },
               },
             },
-          },
+          });
+          _notifyChanged();
+          return _resource(kind, namespace, updated);
         },
-      });
-      _notifyChanged();
-      return _resource(kind, namespace, updated);
+      );
     });
   }
 
@@ -1415,19 +1488,30 @@ class KubernetesService {
       if (expectedTargetId != null && expectedTargetId != session.target.id) {
         throw _targetChanged;
       }
-      final nsRaw = await session.get('/api/v1/namespaces/$namespace');
-      final ns = await _namespace(session, nsRaw);
-      if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
-        throw _namespaceChanged;
-      }
-      final path = '${kind.apiPath}/namespaces/$namespace/${kind.plural}/$name';
-      await session.deleteResourceObject(
-        path,
-        uid,
-        resourceVersion,
-        propagationPolicy: propagationPolicy,
+      return _runWithOptionalNamespaceLock(
+        session.target.id,
+        namespace,
+        () async {
+          final nsRaw = await session.get('/api/v1/namespaces/$namespace');
+          final ns = await _namespace(session, nsRaw);
+          if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
+            throw _namespaceChanged;
+          }
+          if (ns.ownership.kind == KubernetesOwnershipKind.public ||
+              ns.ownership.kind == KubernetesOwnershipKind.system) {
+            throw _namespaceProtected;
+          }
+          final path =
+              '${kind.apiPath}/namespaces/$namespace/${kind.plural}/$name';
+          await session.deleteResourceObject(
+            path,
+            uid,
+            resourceVersion,
+            propagationPolicy: propagationPolicy,
+          );
+          _notifyChanged();
+        },
       );
-      _notifyChanged();
     });
   }
 
@@ -1456,84 +1540,140 @@ class KubernetesService {
       if (!dryRun && session is! KubernetesResourceManageSession) {
         throw _writeUnavailable;
       }
-      final nsRaw = await session.get('/api/v1/namespaces/$namespace');
-      final ns = await _namespace(session, nsRaw);
-      if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
-        throw _namespaceChanged;
-      }
-      final workspace = ns.ownership.workspacePath;
-      final runs = workspace == null
-          ? const <KubernetesTestRun>[]
-          : await directoryRegistry?.kubernetesTestRuns(workspace) ?? const [];
-      final protectedPodUids = <String>{
-        for (final run in runs)
-          if (run.keep || run.isActive) ...?run.podUids?.values,
-      };
-      final pods = await _list(session, '/api/v1/namespaces/$namespace/pods');
-      final candidates = <KubernetesResource>[];
-      final candidateMeta = <String, ({String name, String rv})>{};
-      final skipped = <Map<String, Object?>>[];
-      for (final raw in pods) {
-        final metadata = _object(raw['metadata']);
-        final status = _object(raw['status'] ?? const <String, dynamic>{});
-        final phase = _optionalText(status['phase']);
-        final reason = _optionalText(status['reason']);
-        final isTerminal =
-            phase == 'Succeeded' || phase == 'Failed' || reason == 'Evicted';
-        if (!isTerminal) continue;
-        final uid = _text(metadata['uid']);
-        final name = _text(metadata['name']);
-        if (metadata['deletionTimestamp'] != null) {
-          skipped.add({'uid': uid, 'name': name, 'reason': 'terminating'});
-          continue;
+      Future<
+        ({
+          KubernetesTarget target,
+          KubernetesNamespace namespace,
+          List<KubernetesResource> candidates,
+          List<String> deletedUids,
+          List<Map<String, Object?>> skipped,
+        })
+      >
+      run() async {
+        final nsRaw = await session.get('/api/v1/namespaces/$namespace');
+        final ns = await _namespace(session, nsRaw);
+        if (expectedNamespaceUid != null && expectedNamespaceUid != ns.uid) {
+          throw _namespaceChanged;
         }
-        if (protectedPodUids.contains(uid)) {
-          skipped.add({'uid': uid, 'name': name, 'reason': 'protectedTestRun'});
-          continue;
+        if (ns.ownership.kind == KubernetesOwnershipKind.public ||
+            ns.ownership.kind == KubernetesOwnershipKind.system) {
+          throw _namespaceProtected;
         }
-        final rv = _optionalText(metadata['resourceVersion']);
-        if (rv == null) {
-          skipped.add({
-            'uid': uid,
-            'name': name,
-            'reason': 'missingResourceVersion',
-          });
-          continue;
-        }
-        candidates.add(_resource(KubernetesKind.pod, namespace, raw));
-        candidateMeta[uid] = (name: name, rv: rv);
-      }
-      final deletedUids = <String>[];
-      if (!dryRun) {
-        final manager = session as KubernetesResourceManageSession;
-        final approved = approvedUids.toSet();
-        for (final candidate in candidates) {
-          if (!approved.contains(candidate.uid)) continue;
-          final meta = candidateMeta[candidate.uid]!;
-          try {
-            await manager.deleteResourceObject(
-              '/api/v1/namespaces/$namespace/pods/${meta.name}',
-              candidate.uid,
-              meta.rv,
-            );
-            deletedUids.add(candidate.uid);
-          } on GcmException catch (error) {
-            skipped.add({
-              'uid': candidate.uid,
-              'name': candidate.name,
-              'reason': error.code.name,
-            });
+        final workspace = ns.ownership.workspacePath;
+        final runs = workspace == null
+            ? const <KubernetesTestRun>[]
+            : await directoryRegistry?.kubernetesTestRuns(
+                    workspace,
+                    includeHistory: true,
+                  ) ??
+                  const [];
+        final namespaceRuns = runs.where(
+          (run) =>
+              run.targetId == session.target.id && run.namespaceUid == ns.uid,
+        );
+        final latestCompletedId = namespaceRuns
+            .where(
+              (run) =>
+                  run.finished &&
+                  !run.rejected &&
+                  run.startupFailure == null &&
+                  run.cancellation != KubernetesTestCancellation.confirmed &&
+                  run.cleanup != KubernetesTestCleanup.gone,
+            )
+            .firstOrNull
+            ?.id;
+        final protectedPodUids = <String>{
+          for (final run in namespaceRuns)
+            if (run.keep || run.isActive || run.id == latestCompletedId) ...[
+              ...?run.podUids?.values,
+              ?run.finalPodUid,
+            ],
+        };
+        final protectedRunIds = <String>{
+          for (final run in namespaceRuns)
+            if ((run.keep || run.isActive || run.id == latestCompletedId) &&
+                (run.podUids == null || run.podUids!.isEmpty))
+              run.id,
+        };
+        final pods = await _list(session, '/api/v1/namespaces/$namespace/pods');
+        final candidates = <KubernetesResource>[];
+        final candidateMeta = <String, ({String name, String rv})>{};
+        final skipped = <Map<String, Object?>>[];
+        for (final raw in pods) {
+          final metadata = _object(raw['metadata']);
+          final status = _object(raw['status'] ?? const <String, dynamic>{});
+          final phase = _optionalText(status['phase']);
+          final reason = _optionalText(status['reason']);
+          final isTerminal =
+              phase == 'Succeeded' || phase == 'Failed' || reason == 'Evicted';
+          if (!isTerminal) continue;
+          final uid = _text(metadata['uid']);
+          final name = _text(metadata['name']);
+          if (metadata['deletionTimestamp'] != null) {
+            skipped.add({'uid': uid, 'name': name, 'reason': 'terminating'});
+            continue;
           }
+          final labels = metadata['labels'];
+          final runLabel = labels is Map
+              ? _optionalText(labels[KubernetesTestRun.label])
+              : null;
+          if (protectedPodUids.contains(uid) ||
+              (runLabel != null && protectedRunIds.contains(runLabel))) {
+            skipped.add({
+              'uid': uid,
+              'name': name,
+              'reason': 'protectedTestRun',
+            });
+            continue;
+          }
+          final rv = _optionalText(metadata['resourceVersion']);
+          if (rv == null) {
+            skipped.add({
+              'uid': uid,
+              'name': name,
+              'reason': 'missingResourceVersion',
+            });
+            continue;
+          }
+          candidates.add(_resource(KubernetesKind.pod, namespace, raw));
+          candidateMeta[uid] = (name: name, rv: rv);
         }
-        if (deletedUids.isNotEmpty) _notifyChanged();
+        final deletedUids = <String>[];
+        if (!dryRun) {
+          final manager = session as KubernetesResourceManageSession;
+          final approved = approvedUids.toSet();
+          for (final candidate in candidates) {
+            if (!approved.contains(candidate.uid)) continue;
+            final meta = candidateMeta[candidate.uid]!;
+            try {
+              await manager.deleteResourceObject(
+                '/api/v1/namespaces/$namespace/pods/${meta.name}',
+                candidate.uid,
+                meta.rv,
+              );
+              deletedUids.add(candidate.uid);
+            } on GcmException catch (error) {
+              skipped.add({
+                'uid': candidate.uid,
+                'name': candidate.name,
+                'reason': error.code.name,
+              });
+            }
+          }
+          if (deletedUids.isNotEmpty) _notifyChanged();
+        }
+        return (
+          target: session.target,
+          namespace: ns,
+          candidates: candidates,
+          deletedUids: deletedUids,
+          skipped: skipped,
+        );
       }
-      return (
-        target: session.target,
-        namespace: ns,
-        candidates: candidates,
-        deletedUids: deletedUids,
-        skipped: skipped,
-      );
+
+      return dryRun
+          ? run()
+          : _runWithOptionalNamespaceLock(session.target.id, namespace, run);
     });
   }
 }

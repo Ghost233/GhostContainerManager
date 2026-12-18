@@ -31,6 +31,33 @@ class AppDelegate: FlutterAppDelegate {
     }
   }
 
+  override func applicationWillTerminate(_ notification: Notification) {
+    // FlutterAppDelegate forwards this notification through its registrar;
+    // it does not implement the optional NSApplicationDelegate callback.
+    Self.removeEndpointFileIfOwned()
+  }
+
+  static func removeEndpointFileIfOwned(
+    at url: URL = URL.applicationSupportDirectory
+      .appendingPathComponent("com.ghost233.ghostcontainermanager", isDirectory: true)
+      .appendingPathComponent("mcp-endpoint.json", isDirectory: false),
+    pid: pid_t = ProcessInfo.processInfo.processIdentifier
+  ) {
+    let fileManager = FileManager.default
+    guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+      attributes[.type] as? FileAttributeType == .typeRegular,
+      let data = try? Data(contentsOf: url),
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let pidNumber = json["pid"] as? NSNumber,
+      CFGetTypeID(pidNumber) != CFBooleanGetTypeID(),
+      !CFNumberIsFloatType(pidNumber),
+      pidNumber.compare(NSNumber(value: pid)) == .orderedSame
+    else {
+      return
+    }
+    try? fileManager.removeItem(at: url)
+  }
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     // The status item remains available when the main window is closed.
     return false

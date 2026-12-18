@@ -1,5 +1,6 @@
 import '../services/project_service.dart';
 import 'container_bridge.dart';
+import 'docker_container_bridge.dart';
 
 /// Production [ProjectCli] adapter backed by the generic container CLI seam
 /// ([ContainerBridge.cliRun]/[ContainerBridge.cliStart]).
@@ -12,8 +13,13 @@ class BridgeProjectCli implements ProjectCli {
   final ContainerBridge _bridge;
 
   @override
-  Future<BridgeCommandResult> run(List<String> args, {Duration? timeout}) =>
-      _bridge.cliRun(args, timeout: timeout);
+  Future<BridgeCommandResult> run(List<String> args, {Duration? timeout}) {
+    final bridge = _bridge;
+    if (bridge is DockerContainerBridge) {
+      return bridge.cliRunBounded(args, timeout: timeout);
+    }
+    return bridge.cliRun(args, timeout: timeout);
+  }
 
   @override
   ProjectCliProcess start(List<String> args) =>

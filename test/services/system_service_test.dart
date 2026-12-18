@@ -214,6 +214,67 @@ void main() {
         expect(changes, 2);
       },
     );
+
+    test('pruneSystem invokes guardPrune before calling bridge', () async {
+      final bridge = FakeContainerBridge();
+      final seen = <({bool all, bool volumes})>[];
+      final service = SystemService(
+        bridge: bridge,
+        guardPrune: ({required bool all, required bool volumes}) async {
+          seen.add((all: all, volumes: volumes));
+          throw const GcmException(GcmErrorCode.conflict, 'protected');
+        },
+      );
+      await expectLater(
+        service.pruneSystem(all: true, volumes: false),
+        throwsA(
+          isA<GcmException>().having(
+            (e) => e.code,
+            'code',
+            GcmErrorCode.conflict,
+          ),
+        ),
+      );
+      expect(seen, [(all: true, volumes: false)]);
+      expect(bridge.systemPruneRequests, isEmpty);
+
+      // Per-call guardPrune overrides constructor guardPrune.
+      await service.pruneSystem(
+        all: false,
+        volumes: true,
+        guardPrune: ({required bool all, required bool volumes}) async {
+          seen.add((all: all, volumes: volumes));
+        },
+      );
+      expect(seen.last, (all: false, volumes: true));
+      expect(bridge.systemPruneRequests, hasLength(1));
+    });
+
+    test(
+      'exit-0 docker info with ServerErrors is treated as unavailable',
+      () async {
+        final bridge = FakeContainerBridge()
+          ..statusResult = const BridgeCommandResult(
+            exitCode: 0,
+            stdout: '{"ServerErrors":["Cannot connect to the Docker daemon"]}',
+            stderr: '',
+          );
+        final service = SystemService(bridge: bridge);
+        final status = await service.status();
+        expect(status.readiness.level, ReadinessLevel.serviceNotRunning);
+        expect(status.statusData, isNull);
+        await expectLater(
+          service.info(),
+          throwsA(
+            isA<GcmException>().having(
+              (e) => e.code,
+              'code',
+              GcmErrorCode.runtimeUnavailable,
+            ),
+          ),
+        );
+      },
+    );
   });
 }
 

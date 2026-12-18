@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,6 +11,7 @@ import 'package:ghost_container_manager/services/kubernetes_test_run.dart';
 import 'package:ghost_container_manager/services/local_kubernetes.dart';
 import 'package:ghost_container_manager/services/project_cleanup.dart'
     show WorkspacePowerAction;
+import 'package:yaml/yaml.dart';
 
 class _FakeManageSession
     implements
@@ -26,6 +28,7 @@ class _FakeManageSession
   final Map<String, Map<String, dynamic>> objects = {};
   final Map<String, List<Map<String, dynamic>>> lists = {};
   final Map<String, String> logs = {};
+  final List<String> logPaths = [];
   final List<String> deletedPaths = [];
   final List<({String path, Map<String, dynamic> body})> patched = [];
   GcmException? nextPatchError;
@@ -66,7 +69,10 @@ class _FakeManageSession
   }
 
   @override
-  Future<String> readLog(String path) async => logs[path] ?? 'pod log line';
+  Future<String> readLog(String path) async {
+    logPaths.add(path);
+    return logs[path] ?? 'pod log line';
+  }
 
   @override
   Future<Map<String, dynamic>> post(
@@ -325,6 +331,42 @@ spec:
       expect(report.candidates, hasLength(1));
       expect(report.candidates.single['reason'], 'eligible');
       expect(report.retained.where((r) => r['kind'] == 'Deployment'), isEmpty);
+
+      // P0-4 safety: newly owned PVC / Ingress are not emitted as B-level release candidates.
+      final pvcManifest = await File('$workspace/pvc.yaml').writeAsString('''
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+  namespace: work
+spec: {}
+''');
+      await registry.registerKubernetesServiceOwnership(
+        workspace,
+        KubernetesServiceOwnership(
+          targetId: 'cluster-1',
+          namespaceUid: 'ns-uid',
+          kind: 'PersistentVolumeClaim',
+          name: 'data',
+          uid: 'pvc-uid',
+          files: [pvcManifest.path],
+        ),
+      );
+      session.lists['/api/v1/persistentvolumes'] = const [];
+      session.lists['/api/v1/namespaces/work/persistentvolumeclaims'] = [
+        {
+          'metadata': {
+            'name': 'data',
+            'uid': 'pvc-uid',
+            'namespace': 'work',
+            'resourceVersion': '1',
+          },
+          'spec': <String, dynamic>{},
+          'status': {'phase': 'Pending'},
+        },
+      ];
+      final withPvc = await service.assessKubernetesWorkspaceRelease(workspace);
+      expect(withPvc.candidates.map((c) => c['kind']), ['Deployment']);
     },
   );
 
@@ -778,4 +820,674 @@ spec:
       );
     },
   );
+
+  test('P1-9 & P2: LocalKubernetes handles malformed YAML, directory KUBECONFIG, multiline base64, 401/tokenFile reload, malformed error UTF-8, and 2 MiB log cap', () async {
+    LocalKubernetes.clearCache();
+    addTearDown(LocalKubernetes.clearCache);
+    final dir = await Directory.systemTemp.createTemp('gcm-p19-');
+    addTearDown(() async {
+      final unreadable = File('${dir.path}/unreadable');
+      if (await unreadable.exists()) {
+        await Process.run('chmod', ['600', unreadable.path]);
+      }
+      await dir.delete(recursive: true);
+    });
+
+    final badYaml = await File('${dir.path}/bad.yaml')
+        .writeAsString('apiVersion: [unclosed\n');
+    await expectLater(
+      LocalKubernetes(kubeconfigPath: badYaml.path).open(),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.runtimeUnavailable,
+        ),
+      ),
+    );
+
+    final subDir = await Directory('${dir.path}/as-dir').create();
+    await expectLater(
+      LocalKubernetes(kubeconfigPath: subDir.path).open(),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.runtimeUnavailable,
+        ),
+      ),
+    );
+
+    final unreadable = await File('${dir.path}/unreadable').writeAsString('x');
+    await Process.run('chmod', ['000', unreadable.path]);
+    await expectLater(
+      LocalKubernetes(kubeconfigPath: unreadable.path).open(),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.runtimeUnavailable,
+        ),
+      ),
+    );
+
+    // KubernetesService._read wraps YamlException / FileSystemException from open().
+    final yamlSvc = KubernetesService(
+      open: () async => throw YamlException('bad', null),
+    );
+    await expectLater(
+      yamlSvc.listNamespaces(),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.runtimeUnavailable,
+        ),
+      ),
+    );
+    final fsSvc = KubernetesService(
+      open: () async => throw const FileSystemException('denied'),
+    );
+    await expectLater(
+      fsSvc.listNamespaces(),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.runtimeUnavailable,
+        ),
+      ),
+    );
+
+    // Start secure loopback server for multiline base64, 401/tokenFile, and log cap.
+    final pems = await _generateSelfSignedPem(dir);
+    final ctx = SecurityContext()
+      ..useCertificateChainBytes(utf8.encode(pems.certPem))
+      ..usePrivateKeyBytes(utf8.encode(pems.keyPem));
+    final server = await HttpServer.bindSecure(
+      InternetAddress.loopbackIPv4,
+      0,
+      ctx,
+    );
+    addTearDown(() => server.close(force: true));
+
+    var expectedToken = 'tok-1';
+    var kubeSystemReads = 0;
+    server.listen((req) async {
+      final auth = req.headers.value(HttpHeaders.authorizationHeader);
+      if (auth != 'Bearer $expectedToken') {
+        req.response.statusCode = HttpStatus.unauthorized;
+        req.response.write('{"message":"expired"}');
+        await req.response.close();
+        return;
+      }
+      if (req.uri.path == '/api/v1/namespaces/kube-system') {
+        kubeSystemReads++;
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(
+          jsonEncode({
+            'metadata': {'name': 'kube-system', 'uid': 'uid-p19'},
+          }),
+        );
+        await req.response.close();
+        return;
+      }
+      if (req.uri.path == '/api/v1/namespaces/work/pods/big/log') {
+        final chunk = List<int>.filled(64 * 1024, 0x61); // 'a'
+        for (var i = 0; i < 36; i++) {
+          req.response.add(chunk);
+        }
+        try {
+          await req.response.close();
+        } on Object catch (_) {}
+        return;
+      }
+      if (req.uri.path == '/api/v1/namespaces/work/bad-utf8') {
+        req.response.statusCode = HttpStatus.internalServerError;
+        req.response.add([0xff, 0xfe, 0xfd]);
+        await req.response.close();
+        return;
+      }
+      req.response.statusCode = HttpStatus.ok;
+      req.response.write('{}');
+      await req.response.close();
+    });
+
+    final tokenFile = await File('${dir.path}/token').writeAsString('tok-1');
+    final encoded = base64Encode(utf8.encode(pems.caPem));
+    final wrappedLines = <String>[];
+    for (var i = 0; i < encoded.length; i += 40) {
+      wrappedLines.add(
+        '        ${encoded.substring(i, i + 40 > encoded.length ? encoded.length : i + 40)}',
+      );
+    }
+    final kubeconfig = await File('${dir.path}/kubeconfig').writeAsString('''
+apiVersion: v1
+kind: Config
+current-context: dev
+contexts:
+  - name: dev
+    context:
+      cluster: dev
+      user: dev
+clusters:
+  - name: dev
+    cluster:
+      server: https://127.0.0.1:${server.port}
+      certificate-authority-data: |
+${wrappedLines.join('\n')}
+users:
+  - name: dev
+    user:
+      tokenFile: ${tokenFile.path}
+''');
+
+    // Directory entry before valid file is skipped cleanly.
+    final lk = LocalKubernetes(
+      kubeconfigPath: '${subDir.path}:${kubeconfig.path}',
+    );
+    final s1 = await lk.open();
+    expect(s1.target.id, 'uid-p19');
+    expect(kubeSystemReads, 1);
+
+    // 2 MiB cap on readLog even when server streams > 2.2 MiB.
+    final log = await (s1 as KubernetesLogSession).readLog(
+      '/api/v1/namespaces/work/pods/big/log',
+    );
+    expect(log.length, 2 * 1024 * 1024);
+
+    // Malformed UTF-8 error body throws GcmException, not FormatException.
+    await expectLater(
+      s1.get('/api/v1/namespaces/work/bad-utf8'),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.runtimeUnavailable,
+        ),
+      ),
+    );
+    s1.close();
+
+    // Re-open after 500 cache invalidation -> fresh session, then rotate tokenFile.
+    final s2 = await lk.open();
+    expect(kubeSystemReads, 2);
+    expectedToken = 'tok-2-rotated';
+    await tokenFile.writeAsString(expectedToken);
+
+    // Fingerprint change invalidates cache on next open() without waiting for TTL.
+    final s3 = await lk.open();
+    expect(kubeSystemReads, 3);
+    expect(await s3.get('/api/v1/namespaces/work/ok'), isEmpty);
+
+    // Displaced s2 receives 401; its invalidate() must NOT evict newer s3!
+    await expectLater(
+      s2.get('/api/v1/namespaces/work/ok'),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.permissionDenied,
+        ),
+      ),
+    );
+    s2.close();
+
+    // s3 is still cached (kubeSystemReads unchanged).
+    final s4 = await lk.open();
+    expect(kubeSystemReads, 3);
+    s3.close();
+
+    // Now 401 on the current cached session evicts cache immediately so next open reloads.
+    expectedToken = 'tok-3-rotated';
+    await expectLater(
+      s4.get('/api/v1/namespaces/work/ok'),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.permissionDenied,
+        ),
+      ),
+    );
+    s4.close();
+    await tokenFile.writeAsString(expectedToken);
+    final s5 = await lk.open();
+    expect(kubeSystemReads, 4);
+    s5.close();
+  });
+
+  test('P1-11: public namespace rejected, mutations locked, cleanupTerminalPods protects latest run, and readPodLog validated', () async {
+    final dir = await Directory.systemTemp.createTemp('gcm-p111-');
+    addTearDown(() => dir.delete(recursive: true));
+    final registry = DirectoryRegistry(File('${dir.path}/registry.json'));
+    final workspace = await registry.canonicalPath(dir.path);
+    final session = _FakeManageSession(targetId: 'cluster-1');
+    session.objects['/api/v1/namespaces/pub'] = {
+      'metadata': {'name': 'pub', 'uid': 'pub-uid'},
+      'status': {'phase': 'Active'},
+    };
+    session.objects['/api/v1/namespaces/work'] = {
+      'metadata': {'name': 'work', 'uid': 'work-uid'},
+      'status': {'phase': 'Active'},
+    };
+    session.objects['/api/v1/namespaces/work/pods/web-1'] = {
+      'metadata': {'name': 'web-1', 'uid': 'p1', 'namespace': 'work'},
+    };
+    session.objects['/apis/apps/v1/namespaces/work/deployments/web'] = {
+      'metadata': {
+        'name': 'web',
+        'uid': 'web-uid',
+        'namespace': 'work',
+        'resourceVersion': '5',
+      },
+      'spec': {'replicas': 1},
+    };
+    final service = KubernetesService(
+      open: () async => session,
+      directoryRegistry: registry,
+    );
+    await service.registerPublicNamespace(
+      targetId: 'cluster-1',
+      namespace: 'pub',
+      namespaceUid: 'pub-uid',
+    );
+    await registry.registerKubernetesNamespace(
+      workspace,
+      'cluster-1',
+      'work-uid',
+      name: 'work',
+    );
+
+    // All 4 mutations reject public namespaces.
+    await expectLater(
+      service.scaleWorkload(
+        kind: KubernetesKind.deployment,
+        namespace: 'pub',
+        name: 'web',
+        replicas: 2,
+        uid: 'u',
+        resourceVersion: '1',
+      ),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+    await expectLater(
+      service.rolloutRestartWorkload(
+        kind: KubernetesKind.deployment,
+        namespace: 'pub',
+        name: 'web',
+        uid: 'u',
+        resourceVersion: '1',
+      ),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+    await expectLater(
+      service.deleteResource(
+        kind: KubernetesKind.configMap,
+        namespace: 'pub',
+        name: 'cfg',
+        uid: 'u',
+        resourceVersion: '1',
+      ),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+    await expectLater(
+      service.cleanupTerminalPods(namespace: 'pub'),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.conflict,
+        ),
+      ),
+    );
+
+    // Namespace lock serializes scaleWorkload.
+    final hold = Completer<void>();
+    final entered = Completer<void>();
+    final lockFuture = registry.withKubernetesNamespaceLock(
+      'cluster-1',
+      'work',
+      () async {
+        entered.complete();
+        await hold.future;
+      },
+    );
+    await entered.future;
+    var scaledDone = false;
+    final scaleFuture = service
+        .scaleWorkload(
+          kind: KubernetesKind.deployment,
+          namespace: 'work',
+          name: 'web',
+          replicas: 2,
+          uid: 'web-uid',
+          resourceVersion: '5',
+        )
+        .then((_) => scaledDone = true);
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(scaledDone, isFalse);
+    hold.complete();
+    await Future.wait([lockFuture, scaleFuture]);
+    expect(scaledDone, isTrue);
+
+    // readPodLog validates tailLines and sinceSeconds, and adds limitBytes.
+    await expectLater(
+      service.readPodLog(namespace: 'work', pod: 'web-1', tailLines: -1),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.invalidArgument,
+        ),
+      ),
+    );
+    await expectLater(
+      service.readPodLog(namespace: 'work', pod: 'web-1', sinceSeconds: 0),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.invalidArgument,
+        ),
+      ),
+    );
+    await service.readPodLog(
+      namespace: 'work',
+      pod: 'web-1',
+      tailLines: 0,
+      sinceSeconds: 1,
+    );
+    expect(session.logPaths.last, contains('limitBytes=2097152'));
+    expect(session.logPaths.last, contains('tailLines=0'));
+    expect(session.logPaths.last, contains('sinceSeconds=1'));
+
+    // cleanupTerminalPods protects active, keep, and latest completed run (including finalPodUid).
+    const oldId = '11111111111111111111111111111111';
+    const keepId = '22222222222222222222222222222222';
+    const latestId = '33333333333333333333333333333333';
+    const goneId = '44444444444444444444444444444444';
+    const activeId = '55555555555555555555555555555555';
+    for (final run in [
+      KubernetesTestRun(
+        id: oldId,
+        workspace: workspace,
+        targetId: 'cluster-1',
+        namespace: 'work',
+        namespaceUid: 'work-uid',
+        jobName: 'gcm-test-$oldId',
+        finished: true,
+        executed: true,
+        podUids: const {'old-pod': 'uid-old'},
+      ),
+      KubernetesTestRun(
+        id: keepId,
+        workspace: workspace,
+        targetId: 'cluster-1',
+        namespace: 'work',
+        namespaceUid: 'work-uid',
+        jobName: 'gcm-test-$keepId',
+        finished: true,
+        keep: true,
+        podUids: const {'keep-pod': 'uid-keep'},
+      ),
+      KubernetesTestRun(
+        id: latestId,
+        workspace: workspace,
+        targetId: 'cluster-1',
+        namespace: 'work',
+        namespaceUid: 'work-uid',
+        jobName: 'gcm-test-$latestId',
+        finished: true,
+        executed: true,
+        podUids: const {
+          'latest-retry': 'uid-latest-retry',
+          'latest-final': 'uid-latest-final',
+        },
+        finalPodUid: 'uid-latest-final',
+      ),
+      KubernetesTestRun(
+        id: goneId,
+        workspace: workspace,
+        targetId: 'cluster-1',
+        namespace: 'work',
+        namespaceUid: 'work-uid',
+        jobName: 'gcm-test-$goneId',
+        finished: true,
+        cleanup: KubernetesTestCleanup.gone,
+      ),
+      KubernetesTestRun(
+        id: activeId,
+        workspace: workspace,
+        targetId: 'cluster-1',
+        namespace: 'work',
+        namespaceUid: 'work-uid',
+        jobName: 'gcm-test-$activeId',
+        podUids: const {'active-pod': 'uid-active'},
+      ),
+    ]) {
+      await registry.reserveKubernetesTestRun(run);
+    }
+
+    session.lists['/api/v1/namespaces/work/pods'] = [
+      for (final (name, uid) in const [
+        ('old-pod', 'uid-old'),
+        ('keep-pod', 'uid-keep'),
+        ('latest-retry', 'uid-latest-retry'),
+        ('latest-final', 'uid-latest-final'),
+        ('active-pod', 'uid-active'),
+        ('stray-pod', 'uid-stray'),
+      ])
+        {
+          'metadata': {
+            'name': name,
+            'uid': uid,
+            'namespace': 'work',
+            'resourceVersion': '1',
+          },
+          'status': {'phase': 'Succeeded'},
+        },
+    ];
+
+    final preview = await service.cleanupTerminalPods(namespace: 'work');
+    expect(
+      preview.candidates.map((c) => c.uid),
+      unorderedEquals(['uid-old', 'uid-stray']),
+    );
+    expect(
+      preview.skipped.map((s) => s['uid']),
+      unorderedEquals([
+        'uid-keep',
+        'uid-latest-retry',
+        'uid-latest-final',
+        'uid-active',
+      ]),
+    );
+  });
+
+  test('A-P1-3: cleanupTerminalPods protects runs with unverified directory identity and unpersisted podUids', () async {
+    final dir = await Directory.systemTemp.createTemp('gcm-ap13-');
+    addTearDown(() => dir.delete(recursive: true));
+    final registryFile = File('${dir.path}/registry.json');
+    final registry = DirectoryRegistry(registryFile);
+    final workspace = await registry.canonicalPath(dir.path);
+    final session = _FakeManageSession(targetId: 'cluster-1');
+    session.objects['/api/v1/namespaces/work'] = {
+      'metadata': {'name': 'work', 'uid': 'work-uid'},
+      'status': {'phase': 'Active'},
+    };
+    await registry.registerKubernetesNamespace(
+      workspace,
+      'cluster-1',
+      'work-uid',
+      name: 'work',
+    );
+    const keepId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const noUidId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    await registry.reserveKubernetesTestRun(
+      KubernetesTestRun(
+        id: keepId,
+        workspace: workspace,
+        targetId: 'cluster-1',
+        namespace: 'work',
+        namespaceUid: 'work-uid',
+        jobName: 'gcm-test-$keepId',
+        finished: true,
+        keep: true,
+        podUids: const {'keep-pod': 'uid-keep'},
+      ),
+    );
+    await registry.reserveKubernetesTestRun(
+      KubernetesTestRun(
+        id: noUidId,
+        workspace: workspace,
+        targetId: 'cluster-1',
+        namespace: 'work',
+        namespaceUid: 'work-uid',
+        jobName: 'gcm-test-$noUidId',
+        podUids: null,
+      ),
+    );
+    // Strip directoryIdentities to simulate a legacy v1.1.9 unverified record.
+    final raw = jsonDecode(await registryFile.readAsString()) as Map;
+    raw.remove('directoryIdentities');
+    await registryFile.writeAsString(jsonEncode(raw));
+    final freshRegistry = DirectoryRegistry(registryFile);
+    final freshService = KubernetesService(
+      open: () async => session,
+      directoryRegistry: freshRegistry,
+    );
+    session.lists['/api/v1/namespaces/work/pods'] = [
+      {
+        'metadata': {
+          'name': 'keep-pod',
+          'uid': 'uid-keep',
+          'namespace': 'work',
+          'resourceVersion': '1',
+        },
+        'status': {'phase': 'Succeeded'},
+      },
+      {
+        'metadata': {
+          'name': 'nouid-pod',
+          'uid': 'uid-nouid',
+          'namespace': 'work',
+          'resourceVersion': '1',
+          'labels': {KubernetesTestRun.label: noUidId},
+        },
+        'status': {'phase': 'Succeeded'},
+      },
+      {
+        'metadata': {
+          'name': 'stray-pod',
+          'uid': 'uid-stray',
+          'namespace': 'work',
+          'resourceVersion': '1',
+        },
+        'status': {'phase': 'Succeeded'},
+      },
+    ];
+    final preview = await freshService.cleanupTerminalPods(namespace: 'work');
+    expect(preview.candidates.map((c) => c.uid), ['uid-stray']);
+    expect(
+      preview.skipped.map((s) => s['uid']),
+      unorderedEquals(['uid-keep', 'uid-nouid']),
+    );
+  });
+
+  test('P2: verifyCluster does not swallow runtimeUnavailable, and stale unbind/unregister works on deleted symlinked paths', () async {
+    final root = await Directory.systemTemp.createTemp('gcm-p2-deleted-');
+    addTearDown(() => root.delete(recursive: true));
+    final realParent = await Directory('${root.path}/real').create();
+    final alias = await Link('${root.path}/alias').create(realParent.path);
+    final work = await Directory('${realParent.path}/work').create();
+    final workPath = await work.resolveSymbolicLinks();
+    final registry = DirectoryRegistry(File('${root.path}/registry.json'));
+    await registry.registerKubernetesNamespace(
+      workPath,
+      'cluster-1',
+      'ns-uid',
+      name: 'work',
+    );
+    await registry.bindKubernetesJointTestMember(
+      'joint-del',
+      'cluster-1',
+      JointTestMember(
+        namespace: 'work',
+        service: 'api',
+        ownership: JointTestOwnership.workspace,
+        directory: workPath,
+        namespaceUid: 'ns-uid',
+      ),
+    );
+
+    final offline = KubernetesService(
+      open: () async => throw const GcmException(
+        GcmErrorCode.runtimeUnavailable,
+        'cluster offline',
+      ),
+      directoryRegistry: registry,
+    );
+
+    // Even with targetId and namespaceUid, verifyCluster: true must propagate runtimeUnavailable.
+    await expectLater(
+      offline.unregisterStaleWorkspaceNamespace(
+        workPath,
+        targetId: 'cluster-1',
+        namespaceUid: 'ns-uid',
+        verifyCluster: true,
+      ),
+      throwsA(
+        isA<GcmException>().having(
+          (e) => e.code,
+          'code',
+          GcmErrorCode.runtimeUnavailable,
+        ),
+      ),
+    );
+    expect(
+      await registry.kubernetesNamespaceOwner('cluster-1', 'ns-uid'),
+      workPath,
+    );
+
+    // Delete directory and invoke unbind + stale unregister through symlinked alias.
+    await work.delete(recursive: true);
+    expect(
+      await offline.unbindJointTest(
+        group: 'joint-del',
+        directory: '${alias.path}/work',
+      ),
+      isTrue,
+    );
+    expect(await registry.kubernetesJointTestGroup('joint-del'), isNull);
+
+    expect(
+      await offline.unregisterStaleWorkspaceNamespace(
+        '${alias.path}/work',
+        targetId: 'cluster-1',
+        namespaceUid: 'ns-uid',
+        verifyCluster: false,
+      ),
+      isTrue,
+    );
+    expect(await registry.kubernetesNamespaceRegistrations(workPath), isEmpty);
+  });
 }

@@ -9,11 +9,13 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../app/refresh_scope.dart';
 import '../../services/directory_registry.dart';
 import '../../services/errors.dart';
 import '../../services/kubernetes_service.dart';
 import '../../services/project_cleanup.dart';
 import '../../services/project_service.dart';
+import '../../services/resource_events.dart';
 import '../../ui/colors.dart';
 import '../../ui/components.dart';
 import '../../ui/text.dart';
@@ -34,7 +36,8 @@ class ReclamationPage extends StatefulWidget {
   State<ReclamationPage> createState() => _ReclamationPageState();
 }
 
-class _ReclamationPageState extends State<ReclamationPage> {
+class _ReclamationPageState extends State<ReclamationPage>
+    with AppRefreshSubscriber<ReclamationPage> {
   static const int _previewConcurrency = 3;
 
   final _search = TextEditingController();
@@ -65,6 +68,21 @@ class _ReclamationPageState extends State<ReclamationPage> {
   int _loadGeneration = 0;
 
   bool get _anyLoading => _listingDirectories || _loadingDirectories.isNotEmpty;
+
+  @override
+  Set<ResourceDomain> get refreshDomains => const {
+    ResourceDomain.projects,
+    ResourceDomain.directories,
+    ResourceDomain.containers,
+    ResourceDomain.images,
+    ResourceDomain.system,
+  };
+
+  @override
+  void onAppRefresh(Set<ResourceDomain> domains) {
+    if (_anyLoading || _batchBusy || _globalPolicyBusy) return;
+    _refresh();
+  }
 
   @override
   void initState() {
@@ -245,11 +263,25 @@ class _ReclamationPageState extends State<ReclamationPage> {
           .whereType<String>()
           .toSet();
 
-  Map<String, Set<String>> get _allALevelByPath {
+  bool _matchesInventoryRow(String query, Map<String, Object?> row) => _matches(
+    query,
+    [row['reference'], row['kind'], row['identity'], row['id'], row['reason']],
+  );
+
+  Map<String, Set<String>> _visibleALevelByPath(String query) {
     final map = <String, Set<String>>{};
-    for (final entry in _directories.entries) {
-      final ids = _aLevelCandidateIds(entry.value);
-      if (ids.isNotEmpty) map[entry.key] = ids;
+    for (final MapEntry(key: path, value: report) in _directories.entries) {
+      final pathMatches = _matches(query, [path]);
+      final ids = <String>{};
+      for (final row in cleanupReportRows(report, 'confirmationRequired')) {
+        if (!isALevelRetainedCandidate(row)) continue;
+        final id = row['id'];
+        if (id is! String) continue;
+        if (pathMatches || _matchesInventoryRow(query, row)) {
+          ids.add(id);
+        }
+      }
+      if (ids.isNotEmpty) map[path] = ids;
     }
     return map;
   }
@@ -396,9 +428,17 @@ class _ReclamationPageState extends State<ReclamationPage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final allALevel = _allALevelByPath;
-    final totalALevel = _countIds(allALevel);
+    final query = _search.text.trim().toLowerCase();
+    final visibleALevel = _visibleALevelByPath(query);
+    final totalVisibleALevel = _countIds(visibleALevel);
     final selectedALevelCount = _countIds(_selectedALevel);
+    final allVisibleSelected =
+        totalVisibleALevel > 0 &&
+        visibleALevel.entries.every(
+          (entry) => entry.value.every(
+            (id) => _selectedALevel[entry.key]?.contains(id) ?? false,
+          ),
+        );
 
     return CallbackShortcuts(
       bindings: {
@@ -455,26 +495,33 @@ class _ReclamationPageState extends State<ReclamationPage> {
                     icon: const Icon(Icons.refresh),
                   ),
                   if (!_showRecords &&
-                      (totalALevel > 0 || selectedALevelCount > 0)) ...[
+                      (totalVisibleALevel > 0 || selectedALevelCount > 0)) ...[
                     TextButton(
                       onPressed: _batchBusy
                           ? null
                           : () => setState(() {
-                              if (selectedALevelCount == totalALevel) {
+                              if (totalVisibleALevel == 0) {
                                 _selectedALevel.clear();
+                              } else if (allVisibleSelected) {
+                                for (final entry in visibleALevel.entries) {
+                                  final set = _selectedALevel[entry.key];
+                                  set?.removeAll(entry.value);
+                                  if (set != null && set.isEmpty) {
+                                    _selectedALevel.remove(entry.key);
+                                  }
+                                }
                               } else {
-                                _selectedALevel
-                                  ..clear()
-                                  ..addAll({
-                                    for (final entry in allALevel.entries)
-                                      entry.key: Set<String>.of(entry.value),
-                                  });
+                                for (final entry in visibleALevel.entries) {
+                                  _selectedALevel
+                                      .putIfAbsent(entry.key, () => <String>{})
+                                      .addAll(entry.value);
+                                }
                               }
                             }),
                       child: Text(
-                        selectedALevelCount == totalALevel
+                        totalVisibleALevel == 0 || allVisibleSelected
                             ? '取消全选'
-                            : '全选 A 级候选（$totalALevel）',
+                            : '全选 A 级候选（$totalVisibleALevel）',
                       ),
                     ),
                     FilledButton(
@@ -669,21 +716,16 @@ class _ReclamationPageState extends State<ReclamationPage> {
         for (final row in cleanupReportRows(report, group)) {
           if (!pathMatches &&
               group != 'unavailable' &&
-              !_matches(query, [
-                row['reference'],
-                row['kind'],
-                row['identity'],
-                row['id'],
-                row['reason'],
-              ])) {
+              !_matchesInventoryRow(query, row)) {
             continue;
           }
           final title = '${row['reference'] ?? row['identity'] ?? '未知资源'}';
+          final rawId = row['id'];
+          final rowId = rawId is String ? rawId : null;
           final canBatchSelect =
               group == 'confirmationRequired' &&
               isALevelRetainedCandidate(row) &&
-              row['id'] is String;
-          final rowId = row['id'] as String?;
+              rowId != null;
           final checked =
               canBatchSelect &&
               (_selectedALevel[path]?.contains(rowId) ?? false);
@@ -706,7 +748,7 @@ class _ReclamationPageState extends State<ReclamationPage> {
                         onChanged: _batchBusy
                             ? null
                             : (value) =>
-                                  _toggleALevel(path, rowId!, value == true),
+                                  _toggleALevel(path, rowId, value == true),
                       ),
                     )
                   : StateDot(

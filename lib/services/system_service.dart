@@ -190,10 +190,21 @@ class BuilderPruneResult {
 /// inspection, and explicit system cleanup. All validation happens here;
 /// the bridge stays thin (E02).
 class SystemService {
-  SystemService({required ContainerBridge bridge, this.onChanged})
-    : _bridge = bridge;
+  SystemService({
+    required ContainerBridge bridge,
+    this.onChanged,
+    Future<void> Function({required bool all, required bool volumes})?
+    guardPrune,
+  }) : _bridge = bridge,
+       _guardPrune = guardPrune;
   final ContainerBridge _bridge;
   final void Function()? onChanged;
+  final Future<void> Function({required bool all, required bool volumes})?
+  _guardPrune;
+  static final RegExp _allFilterPattern = RegExp(
+    r'^all=',
+    caseSensitive: false,
+  );
   Future<BridgeCommandResult>? _inFlightStatus;
 
   Future<BridgeCommandResult> _readStatusSingleFlight() {
@@ -235,17 +246,24 @@ class SystemService {
       /* Endpoint diagnostics below retain raw errors. */
     }
     final info = await _readStatusSingleFlight();
+    final serverErrors = info.ok
+        ? dockerInfoServerErrors(info.stdout)
+        : const <String>[];
+    final available = info.ok && serverErrors.isEmpty;
+    final failureDetail = serverErrors.isNotEmpty
+        ? serverErrors.join('; ')
+        : info.combinedOutput.trim();
     return (
       readiness: ReadinessResult(
-        level: info.ok
+        level: available
             ? ReadinessLevel.ready
             : ReadinessLevel.serviceNotRunning,
         cliVersion: versions?.cli,
         apiServerVersion: versions?.apiServer,
         installPath: path,
-        detail: info.ok
+        detail: available
             ? null
-            : 'Docker 端点不可达：${info.combinedOutput.trim()}。请检查当前 context、DOCKER_HOST 和引擎状态。',
+            : 'Docker 端点不可达：$failureDetail。请检查当前 context、DOCKER_HOST 和引擎状态。',
       ),
       info: info,
     );
@@ -257,7 +275,7 @@ class SystemService {
     );
     final result = checked.info;
     SystemStatusData? data;
-    if (result != null && result.ok) {
+    if (result != null && result.ok && checked.readiness.ready) {
       try {
         data = parseSystemStatus(result.stdout);
       } on FormatException catch (e) {
@@ -336,6 +354,14 @@ class SystemService {
         source: 'cli',
       );
     }
+    final serverErrors = dockerInfoServerErrors(statusResult.stdout);
+    if (serverErrors.isNotEmpty) {
+      throw mapBridgeFailure(
+        serverErrors.join('; '),
+        operation: 'system info',
+        source: 'cli',
+      );
+    }
     final SystemEngineInfo engine;
     try {
       engine = parseSystemEngineInfo(statusResult.stdout);
@@ -399,8 +425,22 @@ class SystemService {
     bool all = false,
     bool volumes = false,
     List<String> filters = const <String>[],
+    Future<void> Function({required bool all, required bool volumes})?
+    guardPrune,
   }) async {
     final normalizedFilters = validateDockerFilters(filters);
+    if ((!all || volumes) &&
+        normalizedFilters.any(_allFilterPattern.hasMatch)) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Filter "all=" is not allowed in pruneSystem.',
+        hint: 'Pass the explicit "all" flag instead.',
+      );
+    }
+    final guard = guardPrune ?? _guardPrune;
+    if (guard != null) {
+      await guard(all: all, volumes: volumes);
+    }
     final result = await _bridge.systemPrune(
       all: all,
       volumes: volumes,

@@ -377,17 +377,23 @@ class _CreateContainerDialogState extends State<_CreateContainerDialog> {
     if (!(_formKey.currentState?.validate() ?? false)) return;
     final name = _name.text.trim();
     final network = _network.text.trim();
-    final draft = ContainerCreateDraft(
-      id: name.isEmpty ? null : name,
-      image: _imageReference!,
-      command: parseCommandArgv(_command.text),
-      env: _lines(_env.text),
-      ports: _portEntries(_ports.text),
-      network: network.isEmpty ? null : network,
-      mounts: _parseMounts(_mounts.text),
-      labels: _parseLabels(_labels.text),
-      start: _start,
-    );
+    final ContainerCreateDraft draft;
+    try {
+      draft = ContainerCreateDraft(
+        id: name.isEmpty ? null : name,
+        image: _imageReference!,
+        command: parseCommandArgv(_command.text),
+        env: _lines(_env.text),
+        ports: _portEntries(_ports.text),
+        network: network.isEmpty ? null : network,
+        mounts: _parseMounts(_mounts.text),
+        labels: _parseLabels(_labels.text),
+        start: _start,
+      );
+    } on FormatException catch (error) {
+      setState(() => _submitError = error.message);
+      return;
+    }
     final onSubmit = widget.onSubmit;
     if (onSubmit == null) {
       Navigator.of(context).pop(draft);
@@ -832,7 +838,9 @@ class _PruneContainersDialogState extends State<_PruneContainersDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Text('将永久删除所有已停止的容器（不会影响运行中的容器）。此操作不可撤销。'),
+            const Text(
+              '将永久删除所有已停止的容器（不会影响运行中的容器）。留空标签筛选时将清理全部已停止容器；受管理或受保护的容器会由后端拒绝清理。此操作不可撤销。',
+            ),
             const SizedBox(height: 12),
             TextField(
               key: const Key('prune-containers-label-field'),

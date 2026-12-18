@@ -2,8 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../app/refresh_scope.dart';
 import '../../services/errors.dart';
 import '../../services/registry_service.dart';
+import '../../services/resource_events.dart';
 import '../../services/system_parser.dart';
 import '../../services/system_service.dart';
 import '../../ui/colors.dart';
@@ -31,7 +33,8 @@ class RuntimePage extends StatefulWidget {
   State<RuntimePage> createState() => _RuntimePageState();
 }
 
-class _RuntimePageState extends State<RuntimePage> {
+class _RuntimePageState extends State<RuntimePage>
+    with AppRefreshSubscriber<RuntimePage> {
   bool _wasBusy = false;
   bool _wasReady = false;
 
@@ -54,6 +57,29 @@ class _RuntimePageState extends State<RuntimePage> {
 
   bool get _isReady => widget.controller.readiness?.ready == true;
   bool get _registryBusy => _registryAction != _RegistryAction.none;
+
+  @override
+  Set<ResourceDomain> get refreshDomains => const {
+    ResourceDomain.system,
+    ResourceDomain.registry,
+  };
+
+  @override
+  void onAppRefresh(Set<ResourceDomain> domains) {
+    if (!_isReady || widget.controller.busy) return;
+    final all = domains.isEmpty;
+    if ((all || domains.contains(ResourceDomain.system)) &&
+        widget.system != null) {
+      if (!_infoLoading) unawaited(_loadInfo());
+      if (!_diskLoading) unawaited(_loadDiskUsage());
+    }
+    if ((all || domains.contains(ResourceDomain.registry)) &&
+        widget.registry != null &&
+        !_registryLoading &&
+        !_registryBusy) {
+      unawaited(_loadRegistryStatus());
+    }
+  }
 
   @override
   void initState() {
