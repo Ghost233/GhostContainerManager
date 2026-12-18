@@ -11,14 +11,16 @@ import '../tool_registrar.dart';
 
 import '../../services/errors.dart';
 import '../../services/network_service.dart';
+import '../../services/resource_protection.dart';
 import 'pagination.dart';
 import 'system_tools.dart';
 
 /// Registers the network domain tools on [service].
 void registerNetworkTools(
   ToolRegistrar service,
-  NetworkService networkService,
-) {
+  NetworkService networkService, {
+  ReadResourceProtection? readProtection,
+}) {
   registerCatalogTool(
     service,
     'network_list',
@@ -105,6 +107,7 @@ void registerNetworkTools(
       await networkService.deleteNetwork(
         id,
         expectedNativeId: args['expectedNativeId'] as String?,
+        readProtection: readProtection,
       );
       final normalized = id.trim();
       return (
@@ -174,6 +177,7 @@ void registerNetworkTools(
     callback: (args, extra) => guardToolCall(() async {
       final result = await networkService.pruneNetworks(
         filters: (args['filters'] as List?)?.cast<String>() ?? const <String>[],
+        readProtection: readProtection,
       );
       return (
         data: result.toJson(),

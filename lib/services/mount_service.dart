@@ -380,14 +380,27 @@ class MountService {
     onChanged?.call();
   }
 
-  /// Explicitly prunes unused Docker volumes (`all: false` prunes anonymous
-  /// volumes only, matching Docker CLI defaults).
-  Future<VolumePruneResult> pruneVolumes({
+  /// Validates that pruning unused Docker volumes is allowed under built-in
+  /// role labels and [readProtection].
+  Future<void> ensurePruneVolumesAllowed({
     bool all = false,
     List<String> filters = const <String>[],
     ReadResourceProtection? readProtection,
   }) async {
-    final bridge = _requireBridge();
+    await _preparePruneVolumes(
+      bridge: _requireBridge(),
+      all: all,
+      filters: filters,
+      readProtection: readProtection,
+    );
+  }
+
+  Future<List<String>> _preparePruneVolumes({
+    required ContainerBridge bridge,
+    required bool all,
+    required List<String> filters,
+    required ReadResourceProtection? readProtection,
+  }) async {
     final normalizedFilters = validateDockerFilters(filters);
     if (!all && normalizedFilters.any(_allFilterPattern.hasMatch)) {
       throw const GcmException(
@@ -478,6 +491,23 @@ class MountService {
         );
       }
     }
+    return normalizedFilters;
+  }
+
+  /// Explicitly prunes unused Docker volumes (`all: false` prunes anonymous
+  /// volumes only, matching Docker CLI defaults).
+  Future<VolumePruneResult> pruneVolumes({
+    bool all = false,
+    List<String> filters = const <String>[],
+    ReadResourceProtection? readProtection,
+  }) async {
+    final bridge = _requireBridge();
+    final normalizedFilters = await _preparePruneVolumes(
+      bridge: bridge,
+      all: all,
+      filters: filters,
+      readProtection: readProtection,
+    );
     final result = await bridge.volumePrune(
       all: all,
       filters: normalizedFilters,

@@ -68,18 +68,25 @@ class ReadinessController extends ChangeNotifier {
         /* Endpoint diagnostics below retain raw errors. */
       }
       final info = await _bridge.systemStatus();
+      final serverErrors = info.ok
+          ? dockerInfoServerErrors(info.stdout)
+          : const <String>[];
+      final available = info.ok && serverErrors.isEmpty;
+      final failureDetail = serverErrors.isNotEmpty
+          ? serverErrors.join('; ')
+          : info.combinedOutput.trim();
       readiness = ReadinessResult(
-        level: info.ok
+        level: available
             ? ReadinessLevel.ready
             : ReadinessLevel.serviceNotRunning,
         cliVersion: versions?.cli,
         apiServerVersion: versions?.apiServer,
         installPath: path,
-        detail: info.ok
+        detail: available
             ? null
-            : 'Docker 端点不可达：${info.combinedOutput.trim()}。请检查当前 context、DOCKER_HOST 和引擎状态。',
+            : 'Docker 端点不可达：$failureDetail。请检查当前 context、DOCKER_HOST 和引擎状态。',
       );
-      if (info.ok) {
+      if (available) {
         try {
           statusData = parseSystemStatus(info.stdout);
         } on FormatException catch (e) {

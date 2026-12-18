@@ -25,6 +25,7 @@ import '../../services/kubernetes_service.dart';
 import '../../services/mount_service.dart';
 import '../../services/network_service.dart';
 import '../../services/project_service.dart';
+import '../../services/prune_guard.dart';
 import '../../services/registry_service.dart';
 import '../../services/system_service.dart';
 import '../catalog_revision.dart';
@@ -57,34 +58,53 @@ ToolCallbackRegistry buildBusinessToolRegistry({
   KubernetesService? kubernetesService,
 }) {
   final registry = ToolCallbackRegistry();
+  final project = projectService;
+  final readProtection = project == null
+      ? null
+      : buildFailClosedProtectionReader(
+          containerService: () => containerService,
+          projectService: () => project,
+          kubernetesService: () => kubernetesService,
+        );
+  final readProtectedContainerIds = project == null
+      ? null
+      : buildProtectedContainerIdsReader(() => project);
+  final guardPrune = project == null
+      ? null
+      : buildSystemPruneGuard(
+          containerService: () => containerService,
+          imageService: () => imageService,
+          mountService: () => mountService,
+          networkService: () => networkService,
+          readProtection: readProtection,
+          readProtectedContainerIds: readProtectedContainerIds,
+        );
   registerSystemTools(
     registry,
     systemService,
     containerService: containerService,
     composeService: composeService,
+    guardPrune: guardPrune,
   );
-  registerContainerTools(registry, containerService);
+  registerContainerTools(
+    registry,
+    containerService,
+    readProtectedContainerIds: readProtectedContainerIds,
+  );
   final image = imageService;
-  if (image != null) registerImageTools(registry, image);
+  if (image != null) {
+    registerImageTools(registry, image, readProtection: readProtection);
+  }
   final mount = mountService;
   if (mount != null) {
-    final project = projectService;
-    registerMountTools(
-      registry,
-      mount,
-      readProtection: project == null
-          ? null
-          : (kind) => project.readResourceProtection(
-              kind,
-              kubernetes: kubernetesService,
-            ),
-    );
+    registerMountTools(registry, mount, readProtection: readProtection);
   }
   final network = networkService;
-  if (network != null) registerNetworkTools(registry, network);
+  if (network != null) {
+    registerNetworkTools(registry, network, readProtection: readProtection);
+  }
   final compose = composeService;
   if (compose != null) registerComposeTools(registry, compose);
-  final project = projectService;
   if (project != null) {
     registerProjectTools(registry, project, kubernetes: kubernetesService);
   }

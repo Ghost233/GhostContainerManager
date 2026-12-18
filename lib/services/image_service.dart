@@ -367,6 +367,73 @@ class ImageService {
     return null;
   }
 
+  Future<void> _checkPruneImagesLocked({
+    required bool all,
+    required Map<ResourceKey, ResourceProtection>? protections,
+  }) async {
+    final retention = _retention;
+    if (retention == null && protections == null) return;
+    final images = await listImages();
+    final candidates = all ? images : images.where((image) => image.isDangling);
+    final kept = <String>{};
+    final protectedRefs = <String>{};
+    String? protectedReason;
+    for (final image in candidates) {
+      final imageId = image.digest;
+      if (imageId == null || !isFullImageId(imageId)) {
+        throw ImageDeletionBlocked(
+          'identityUnknown',
+          '无法核实镜像 ${image.displayReference} 的完整 ID，已阻止批量清理。',
+        );
+      }
+      if (retention != null) {
+        final decision = await retention(image.reference, imageId);
+        if (decision.keep) {
+          kept.add(image.displayReference);
+        }
+      }
+      if (protections != null) {
+        final protection = protections[(kind: 'image', identity: imageId)];
+        final reason = protection == null
+            ? null
+            : _blockingProtectionReason(protection);
+        if (reason != null) {
+          protectedRefs.add(image.displayReference);
+          protectedReason ??= reason;
+        }
+      }
+    }
+    if (kept.isNotEmpty) {
+      throw ImageDeletionBlocked(
+        'keep',
+        '镜像 ${kept.join('、')} 受项目保留记录保护，已阻止批量清理。',
+        hint: '请先解除保留，或逐个删除未受保护的镜像。',
+      );
+    }
+    if (protectedRefs.isNotEmpty) {
+      throw ImageDeletionBlocked(
+        protectedReason!,
+        '镜像 ${protectedRefs.join('、')} 受保护（$protectedReason），已阻止批量清理。',
+        hint: '请先解除引用或保护，或逐个删除未受保护的镜像。',
+      );
+    }
+  }
+
+  /// Validates that pruning unused images is allowed without holding
+  /// [serializeImageRetention] while calling [readProtection], avoiding AB-BA
+  /// lock inversion with `ProjectCleanup` (`_serial` -> `serializeImageRetention`).
+  Future<void> ensurePruneImagesAllowed({
+    bool all = false,
+    ReadResourceProtection? readProtection,
+  }) async {
+    final reader = readProtection ?? _readProtection;
+    final protections = reader == null ? null : await reader('image');
+    if (_retention == null && protections == null) return;
+    await serializeImageRetention(
+      () => _checkPruneImagesLocked(all: all, protections: protections),
+    );
+  }
+
   /// Prunes unused images (`all: false` removes dangling images only).
   ///
   /// When project retention or [readProtection] is bound, refuses to run if
@@ -375,112 +442,68 @@ class ImageService {
     bool all = false,
     List<String> filters = const <String>[],
     ReadResourceProtection? readProtection,
-  }) => serializeImageRetention(() async {
+  }) async {
     final normalizedFilters = validateDockerFilters(filters);
-    final retention = _retention;
     final reader = readProtection ?? _readProtection;
-    if (retention != null || reader != null) {
-      final images = await listImages();
-      final candidates = all
-          ? images
-          : images.where((image) => image.isDangling);
-      final protections = reader == null ? null : await reader('image');
-      final kept = <String>{};
-      final protectedRefs = <String>{};
-      String? protectedReason;
-      for (final image in candidates) {
-        final imageId = image.digest;
-        if (imageId == null || !isFullImageId(imageId)) {
-          throw ImageDeletionBlocked(
-            'identityUnknown',
-            '无法核实镜像 ${image.displayReference} 的完整 ID，已阻止批量清理。',
+    // Read protection inventory before entering serializeImageRetention so
+    // ProjectCleanup._serial is never acquired inside serializeImageRetention.
+    final protections = reader == null ? null : await reader('image');
+    return serializeImageRetention(() async {
+      await _checkPruneImagesLocked(all: all, protections: protections);
+      final BridgeCommandResult result;
+      try {
+        result = await _bridge.imagePrune(all: all, filters: normalizedFilters);
+      } on BridgeCallException catch (e) {
+        throw mapImageFailure(e, operation: 'prune');
+      }
+      _ensureImageCommandOk(result, operation: 'prune');
+      _onChanged?.call();
+      final summary = parseDockerPruneOutput(result.stdout);
+      final untagged = <String>[];
+      final deleted = <String>[];
+      for (final item in summary.deletedItems) {
+        if (item.startsWith('untagged:')) {
+          untagged.add(item.substring(9).trim());
+        } else if (item.startsWith('deleted:')) {
+          deleted.add(item.substring(8).trim());
+        } else {
+          deleted.add(item);
+        }
+      }
+      final audit = deletionAudit;
+      if (audit != null && (untagged.isNotEmpty || deleted.isNotEmpty)) {
+        final engineId = await readDockerEngineId(_bridge);
+        for (final reference in untagged) {
+          audit.record(
+            source: ImageDeletionSource.service,
+            project: null,
+            reference: reference,
+            imageId: isFullImageId(reference) ? reference : null,
+            reason: 'prune',
+            result: ImageDeletionResult.tagRemoved,
+            engineId: engineId,
           );
         }
-        if (retention != null) {
-          final decision = await retention(image.reference, imageId);
-          if (decision.keep) {
-            kept.add(image.displayReference);
-          }
-        }
-        if (protections != null) {
-          final protection = protections[(kind: 'image', identity: imageId)];
-          final reason = protection == null
-              ? null
-              : _blockingProtectionReason(protection);
-          if (reason != null) {
-            protectedRefs.add(image.displayReference);
-            protectedReason ??= reason;
-          }
+        for (final reference in deleted) {
+          audit.record(
+            source: ImageDeletionSource.service,
+            project: null,
+            reference: reference,
+            imageId: isFullImageId(reference) ? reference : null,
+            reason: 'prune',
+            result: ImageDeletionResult.deleted,
+            engineId: engineId,
+          );
         }
       }
-      if (kept.isNotEmpty) {
-        throw ImageDeletionBlocked(
-          'keep',
-          '镜像 ${kept.join('、')} 受项目保留记录保护，已阻止批量清理。',
-          hint: '请先解除保留，或逐个删除未受保护的镜像。',
-        );
-      }
-      if (protectedRefs.isNotEmpty) {
-        throw ImageDeletionBlocked(
-          protectedReason!,
-          '镜像 ${protectedRefs.join('、')} 受保护（$protectedReason），已阻止批量清理。',
-          hint: '请先解除引用或保护，或逐个删除未受保护的镜像。',
-        );
-      }
-    }
-    final BridgeCommandResult result;
-    try {
-      result = await _bridge.imagePrune(all: all, filters: normalizedFilters);
-    } on BridgeCallException catch (e) {
-      throw mapImageFailure(e, operation: 'prune');
-    }
-    _ensureImageCommandOk(result, operation: 'prune');
-    _onChanged?.call();
-    final summary = parseDockerPruneOutput(result.stdout);
-    final untagged = <String>[];
-    final deleted = <String>[];
-    for (final item in summary.deletedItems) {
-      if (item.startsWith('untagged:')) {
-        untagged.add(item.substring(9).trim());
-      } else if (item.startsWith('deleted:')) {
-        deleted.add(item.substring(8).trim());
-      } else {
-        deleted.add(item);
-      }
-    }
-    final audit = deletionAudit;
-    if (audit != null && (untagged.isNotEmpty || deleted.isNotEmpty)) {
-      final engineId = await readDockerEngineId(_bridge);
-      for (final reference in untagged) {
-        audit.record(
-          source: ImageDeletionSource.service,
-          project: null,
-          reference: reference,
-          imageId: isFullImageId(reference) ? reference : null,
-          reason: 'prune',
-          result: ImageDeletionResult.tagRemoved,
-          engineId: engineId,
-        );
-      }
-      for (final reference in deleted) {
-        audit.record(
-          source: ImageDeletionSource.service,
-          project: null,
-          reference: reference,
-          imageId: isFullImageId(reference) ? reference : null,
-          reason: 'prune',
-          result: ImageDeletionResult.deleted,
-          engineId: engineId,
-        );
-      }
-    }
-    return ImagePruneResult(
-      untagged: List<String>.unmodifiable(untagged),
-      deleted: List<String>.unmodifiable(deleted),
-      reclaimedBytes: summary.reclaimedBytes,
-      rawOutput: summary.rawOutput,
-    );
-  });
+      return ImagePruneResult(
+        untagged: List<String>.unmodifiable(untagged),
+        deleted: List<String>.unmodifiable(deleted),
+        reclaimedBytes: summary.reclaimedBytes,
+        rawOutput: summary.rawOutput,
+      );
+    });
+  }
 
   /// Queries persisted image deletion audit records when [deletionAudit] is set.
   ({List<Map<String, Object?>> entries, int total}) queryDeletionAudit({

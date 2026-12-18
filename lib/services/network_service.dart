@@ -301,11 +301,15 @@ class NetworkService {
     );
   }
 
-  static bool _isBlockingNetworkProtection(ResourceProtection protection) =>
-      protection.builtin ||
-      protection.inUse ||
-      protection.retained ||
-      protection.incomplete;
+  static bool _isBlockingNetworkProtection(ResourceProtection protection) {
+    if (protection.builtin || protection.inUse || protection.retained) {
+      return true;
+    }
+    if (protection.reasons.any((reason) => reason != 'ownershipUnverified')) {
+      return true;
+    }
+    return protection.incomplete && protection.reasons.isEmpty;
+  }
 
   static NetworkInfo? _selectNetworkMatch(
     List<NetworkInfo> networks,
@@ -404,9 +408,12 @@ class NetworkService {
               : protections[(kind: 'network', identity: match.nativeId!)]) ??
           protections[(kind: 'network', identity: match.id)];
       if (protection != null && _isBlockingNetworkProtection(protection)) {
-        final reasons = protection.reasons.isEmpty
+        final blockingReasons = protection.reasons
+            .where((reason) => reason != 'ownershipUnverified')
+            .toList(growable: false);
+        final reasons = blockingReasons.isEmpty
             ? protection.group.label
-            : protection.reasons.join(', ');
+            : blockingReasons.join(', ');
         throw GcmException(
           GcmErrorCode.conflict,
           'Network "${match.id}" is protected ($reasons).',
@@ -466,12 +473,11 @@ class NetworkService {
     onChanged?.call();
   }
 
-  /// Prunes all unused user-defined networks (`docker network prune --force`).
-  Future<NetworkPruneResult> pruneNetworks({
-    List<String> filters = const <String>[],
+  /// Validates that pruning unused user-defined networks will not remove any
+  /// built-in-role or protected/retained network.
+  Future<void> ensurePruneNetworksAllowed({
     ReadResourceProtection? readProtection,
   }) async {
-    final normalizedFilters = validateDockerFilters(filters);
     final rawList = await _bridge.networkList();
     _ensureMutationOk(rawList, 'network list');
     final networks = parseNetworkList(rawList.stdout);
@@ -534,6 +540,15 @@ class NetworkService {
         );
       }
     }
+  }
+
+  /// Prunes all unused user-defined networks (`docker network prune --force`).
+  Future<NetworkPruneResult> pruneNetworks({
+    List<String> filters = const <String>[],
+    ReadResourceProtection? readProtection,
+  }) async {
+    final normalizedFilters = validateDockerFilters(filters);
+    await ensurePruneNetworksAllowed(readProtection: readProtection);
     final result = await _bridge.networkPrune(filters: normalizedFilters);
     _ensureMutationOk(result, 'network prune');
     onChanged?.call();

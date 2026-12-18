@@ -389,7 +389,9 @@ class _ContainersPageState extends State<ContainersPage> {
     if (action == 'kill') {
       final signal = await showContainerKillDialog(context, container);
       if (!mounted || signal == null || !_stillPresent(container)) return;
-      await _runAction(() => widget.service.kill(id, signal: signal));
+      await _runAction(
+        () => widget.service.kill(id, signal: signal, dockerId: dockerId),
+      );
       return;
     }
     if (action == 'delete') {

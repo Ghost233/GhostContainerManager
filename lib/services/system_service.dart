@@ -201,6 +201,10 @@ class SystemService {
   final void Function()? onChanged;
   final Future<void> Function({required bool all, required bool volumes})?
   _guardPrune;
+  static final RegExp _allFilterPattern = RegExp(
+    r'^all=',
+    caseSensitive: false,
+  );
   Future<BridgeCommandResult>? _inFlightStatus;
 
   Future<BridgeCommandResult> _readStatusSingleFlight() {
@@ -425,6 +429,14 @@ class SystemService {
     guardPrune,
   }) async {
     final normalizedFilters = validateDockerFilters(filters);
+    if ((!all || volumes) &&
+        normalizedFilters.any(_allFilterPattern.hasMatch)) {
+      throw const GcmException(
+        GcmErrorCode.invalidArgument,
+        'Filter "all=" is not allowed in pruneSystem.',
+        hint: 'Pass the explicit "all" flag instead.',
+      );
+    }
     final guard = guardPrune ?? _guardPrune;
     if (guard != null) {
       await guard(all: all, volumes: volumes);

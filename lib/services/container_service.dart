@@ -1122,9 +1122,19 @@ class ContainerService {
     );
   }
 
-  /// Explicitly destructive removal of stopped containers
-  /// (`docker container prune --force`).
-  Future<ContainerPruneResult> pruneStopped({
+  /// Validates that pruning stopped containers will not remove any built-in or
+  /// protected container (or run concurrently with an active workspace release).
+  Future<void> ensurePruneStoppedAllowed({
+    String? labelFilter,
+    Future<Set<String>> Function()? readProtectedContainerIds,
+  }) async {
+    await _preparePruneStopped(
+      labelFilter: labelFilter,
+      readProtectedContainerIds: readProtectedContainerIds,
+    );
+  }
+
+  Future<List<String>> _preparePruneStopped({
     String? labelFilter,
     Future<Set<String>> Function()? readProtectedContainerIds,
   }) async {
@@ -1204,6 +1214,19 @@ class ContainerService {
         );
       }
     }
+    return filters;
+  }
+
+  /// Explicitly destructive removal of stopped containers
+  /// (`docker container prune --force`).
+  Future<ContainerPruneResult> pruneStopped({
+    String? labelFilter,
+    Future<Set<String>> Function()? readProtectedContainerIds,
+  }) async {
+    final filters = await _preparePruneStopped(
+      labelFilter: labelFilter,
+      readProtectedContainerIds: readProtectedContainerIds,
+    );
     final BridgeCommandResult result;
     try {
       result = await _bridge.containerPrune(filters: filters);

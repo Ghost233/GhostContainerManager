@@ -28,6 +28,7 @@ import '../services/local_kubernetes.dart';
 import '../services/mount_service.dart';
 import '../services/network_service.dart';
 import '../services/project_service.dart';
+import '../services/prune_guard.dart';
 import '../services/registry_service.dart';
 import '../services/resource_events.dart';
 import '../services/system_service.dart';
@@ -102,13 +103,30 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       if (mounted) _refreshSignal.value++;
     });
     final bridge = widget.bridge ?? DockerContainerBridge();
+    final readProtection = buildFailClosedProtectionReader(
+      containerService: () => _containerService,
+      projectService: () => _projectService,
+      kubernetesService: () => _kubernetesService,
+    );
+    final readProtectedContainerIds = buildProtectedContainerIdsReader(
+      () => _projectService,
+    );
     _systemService = SystemService(
       bridge: bridge,
       onChanged: () => _resourceEvents.emitOne(ResourceDomain.system),
+      guardPrune: buildSystemPruneGuard(
+        containerService: () => _containerService,
+        imageService: () => _imageService,
+        mountService: () => _mountService,
+        networkService: () => _networkService,
+        readProtection: readProtection,
+        readProtectedContainerIds: readProtectedContainerIds,
+      ),
     );
     _containerService = ContainerService(
       bridge: bridge,
       events: _resourceEvents,
+      readProtectedContainerIds: readProtectedContainerIds,
     );
     final home = Platform.environment['HOME'] ?? '.';
     final audit = widget.bridge == null
@@ -122,6 +140,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       bridge: bridge,
       deletionAudit: audit,
       onChanged: () => _resourceEvents.emitOne(ResourceDomain.images),
+      readProtection: readProtection,
     );
     if (audit != null) {
       audit.startMaintenance();
@@ -131,15 +150,13 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       containerService: _containerService,
       bridge: bridge,
       onChanged: () => _resourceEvents.emitOne(ResourceDomain.mounts),
-      readProtection: (kind) => _projectService.readResourceProtection(
-        kind,
-        kubernetes: _kubernetesService,
-      ),
+      readProtection: readProtection,
     );
     _networkService = NetworkService(
       bridge: bridge,
       containerService: _containerService,
       onChanged: () => _resourceEvents.emitOne(ResourceDomain.networks),
+      readProtection: readProtection,
     );
     _readiness = ReadinessController(
       systemService: _systemService,

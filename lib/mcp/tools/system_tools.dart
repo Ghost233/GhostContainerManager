@@ -65,6 +65,7 @@ void registerSystemTools(
   SystemService systemService, {
   ContainerService? containerService,
   ComposeService? composeService,
+  Future<void> Function({required bool all, required bool volumes})? guardPrune,
 }) {
   registerCatalogTool(
     service,
@@ -278,6 +279,7 @@ void registerSystemTools(
         all: args['all'] == true,
         volumes: args['volumes'] == true,
         filters: (args['filters'] as List?)?.cast<String>() ?? const <String>[],
+        guardPrune: guardPrune,
       );
       return (
         data: result.toJson(),

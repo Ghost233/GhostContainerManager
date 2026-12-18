@@ -19,11 +19,16 @@ import '../../services/errors.dart';
 import '../../services/image_deletion_audit.dart';
 import '../../services/image_models.dart';
 import '../../services/image_service.dart';
+import '../../services/resource_protection.dart';
 import 'pagination.dart';
 import 'system_tools.dart';
 
 /// Registers the image tools on [service].
-void registerImageTools(ToolRegistrar service, ImageService imageService) {
+void registerImageTools(
+  ToolRegistrar service,
+  ImageService imageService, {
+  ReadResourceProtection? readProtection,
+}) {
   registerCatalogTool(
     service,
     'image_list',
@@ -323,6 +328,7 @@ void registerImageTools(ToolRegistrar service, ImageService imageService) {
           all: args['all'] == true,
           filters:
               (args['filters'] as List?)?.cast<String>() ?? const <String>[],
+          readProtection: readProtection,
         );
       } on ImageDeletionBlocked catch (blocked) {
         throw _ImagePruneBlockedException(blocked);
