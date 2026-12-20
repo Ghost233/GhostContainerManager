@@ -6,6 +6,8 @@
 
 项目身份为 `com.ghost233.ghostcontainermanager`。`MacLauncherBridge` 将带 `com.ghost233.*` 标签的容器注册为服务；启动、重启、状态和日志都复用 `ContainerService`。
 
+独立服务 `gcm-mcp`（GCM MCP）复用应用的 MCP 设置与监听器。应用已关联后，在 Launcher 中开启该服务的「登录启动」，Launcher 下次启动会在需要时拉起 GCM 并请求启动 MCP。服务仅提供启动和状态，端口绑定失败会返回给 Launcher。GCM 设置中的 MCP 开关关闭时，Launcher 启动请求会提示先启用 MCP。
+
 应用级注册两个回调：
 
 - `onOpenWindow`：调用同一原生窗口入口，恢复普通激活策略、Dock 图标并显示主窗口。菜单栏操作、Finder 重开和 Launcher 打开窗口使用相同行为。

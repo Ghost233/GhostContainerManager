@@ -1,14 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ghost_container_manager/bridge/container_bridge.dart';
 import 'package:ghost_container_manager/bridge/fake_container_bridge.dart';
+import 'package:ghost_container_manager/features/settings/mcp_settings_controller.dart';
 import 'package:ghost_container_manager/launcher/maclauncher_bridge.dart';
 import 'package:ghost_container_manager/services/container_service.dart';
 import 'package:ghost_container_manager/services/errors.dart';
 import 'package:ghost_container_manager/services/app_update_service.dart';
+import 'package:ghost_container_manager/services/system_service.dart';
 import 'package:maclauncher_sdk/maclauncher_sdk.dart';
+import 'package:mcp_dart/mcp_dart.dart'
+    show Implementation, McpClient, StreamableHttpClientTransport;
 
 void main() {
   late FakeContainerBridge containerBridge;
@@ -114,6 +119,68 @@ void main() {
     await _flushAsync();
     expect(connector.services!.keys, ['recovered']);
   });
+
+  test(
+    'Launcher starts MCP independently of Docker and reports bind failure',
+    () async {
+      containerBridge.containerListThrows = true;
+      final occupied = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(occupied.close);
+      final mcp = McpSettingsController(
+        systemService: SystemService(bridge: containerBridge),
+        containerService: containerService,
+      )..port = occupied.port;
+      addTearDown(mcp.dispose);
+      final connector = FakeSdkConnector(sdk);
+      final launcher = MacLauncherBridge(
+        containers: containerService,
+        mcp: mcp,
+        sdkConnector: connector.call,
+      );
+      addTearDown(launcher.dispose);
+      await launcher.connect();
+
+      expect(connector.services!.keys, ['gcm-mcp']);
+      final service = connector.services!['gcm-mcp']!;
+      expect(service.name, 'GCM MCP');
+      expect(service.methods, unorderedEquals([kMethodStart, kMethodStatus]));
+      expect((await service.onStatus!()).state, ServiceState.stopped);
+      await expectLater(
+        service.onStart!(),
+        throwsA(
+          isStateError.having(
+            (error) => error.message,
+            'message',
+            contains('启动失败'),
+          ),
+        ),
+      );
+      expect((await service.onStatus!()).state, ServiceState.failed);
+
+      mcp.port = 0;
+      await Future.wait([mcp.sync(), service.onStart!(), service.onStart!()]);
+      final status = await service.onStatus!();
+      expect(status.state, ServiceState.running);
+      expect(status.ready, isTrue);
+      final client = McpClient(
+        const Implementation(name: 'launcher-test', version: '1'),
+      );
+      addTearDown(client.close);
+      await client.connect(
+        StreamableHttpClientTransport(Uri.parse(mcp.endpoint)),
+      );
+      final port = mcp.boundPort;
+      await service.onStart!();
+      expect(mcp.boundPort, port);
+      expect(containerBridge.startCalls, 0);
+      expect(containerBridge.stopCalls, 0);
+
+      await mcp.setEnabled(false);
+      await expectLater(service.onStart!(), throwsStateError);
+      expect(mcp.enabled, isFalse);
+      expect(mcp.running, isFalse);
+    },
+  );
 
   test('connect registers one SDK service per managed container', () async {
     containerBridge.containers = [

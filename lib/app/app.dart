@@ -258,6 +258,7 @@ class _GhostContainerManagerAppState extends State<GhostContainerManagerApp> {
       // MacLauncher 是可选集成：未安装或连接失败不影响主功能。
       final launcher = MacLauncherBridge(
         containers: _containerService,
+        mcp: widget.enableMcp ? _mcp : null,
         onOpenWindow: _menuBar.showWindow,
       );
       _launcher = launcher;

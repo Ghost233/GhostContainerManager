@@ -3,6 +3,7 @@ import 'dart:collection';
 
 import 'package:maclauncher_sdk/maclauncher_sdk.dart';
 
+import '../features/settings/mcp_settings_controller.dart';
 import '../services/container_logs_parser.dart';
 import '../services/container_models.dart';
 import '../services/container_service.dart';
@@ -19,15 +20,17 @@ typedef MacLauncherSdkConnector = MacLauncherSdk Function({
   required AppCallbacks app,
 });
 
-/// Exposes managed containers as MacLauncher services.
+/// Exposes the MCP listener and managed containers as MacLauncher services.
 class MacLauncherBridge {
   MacLauncherBridge({
     required ContainerService containers,
+    McpSettingsController? mcp,
     MacLauncherSdkConnector? sdkConnector,
     AppUpdateService? updates,
     Future<void> Function()? onOpenWindow,
   }) : this._(
          containers,
+         mcp,
          sdkConnector,
          updates ?? AppUpdateService(),
          onOpenWindow,
@@ -35,6 +38,7 @@ class MacLauncherBridge {
 
   MacLauncherBridge._(
     this._containers,
+    this._mcp,
     MacLauncherSdkConnector? sdkConnector,
     this._updates,
     this._onOpenWindow,
@@ -45,11 +49,13 @@ class MacLauncherBridge {
 
   static const projectId = 'com.ghost233.ghostcontainermanager';
   static const projectName = 'Ghost Container Manager';
+  static const mcpServiceId = 'gcm-mcp';
   static const managedLabelPrefix = 'com.ghost233.';
   // A fixed window, not an idle timeout: continuous producers cannot starve it.
   static const _logBatchWindow = Duration(milliseconds: 250);
 
   final ContainerService _containers;
+  final McpSettingsController? _mcp;
   final MacLauncherSdkConnector _sdkConnector;
   final _activeLogReads = <_LogRead>{};
 
@@ -61,7 +67,7 @@ class MacLauncherBridge {
   var _synchronizing = false;
   var _disposed = false;
 
-  /// Announces current containers. Concurrent callers share one connection.
+  /// Announces MCP and current containers. Concurrent calls share a connection.
   Future<void> connect() {
     if (_disposed) {
       return Future<void>.error(StateError('MacLauncherBridge is disposed'));
@@ -77,7 +83,7 @@ class MacLauncherBridge {
       try {
         snapshots = await _containers.listContainers(const ContainerQuery());
       } catch (_) {
-        // App updates and reopening stay available while Docker is offline.
+        // MCP and app callbacks stay available while Docker is offline.
         snapshots = const [];
       }
       if (_disposed) throw StateError('MacLauncherBridge is disposed');
@@ -94,6 +100,12 @@ class MacLauncherBridge {
     List<ContainerSnapshotInfo> snapshots,
   ) {
     return <String, ServiceCallbacks>{
+      if (_mcp case final mcp?)
+        mcpServiceId: ServiceCallbacks(
+          name: 'GCM MCP',
+          onStart: mcp.ensureRunning,
+          onStatus: () async => _mcpStatus(mcp),
+        ),
       for (final container in snapshots)
         if (container.labels.keys.any(
           (key) => key.startsWith(managedLabelPrefix),
@@ -106,6 +118,21 @@ class MacLauncherBridge {
             onLogs: (query) => _logsFor(container.id, query),
           ),
     };
+  }
+
+  ServiceStatus _mcpStatus(McpSettingsController mcp) {
+    final state = switch ((mcp.running, mcp.busy, mcp.lastError)) {
+      (true, _, _) => ServiceState.running,
+      (false, true, _) => ServiceState.starting,
+      (false, false, String()) => ServiceState.failed,
+      _ => ServiceState.stopped,
+    };
+    return ServiceStatus(
+      state: state,
+      ready: mcp.running ? true : null,
+      observedAt: DateTime.now().toUtc(),
+      message: mcp.lastError,
+    );
   }
 
   void _queueSync(List<ContainerSnapshotInfo> snapshots) {

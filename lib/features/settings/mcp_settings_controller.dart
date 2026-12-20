@@ -118,15 +118,30 @@ class McpSettingsController extends ChangeNotifier {
 
   bool _busy = false;
   bool get busy => _busy;
+  Future<void>? _syncFuture;
 
-  /// App 启动时按 [enabled] 初始同步一次。
-  Future<void> sync() => _run(enabled ? '启动' : '停止', () async {
-    if (enabled) {
-      if (!running) await _start(port);
-    } else {
-      await _stop();
+  /// 同步监听状态。应用启动和 Launcher 的并发请求共用同一轮同步。
+  Future<void> sync() => _syncFuture ??=
+      _run(enabled ? '启动' : '停止', () async {
+        if (enabled) {
+          if (!running) await _start(port);
+        } else {
+          await _stop();
+        }
+      }).whenComplete(() {
+        _syncFuture = null;
+      });
+
+  /// Launcher 启动请求需要得到真实的监听结果。
+  Future<void> ensureRunning() async {
+    if (!enabled) {
+      throw StateError('GCM 设置中的 MCP 服务已关闭');
     }
-  });
+    await sync();
+    if (!running || lastError != null) {
+      throw StateError(lastError ?? 'GCM MCP 服务尚未开始监听');
+    }
+  }
 
   Future<void> setEnabled(bool value) async {
     if (_busy || _disposed || enabled == value) return;
