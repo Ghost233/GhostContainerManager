@@ -308,6 +308,56 @@ void main() {
     },
   );
 
+  test(
+    'list distinguishes history-only names from configured and active projects',
+    () async {
+      final projectDir = Directory('${temp.path}/planned')..createSync();
+      await File('${projectDir.path}/ghostcontainer.toml')
+          .writeAsString('prefix = "planned"\n');
+      bridge.containers = [
+        snapshotPayload(
+          id: 'worker-only',
+          labels: const {'com.ghost233.project': 'worker'},
+        ),
+      ];
+      addImage(bridge, 'active-go1:latest', project: 'active');
+      addImage(bridge, 'legacy-old:latest', project: 'legacy');
+      await service.recordProjectResource(
+        project: 'legacy',
+        kind: 'image',
+        reference: 'legacy-old:latest',
+        purpose: '旧构建记录',
+      );
+      bridge.images.removeWhere(
+        (row) => row['reference'] == 'legacy-old:latest',
+      );
+
+      final projects = await service.listProjects();
+      final byName = {for (final project in projects) project.project: project};
+
+      expect(
+        byName.keys,
+        containsAll(['planned', 'active', 'worker', 'legacy']),
+      );
+      expect(byName['planned']!.path, projectDir.path);
+      expect(byName['planned']!.images, isEmpty);
+      expect(byName['planned']!.containers, 0);
+      expect(byName['planned']!.isHistoryOnly, isFalse);
+      expect(byName['active']!.isHistoryOnly, isFalse);
+      expect(byName['worker']!.images, isEmpty);
+      expect(byName['worker']!.containers, 1);
+      expect(byName['worker']!.isHistoryOnly, isFalse);
+      expect(byName['legacy']!.path, isNull);
+      expect(byName['legacy']!.images, isEmpty);
+      expect(byName['legacy']!.containers, 0);
+      expect(byName['legacy']!.isHistoryOnly, isTrue);
+      expect(byName['legacy']!.toJson().containsKey('historyOnly'), isFalse);
+
+      final detail = await service.getProject(project: 'legacy');
+      expect(detail.resources, hasLength(1));
+    },
+  );
+
   test('list reports the latest in-memory build completion time', () async {
     var now = DateTime.utc(2026, 1, 2, 3, 4, 5);
     final clockService = ProjectService(

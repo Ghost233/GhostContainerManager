@@ -69,7 +69,16 @@ _pumpPage(
   List<String>? projectPaths,
   ProjectService? projectService,
   Future<String?> Function()? selectCleanupDirectory,
+  Size? surfaceSize,
+  double textScale = 1,
+  Future<void> Function(ProjectService service)? beforePump,
 }) async {
+  if (surfaceSize != null) {
+    tester.view.physicalSize = surfaceSize;
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+  }
   final fakeBridge = bridge ?? FakeContainerBridge();
   final fakeCli = cli ?? FakeProjectCli();
   final readiness = ReadinessController(
@@ -92,19 +101,27 @@ _pumpPage(
             .createTempSync('gcm-projects-page-logs-')
             .path,
       );
+  if (beforePump != null) await beforePump(service);
+  final page = ProjectsPage(
+    service: service,
+    containerService: containers,
+    imageService: images,
+    controller: readiness,
+    footprintService: footprintService ?? _FakeImageFootprintService(),
+    selectCleanupDirectory: selectCleanupDirectory,
+    onOpenRuntime: () {},
+  );
   await tester.pumpWidget(
     MaterialApp(
-      home: Scaffold(
-        body: ProjectsPage(
-          service: service,
-          containerService: containers,
-          imageService: images,
-          controller: readiness,
-          footprintService: footprintService ?? _FakeImageFootprintService(),
-          selectCleanupDirectory: selectCleanupDirectory,
-          onOpenRuntime: () {},
-        ),
-      ),
+      home: textScale == 1
+          ? Scaffold(body: page)
+          : MediaQuery(
+              data: MediaQueryData(
+                size: surfaceSize ?? const Size(800, 600),
+                textScaler: TextScaler.linear(textScale),
+              ),
+              child: Scaffold(body: page),
+            ),
     ),
   );
   // 有 projectPaths 时列表页磁盘快照/加载动画让 settle 挂起，用定帧替代。
@@ -145,6 +162,23 @@ _pumpPage(
   final cli = FakeProjectCli()
     ..runResults['system df --format {{json .}}'] = [diskUsageResult(350)];
   return (bridge: bridge, cli: cli);
+}
+
+/// 写入一条项目资源记录后移除运行时镜像，模拟仅剩旧登记的项目。
+Future<void> _recordHistoricalProject(
+  FakeContainerBridge bridge,
+  ProjectService service,
+  String project,
+  String reference,
+) async {
+  addImage(bridge, reference, project: project);
+  await service.recordProjectResource(
+    project: project,
+    kind: 'image',
+    reference: reference,
+    purpose: '旧构建记录',
+  );
+  bridge.images.removeWhere((row) => row['reference'] == reference);
 }
 
 void main() {
@@ -209,6 +243,149 @@ void main() {
 
     expect(find.widgetWithText(InkWell, 'mysite'), findsOneWidget);
     expect(find.widgetWithText(InkWell, 'blog'), findsNothing);
+  });
+
+  testWidgets('默认省略仅历史项目；打开筛选后可搜索并查看历史详情', (tester) async {
+    final bridge = FakeContainerBridge()
+      ..containers = [
+        snapshotPayload(
+          id: 'active-web',
+          image: 'active-go1:latest',
+          labels: const {'com.ghost233.project': 'active'},
+        ),
+      ];
+    addImage(bridge, 'active-go1:latest', project: 'active', sizeBytes: 100);
+    final cli = FakeProjectCli()
+      ..runResults['system df --format {{json .}}'] = [diskUsageResult(100)];
+    await _pumpPage(
+      tester,
+      bridge: bridge,
+      cli: cli,
+      beforePump: (service) => _recordHistoricalProject(
+        bridge,
+        service,
+        'legacy',
+        'legacy-go1:latest',
+      ),
+    );
+
+    expect(find.text('active'), findsOneWidget);
+    expect(find.widgetWithText(InkWell, 'legacy'), findsNothing);
+    expect(find.text('显示历史项目（1）'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField).first, 'leg');
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(InkWell, 'legacy'), findsNothing);
+    expect(find.text('没有匹配「leg」的项目'), findsOneWidget);
+    expect(find.text('另有 1 个历史项目未参与搜索。'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('project-history-filter')));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(InkWell, 'legacy'), findsOneWidget);
+    expect(find.widgetWithText(InkWell, 'active'), findsNothing);
+
+    await tester.enterText(find.byType(TextField).first, 'missing');
+    await tester.pumpAndSettle();
+    expect(find.text('没有匹配「missing」的项目'), findsOneWidget);
+    expect(find.textContaining('历史项目未参与搜索'), findsNothing);
+
+    await tester.enterText(find.byType(TextField).first, 'leg');
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(InkWell, 'legacy'), findsOneWidget);
+
+    await tester.tap(find.text('legacy'));
+    await tester.pumpAndSettle();
+    expect(find.text('返回'), findsOneWidget);
+    expect(find.text('该项目暂无镜像'), findsOneWidget);
+    expect(find.text('该项目暂无成员容器'), findsOneWidget);
+
+    await tester.tap(find.text('返回'));
+    await tester.pumpAndSettle();
+    expect(find.text('legacy'), findsOneWidget);
+    final field = tester.widget<TextField>(find.byType(TextField).first);
+    expect(field.controller?.text, 'leg');
+  });
+
+  testWidgets('仅有历史项目时默认显示活动空态并提示可打开筛选', (tester) async {
+    final bridge = FakeContainerBridge();
+    final cli = FakeProjectCli()
+      ..runResults['system df --format {{json .}}'] = [diskUsageResult(0)];
+    await _pumpPage(
+      tester,
+      bridge: bridge,
+      cli: cli,
+      beforePump: (service) => _recordHistoricalProject(
+        bridge,
+        service,
+        'legacy',
+        'legacy-go1:latest',
+      ),
+    );
+
+    expect(find.text('暂无活动项目'), findsOneWidget);
+    expect(find.text('历史项目已收起，可打开上方筛选查看。'), findsOneWidget);
+    expect(find.widgetWithText(InkWell, 'legacy'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('project-history-filter')));
+    await tester.pumpAndSettle();
+    expect(find.text('legacy'), findsOneWidget);
+    expect(find.text('暂无活动项目'), findsNothing);
+  });
+
+  testWidgets('已发现但未构建的项目配置默认可见', (tester) async {
+    final temp = Directory.systemTemp.createTempSync(
+      'gcm-project-list-config-',
+    );
+    addTearDown(() {
+      if (temp.existsSync()) temp.deleteSync(recursive: true);
+    });
+    final planned = Directory('${temp.path}/planned')
+      ..createSync(recursive: true);
+    File('${planned.path}/ghostcontainer.toml')
+        .writeAsStringSync('prefix = "planned"\n');
+    await tester.runAsync(() async {
+      await _pumpPage(tester, projectPaths: [temp.path]);
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('planned'), findsOneWidget);
+      expect(find.byKey(const Key('project-history-filter')), findsNothing);
+    });
+  });
+
+  testWidgets('窄视口与 200% 文本下历史筛选入口和空结果提示无溢出', (tester) async {
+    final bridge = FakeContainerBridge();
+    final cli = FakeProjectCli()
+      ..runResults['system df --format {{json .}}'] = [diskUsageResult(0)];
+    await _pumpPage(
+      tester,
+      bridge: bridge,
+      cli: cli,
+      surfaceSize: const Size(390, 800),
+      textScale: 2,
+      beforePump: (service) => _recordHistoricalProject(
+        bridge,
+        service,
+        'legacy',
+        'legacy-go1:latest',
+      ),
+    );
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('显示历史项目（1）'), findsOneWidget);
+    expect(find.text('暂无活动项目'), findsOneWidget);
+    expect(find.text('历史项目已收起，可打开上方筛选查看。'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField).first, 'missing');
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('没有匹配「missing」的项目'), findsOneWidget);
+    expect(find.text('另有 1 个历史项目未参与搜索。'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField).first, '');
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('暂无活动项目'), findsOneWidget);
   });
 
   testWidgets('返回列表保留搜索内容和焦点', (tester) async {

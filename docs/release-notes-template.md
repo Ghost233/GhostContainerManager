@@ -4,8 +4,9 @@
 
 ## 更新内容
 
-- Launcher 新增独立的「GCM MCP」服务。升级后先打开一次 GCM，再在 Launcher 的 GCM 卡片中开启该服务的「登录启动」，下次登录即可自动拉起 GCM 并初始化 MCP。
-- Launcher 启动 MCP 时会复用现有监听器，并报告端口绑定失败。容器各自使用原有的「登录启动」设置。
+- Launcher 默认显示独立的「GCM MCP」服务。需要在 Launcher 启动、重启或查看日志的长期容器，可在 Docker 或 Compose 配置中设置 `com.ghost233.launcher.service=true`。
+- Kubernetes 管理的容器和 Compose 一次性任务继续在 GCM 内管理。升级后，旧版登记到 Launcher 的此类容器会移入已移除声明记录。
+- 项目页默认收起仅有旧登记的项目，仍可用「显示历史项目」查看、搜索和打开详情。
 
 ## 安装与升级
 

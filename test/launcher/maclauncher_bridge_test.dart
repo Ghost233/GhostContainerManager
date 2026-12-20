@@ -112,9 +112,7 @@ void main() {
     expect(connector.app!.onVersionStatus, isNotNull);
     expect(connector.app!.onOpenWindow, isNotNull);
     containerBridge.containerListThrows = false;
-    containerBridge.containers = [
-      snapshot(id: 'recovered', labels: const {'com.ghost233.managed': 'true'}),
-    ];
+    containerBridge.containers = [snapshot(id: 'recovered', labels: _optIn)];
     await containerService.refresh();
     await _flushAsync();
     expect(connector.services!.keys, ['recovered']);
@@ -182,33 +180,150 @@ void main() {
     },
   );
 
-  test('connect registers one SDK service per managed container', () async {
+  test(
+    'connect exports only explicitly opted-in long-lived services',
+    () async {
+      containerBridge.containers = [
+        snapshot(id: 'web', labels: _optIn),
+        snapshot(id: 'worker', status: 'stopped', labels: _optIn),
+        snapshot(
+          id: 'old-managed-tag',
+          labels: const {'com.ghost233.managed': 'true'},
+        ),
+        snapshot(
+          id: 'old-role-tag',
+          labels: const {'com.ghost233.role': 'queue'},
+        ),
+        snapshot(id: 'unlabelled'),
+        snapshot(id: 'outside', labels: const {'com.example.managed': 'true'}),
+        snapshot(id: 'wrong-prefix', labels: const {'com.ghost233': 'true'}),
+        snapshot(
+          id: 'opt-out',
+          labels: const {'com.ghost233.launcher.service': 'false'},
+        ),
+        snapshot(
+          id: 'compose-long-lived',
+          labels: const {
+            ..._optIn,
+            'com.docker.compose.project': 'shop',
+            'com.docker.compose.service': 'web',
+            'com.docker.compose.oneoff': 'False',
+          },
+        ),
+      ];
+      final connector = FakeSdkConnector(sdk);
+      final launcher = MacLauncherBridge(
+        containers: containerService,
+        sdkConnector: connector.call,
+      );
+
+      await launcher.connect();
+
+      expect(connector.projectId, 'com.ghost233.ghostcontainermanager');
+      expect(connector.projectName, 'Ghost Container Manager');
+      expect(
+        connector.services?.keys,
+        unorderedEquals(['web', 'worker', 'compose-long-lived']),
+      );
+      expect(connector.services?['web']?.name, 'web');
+      expect(connector.services?['worker']?.name, 'worker');
+    },
+  );
+
+  test('excludes Kubernetes-managed and Compose one-off containers even when opted in', () async {
     containerBridge.containers = [
-      snapshot(id: 'web', labels: const {'com.ghost233.managed': 'true'}),
-      snapshot(id: 'worker', labels: const {'com.ghost233.role': 'queue'}),
-      snapshot(id: 'unlabelled'),
-      snapshot(id: 'outside', labels: const {'com.example.managed': 'true'}),
-      snapshot(id: 'wrong-prefix', labels: const {'com.ghost233': 'true'}),
+      snapshot(
+        id: 'pod-current',
+        labels: const {
+          ..._optIn,
+          'io.kubernetes.pod.uid': 'pod-uid-1',
+          'io.kubernetes.pod.namespace': 'default',
+        },
+      ),
+      snapshot(
+        id: 'pod-old-container',
+        labels: const {
+          ..._optIn,
+          'io.kubernetes.pod.uid': 'pod-uid-1',
+          'io.kubernetes.pod.namespace': 'default',
+          'io.kubernetes.container.name': 'web',
+        },
+      ),
+      snapshot(
+        id: 'pod-docker-type',
+        labels: const {..._optIn, 'io.kubernetes.docker.type': 'container'},
+      ),
+      snapshot(
+        id: 'compose-one-off',
+        labels: const {
+          ..._optIn,
+          'com.docker.compose.project': 'shop',
+          'com.docker.compose.oneoff': 'True',
+        },
+      ),
+      snapshot(
+        id: 'compose-service',
+        labels: const {
+          ..._optIn,
+          'com.docker.compose.project': 'shop',
+          'com.docker.compose.service': 'api',
+          'com.docker.compose.oneoff': 'False',
+        },
+      ),
     ];
     final connector = FakeSdkConnector(sdk);
     final launcher = MacLauncherBridge(
       containers: containerService,
       sdkConnector: connector.call,
     );
+    addTearDown(launcher.dispose);
 
     await launcher.connect();
 
-    expect(connector.projectId, 'com.ghost233.ghostcontainermanager');
-    expect(connector.projectName, 'Ghost Container Manager');
-    expect(connector.services?.keys, unorderedEquals(['web', 'worker']));
-    expect(connector.services?['web']?.name, 'web');
-    expect(connector.services?['worker']?.name, 'worker');
+    expect(connector.services?.keys, ['compose-service']);
   });
 
-  test('connect follows managed container additions and removals', () async {
+  test('container named gcm-mcp or carrying that ID cannot override the MCP service', () async {
+    final occupied = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(occupied.close);
+    final mcp = McpSettingsController(
+      systemService: SystemService(bridge: containerBridge),
+      containerService: containerService,
+    );
+    addTearDown(mcp.dispose);
     containerBridge.containers = [
-      snapshot(id: 'web', labels: const {'com.ghost233.managed': 'true'}),
+      snapshot(id: 'gcm-mcp', labels: _optIn),
+      snapshot(id: 'renamed-container', labels: _optIn, dockerId: 'gcm-mcp'),
+      snapshot(id: 'web', labels: _optIn),
     ];
+    final connector = FakeSdkConnector(sdk);
+    final launcher = MacLauncherBridge(
+      containers: containerService,
+      mcp: mcp,
+      sdkConnector: connector.call,
+    );
+    addTearDown(launcher.dispose);
+
+    await launcher.connect();
+
+    expect(connector.services!.keys, unorderedEquals(['gcm-mcp', 'web']));
+    final service = connector.services!['gcm-mcp']!;
+    expect(service.name, 'GCM MCP');
+    expect(service.methods, unorderedEquals([kMethodStart, kMethodStatus]));
+    expect(connector.services!['web']!.name, 'web');
+
+    final containerOnly = FakeSdkConnector(sdk);
+    final withoutMcp = MacLauncherBridge(
+      containers: containerService,
+      sdkConnector: containerOnly.call,
+    );
+    addTearDown(withoutMcp.dispose);
+    await withoutMcp.connect();
+    expect(containerOnly.services!.keys, ['web']);
+  });
+
+  test('connect follows opt-in additions, opt-out, and re-opt-in through snapshots', () async {
+    containerBridge.containers = [snapshot(id: 'web', labels: _optIn)];
     final factory = _FakeSdkFactory();
     final launcher = MacLauncherBridge(
       containers: containerService,
@@ -223,7 +338,11 @@ void main() {
 
     containerBridge.containers = [
       ...containerBridge.containers,
-      snapshot(id: 'worker', labels: const {'com.ghost233.role': 'test'}),
+      snapshot(
+        id: 'legacy-worker',
+        labels: const {'com.ghost233.role': 'test'},
+      ),
+      snapshot(id: 'worker', labels: _optIn),
       snapshot(id: 'outside', labels: const {'com.example.managed': 'true'}),
     ];
     await containerService.listContainers(const ContainerQuery());
@@ -251,12 +370,32 @@ void main() {
     await containerService.listContainers(const ContainerQuery());
     await _flushAsync();
     expect(factory.registrations, hasLength(3));
+
+    containerBridge.containers = [
+      for (final container in containerBridge.containers)
+        if ((container['configuration'] as Map)['id'] == 'web')
+          snapshot(id: 'web', status: 'stopped')
+        else
+          container,
+    ];
+    await containerService.listContainers(const ContainerQuery());
+    await _flushAsync();
+    expect(factory.registrations, hasLength(4));
+    expect(factory.registrations[3].services, isEmpty);
+
+    containerBridge.containers = [
+      snapshot(id: 'web', status: 'stopped', labels: _optIn),
+    ];
+    await containerService.listContainers(const ContainerQuery());
+    await _flushAsync();
+    expect(factory.registrations, hasLength(5));
+    expect(factory.registrations[4].services.keys, ['web']);
+    expect(containerBridge.startCalls, 0);
+    expect(containerBridge.stopCalls, 0);
   });
 
   test('concurrent connect shares one SDK registration', () async {
-    containerBridge.containers = [
-      snapshot(id: 'web', labels: const {'com.ghost233.managed': 'true'}),
-    ];
+    containerBridge.containers = [snapshot(id: 'web', labels: _optIn)];
     final factory = _FakeSdkFactory();
     final launcher = MacLauncherBridge(
       containers: containerService,
@@ -277,9 +416,7 @@ void main() {
     'dispose during initial discovery prevents late SDK connection',
     () async {
       final gatedBridge = _GatedListBridge();
-      gatedBridge.containers = [
-        snapshot(id: 'web', labels: const {'com.ghost233.managed': 'true'}),
-      ];
+      gatedBridge.containers = [snapshot(id: 'web', labels: _optIn)];
       final gatedService = ContainerService(bridge: gatedBridge);
       addTearDown(() async {
         if (!gatedBridge.gate.isCompleted) gatedBridge.gate.complete();
@@ -308,11 +445,7 @@ void main() {
 
   test('disconnect and dispose never write containers', () async {
     containerBridge.containers = [
-      snapshot(
-        id: 'web',
-        status: 'stopped',
-        labels: const {'com.ghost233.managed': 'true'},
-      ),
+      snapshot(id: 'web', status: 'stopped', labels: _optIn),
     ];
     final connector = FakeSdkConnector(sdk);
     final launcher = MacLauncherBridge(
@@ -332,11 +465,7 @@ void main() {
 
   test('onStart uses ContainerService and preserves failures', () async {
     containerBridge.containers = [
-      snapshot(
-        id: 'web',
-        status: 'stopped',
-        labels: const {'com.ghost233.managed': 'true'},
-      ),
+      snapshot(id: 'web', status: 'stopped', labels: _optIn),
     ];
     final connector = FakeSdkConnector(sdk);
     final launcher = MacLauncherBridge(
@@ -366,9 +495,7 @@ void main() {
   });
 
   test('onRecycle restarts through Service and preserves failures', () async {
-    containerBridge.containers = [
-      snapshot(id: 'web', labels: const {'com.ghost233.managed': 'true'}),
-    ];
+    containerBridge.containers = [snapshot(id: 'web', labels: _optIn)];
     final connector = FakeSdkConnector(sdk);
     final launcher = MacLauncherBridge(
       containers: containerService,
@@ -408,9 +535,7 @@ void main() {
   test(
     'onStatus inspects fresh runtime state and preserves failures',
     () async {
-      containerBridge.containers = [
-        snapshot(id: 'web', labels: const {'com.ghost233.managed': 'true'}),
-      ];
+      containerBridge.containers = [snapshot(id: 'web', labels: _optIn)];
       final connector = FakeSdkConnector(sdk);
       final launcher = MacLauncherBridge(
         containers: containerService,
@@ -429,11 +554,7 @@ void main() {
       ];
       for (final (wireState, expected) in cases) {
         containerBridge.containers = [
-          snapshot(
-            id: 'web',
-            status: wireState,
-            labels: const {'com.ghost233.managed': 'true'},
-          ),
+          snapshot(id: 'web', status: wireState, labels: _optIn),
         ];
         final status = await onStatus!();
         expect(status.state, expected);
@@ -462,11 +583,7 @@ void main() {
 
   test('onStatus follows synthetic Service activities', () async {
     containerBridge.containers = [
-      snapshot(
-        id: 'web',
-        status: 'stopped',
-        labels: const {'com.ghost233.managed': 'true'},
-      ),
+      snapshot(id: 'web', status: 'stopped', labels: _optIn),
     ];
     final connector = FakeSdkConnector(sdk);
     final launcher = MacLauncherBridge(
@@ -491,9 +608,7 @@ void main() {
 
   test('onLogs returns the recent batch and cancels at EOF', () async {
     final logBridge = _TrackingLogsBridge();
-    logBridge.containers = [
-      snapshot(id: 'web', labels: const {'com.ghost233.managed': 'true'}),
-    ];
+    logBridge.containers = [snapshot(id: 'web', labels: _optIn)];
     final logService = ContainerService(bridge: logBridge);
     addTearDown(() async {
       logService.stopPolling();
@@ -540,9 +655,7 @@ void main() {
 
   test('onLogs bounds a continuous stream without EOF', () async {
     final logBridge = _TrackingLogsBridge();
-    logBridge.containers = [
-      snapshot(id: 'web', labels: const {'com.ghost233.managed': 'true'}),
-    ];
+    logBridge.containers = [snapshot(id: 'web', labels: _optIn)];
     final logService = ContainerService(bridge: logBridge);
     final connector = FakeSdkConnector(sdk);
     final launcher = MacLauncherBridge(
@@ -589,9 +702,7 @@ void main() {
 
   test('dispose cancels an in-flight log read', () async {
     final logBridge = _TrackingLogsBridge();
-    logBridge.containers = [
-      snapshot(id: 'web', labels: const {'com.ghost233.managed': 'true'}),
-    ];
+    logBridge.containers = [snapshot(id: 'web', labels: _optIn)];
     final logService = ContainerService(bridge: logBridge);
     addTearDown(() async {
       logService.stopPolling();
@@ -629,9 +740,7 @@ void main() {
   });
 
   test('onLogs surfaces Service log failures', () async {
-    containerBridge.containers = [
-      snapshot(id: 'web', labels: const {'com.ghost233.managed': 'true'}),
-    ];
+    containerBridge.containers = [snapshot(id: 'web', labels: _optIn)];
     containerBridge.logResponses['web'] = [
       const BridgeLogEvent.error('xpc died'),
     ];
@@ -656,16 +765,20 @@ void main() {
   });
 }
 
+const _optIn = <String, String>{'com.ghost233.launcher.service': 'true'};
+
 Map<String, Object?> snapshot({
   required String id,
   String status = 'running',
   Map<String, String> labels = const {},
+  String? dockerId,
 }) {
   return <String, Object?>{
     'configuration': <String, Object?>{
       'id': id,
       'image': <String, Object?>{'reference': 'docker.io/library/nginx:latest'},
       'labels': labels,
+      if (dockerId != null) 'docker': <String, Object?>{'Id': dockerId},
     },
     'status': status,
     'networks': <Object?>[],

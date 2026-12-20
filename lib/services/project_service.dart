@@ -171,6 +171,11 @@ class ProjectSummary {
   final int containers;
   final DateTime? lastBuildAt;
 
+  /// A name that only survives in historical resource records: no discovered
+  /// project configuration, current image, or current container. The project
+  /// remains available through the service for MCP and historical detail.
+  bool get isHistoryOnly => path == null && images.isEmpty && containers == 0;
+
   Map<String, Object?> toJson() => <String, Object?>{
     'project': project,
     if (path != null) 'path': path,

@@ -60,6 +60,7 @@ class _ProjectsPageState extends State<ProjectsPage> {
   bool _loading = true;
   Object? _error;
   String _search = '';
+  bool _showHistory = false;
   String? _selectedProject;
   final _searchController = TextEditingController();
   final _searchFocus = FocusNode();
@@ -140,10 +141,18 @@ class _ProjectsPageState extends State<ProjectsPage> {
     }
   }
 
+  int get _historyCount =>
+      _projects.where((project) => project.isHistoryOnly).length;
+
   List<ProjectSummary> get _filtered {
     final query = _search.trim().toLowerCase();
-    if (query.isEmpty) return _projects;
-    return _projects
+    final visible = _showHistory
+        ? _projects
+        : _projects
+              .where((project) => !project.isHistoryOnly)
+              .toList(growable: false);
+    if (query.isEmpty) return visible;
+    return visible
         .where((p) => p.project.toLowerCase().contains(query))
         .toList(growable: false);
   }
@@ -280,6 +289,15 @@ class _ProjectsPageState extends State<ProjectsPage> {
               onChanged: (value) => setState(() => _search = value),
             ),
           ),
+          if (_historyCount > 0)
+            FilterChip(
+              key: const Key('project-history-filter'),
+              selected: _showHistory,
+              onSelected: (selected) => setState(() => _showHistory = selected),
+              avatar: const Icon(Icons.history, size: 16),
+              label: Text('显示历史项目（$_historyCount）'),
+              tooltip: _showHistory ? '收起仅有旧登记的历史项目' : '显示仅有旧登记的历史项目',
+            ),
           IconButton(
             tooltip: '刷新项目列表',
             onPressed: _refresh,
@@ -357,14 +375,41 @@ class _ProjectsPageState extends State<ProjectsPage> {
     }
     final rows = _filtered;
     if (rows.isEmpty) {
-      return _search.isEmpty
-          ? _EmptyState(onInit: _initProject)
-          : Center(
-              child: Text(
-                '没有匹配「$_search」的项目',
-                style: Theme.of(context).textTheme.bodyMedium,
-              ),
-            );
+      final hiddenHistory = _historyCount;
+      if (_search.isNotEmpty) {
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '没有匹配「$_search」的项目',
+                  style: Theme.of(context).textTheme.bodyMedium,
+                  textAlign: TextAlign.center,
+                ),
+                if (!_showHistory && hiddenHistory > 0) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    '另有 $hiddenHistory 个历史项目未参与搜索。',
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: GcmColors.textSecondary(context)),
+                    textAlign: TextAlign.center,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      }
+      if (!_showHistory && hiddenHistory > 0) {
+        return _EmptyState(
+          onInit: _initProject,
+          title: '暂无活动项目',
+          hint: '历史项目已收起，可打开上方筛选查看。',
+        );
+      }
+      return _EmptyState(onInit: _initProject);
     }
     return Column(
       children: [
@@ -512,9 +557,15 @@ class _ProjectRow extends StatelessWidget {
 }
 
 class _EmptyState extends StatelessWidget {
-  const _EmptyState({required this.onInit});
+  const _EmptyState({
+    required this.onInit,
+    this.title = '暂无项目',
+    this.hint = '从含 ghostcontainer.toml 的目录初始化第一个项目',
+  });
 
   final VoidCallback onInit;
+  final String title;
+  final String hint;
 
   @override
   Widget build(BuildContext context) {
@@ -529,12 +580,20 @@ class _EmptyState extends StatelessWidget {
             color: theme.colorScheme.outline,
           ),
           const SizedBox(height: 12),
-          Text('暂无项目', style: theme.textTheme.bodyMedium),
-          const SizedBox(height: 4),
           Text(
-            '从含 ghostcontainer.toml 的目录初始化第一个项目',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: GcmColors.textSecondary(context),
+            title,
+            style: theme.textTheme.bodyMedium,
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 4),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: Text(
+              hint,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: GcmColors.textSecondary(context),
+              ),
+              textAlign: TextAlign.center,
             ),
           ),
           const SizedBox(height: 16),

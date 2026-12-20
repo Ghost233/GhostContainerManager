@@ -50,7 +50,8 @@ class MacLauncherBridge {
   static const projectId = 'com.ghost233.ghostcontainermanager';
   static const projectName = 'Ghost Container Manager';
   static const mcpServiceId = 'gcm-mcp';
-  static const managedLabelPrefix = 'com.ghost233.';
+  static const serviceOptInLabel = 'com.ghost233.launcher.service';
+  static const _composeOneOffLabel = 'com.docker.compose.oneoff';
   // A fixed window, not an idle timeout: continuous producers cannot starve it.
   static const _logBatchWindow = Duration(milliseconds: 250);
 
@@ -99,25 +100,43 @@ class MacLauncherBridge {
   Map<String, ServiceCallbacks> _servicesFor(
     List<ContainerSnapshotInfo> snapshots,
   ) {
-    return <String, ServiceCallbacks>{
+    final services = <String, ServiceCallbacks>{
       if (_mcp case final mcp?)
         mcpServiceId: ServiceCallbacks(
           name: 'GCM MCP',
           onStart: mcp.ensureRunning,
           onStatus: () async => _mcpStatus(mcp),
         ),
-      for (final container in snapshots)
-        if (container.labels.keys.any(
-          (key) => key.startsWith(managedLabelPrefix),
-        ))
-          container.id: ServiceCallbacks(
-            name: container.id,
-            onStart: () => _containers.start(container.id),
-            onRecycle: () => _containers.restart(container.id),
-            onStatus: () => _statusFor(container.id),
-            onLogs: (query) => _logsFor(container.id, query),
-          ),
     };
+    for (final container in snapshots) {
+      if (!_isOptedInService(container)) continue;
+      services[container.id] = ServiceCallbacks(
+        name: container.id,
+        onStart: () => _containers.start(container.id),
+        onRecycle: () => _containers.restart(container.id),
+        onStatus: () => _statusFor(container.id),
+        onLogs: (query) => _logsFor(container.id, query),
+      );
+    }
+    return services;
+  }
+
+  /// Long-lived containers join MacLauncher only through the explicit label
+  /// on their existing Docker/Compose configuration. Kubernetes-managed
+  /// containers and Compose one-off tasks are never exported, and `gcm-mcp`
+  /// stays reserved for the application's MCP listener.
+  bool _isOptedInService(ContainerSnapshotInfo container) {
+    if (container.labels[serviceOptInLabel]?.trim().toLowerCase() != 'true') {
+      return false;
+    }
+    if (container.kubernetesManaged) return false;
+    if (container.labels[_composeOneOffLabel]?.trim().toLowerCase() == 'true') {
+      return false;
+    }
+    if (container.id == mcpServiceId || container.dockerId == mcpServiceId) {
+      return false;
+    }
+    return true;
   }
 
   ServiceStatus _mcpStatus(McpSettingsController mcp) {
